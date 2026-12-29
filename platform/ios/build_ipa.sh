@@ -9,13 +9,20 @@ MIN=${MIN_IOS:-7.0}
 APP=build/ios/Payload/OpenGsWin2.app
 rm -rf build/ios
 mkdir -p "$APP"
+# 音频核心在 core/src/audio/（主线新增，含混音器与解码器），通配纳入；
+# 目录尚不存在时展开为空，不把字面 glob 传给 clang
+AUDIO_SRC=""
+for f in core/src/audio/*.c; do
+  if [ -e "$f" ]; then AUDIO_SRC="$AUDIO_SRC $f"; fi
+done
 ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   -O2 -std=c99 -Wall -Wextra -Icore/include \
   core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c \
   core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \
-  core/src/text/text.c core/src/engine/engine.c \
+  core/src/text/text.c core/src/engine/engine.c $AUDIO_SRC \
   -fno-objc-arc -framework UIKit -framework Foundation \
   -framework CoreGraphics -framework QuartzCore \
+  -framework AudioToolbox \
   platform/ios/main.m platform/ios/AppDelegate.m \
   platform/ios/GameViewController.m \
   -o "$APP/OpenGsWin2"
