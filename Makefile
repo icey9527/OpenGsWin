@@ -9,7 +9,8 @@ endif
 CORE_SRCS = core/src/version.c \
             core/src/pak/lzss.c \
             core/src/pak/pak.c \
-            core/src/scw/scw.c
+            core/src/scw/scw.c \
+            core/src/render/render.c
 CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
 
 all: libopengswin2.a
@@ -25,9 +26,14 @@ build/headless_test: tests/headless_test.c libopengswin2.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
 
-# 用法：make test PAK=/path/to/SCR.pak
-test: build/headless_test
-	./build/headless_test $(PAK)
+build/render_test: tests/render_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
+
+# 用法：make test PAK=/path/to/SCR.pak（PAK 可省略，只跑渲染合成测试）
+test: build/render_test build/headless_test
+	./build/render_test
+	@if [ -n "$(PAK)" ]; then ./build/headless_test $(PAK); fi
 
 clean:
 	rm -rf build libopengswin2.a

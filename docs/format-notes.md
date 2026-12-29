@@ -7,3 +7,4 @@
 - 输入触摸点按为主，不适配物理按键。
 - 两种形态同一核心：通用运行器读数据目录 Documents/game/ 的原版 pak；单游戏版资源打进 bundle game/（仅本地自用，不进公开 Release）。查找优先级：数据目录 > bundle，chs.pak > 原版 pak。
 - 小菜单（触屏）：编码 CP932/GBK、文字速度、缩放整数倍/等比铺满、音量、存读档。
+- GRP：头 40 字节（comp_size、raw_size、magic 0x0F53FFFF、ver=1、w、h、bpp），载荷 LZSS（comp_size=0 为未压缩）；8bpp=调色板 BGRA 1024 字节+索引，24bpp=BGR，32bpp=BGRA；alpha 全零视为不透明。
