@@ -56,9 +56,12 @@ typedef struct ogs2_platform {
 } ogs2_platform;
 
 /* 小菜单设置（触屏操作）：编码、文字速度、缩放、音量；存读档入口在壳层。 */
+/* 菜单三档：CP932 / CP936 / UTF-8，默认 CP932。
+   字符串按字节保存，解码层按此设置走，不假设定长编码。 */
 typedef enum ogs2_text_encoding {
     OGS2_ENCODING_CP932 = 0,
-    OGS2_ENCODING_GBK
+    OGS2_ENCODING_CP936,
+    OGS2_ENCODING_UTF8
 } ogs2_text_encoding;
 
 typedef enum ogs2_scale_mode {

@@ -23,14 +23,15 @@ engine, targeting very low-end hardware.
 
 ## 目录 / Layout
 
-- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`，后续 `vm/`、`render/`、`audio/`
+- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`，后续 `render/`、`audio/`
 - `platform/` 各平台壳：`android/`、`ios/`、`psv/`、`desktop/`
 - `docs/` 文档；`tests/` 测试；`tools/` 离线工具
 
 ## 状态 / Status
 
-无头核心已通：PAK 读取、LZSS、SCW 加载与指令迭代，SCR.pak 全量解析
-298 脚本 / 49,096 指令 / 55 种 opcode / 0 错误（`make test PAK=...`）。
+无头核心与 VM 已通：PAK/LZSS/SCW 全量解析 298 脚本 / 49,096 指令 / 0 错误；
+VM 从 MAINLOOP 连跑 20 次选择肢、11,601 步、5,623 条 MSG 无错误，
+画面/音频类 opcode 先打桩计数（`make test PAK=...`）。
 opcode 普查见 [docs/opcode-census.md](docs/opcode-census.md)。
 
 不含游戏数据，自备。

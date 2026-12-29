@@ -37,7 +37,7 @@ void ogs2_scw_free(ogs2_scw *scw);
 /* index 越界返回 OGS2_ERR_RANGE。 */
 ogs2_err ogs2_scw_instr_at(const ogs2_scw *scw, uint32_t index,
                            ogs2_instr *instr);
-/* 字符串为原始字节（CP932/GBK），不保证 NUL 结尾，用 len。 */
+/* 字符串为原始字节（CP932/CP936/UTF-8），不保证 NUL 结尾，用 len。 */
 ogs2_err ogs2_scw_string_at(const ogs2_scw *scw, uint32_t index,
                             const uint8_t **ptr, size_t *len);
 /* 标签名原始字节；instr_offset 为目标指令在 code 中的偏移。 */

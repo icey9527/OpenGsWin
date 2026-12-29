@@ -1,0 +1,87 @@
+#ifndef OGS2_VM_H
+#define OGS2_VM_H
+
+#include "ogs2_scw.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* SCW 脚本虚拟机。字符串一律按原始字节保存（CP932/CP936/UTF-8 由
+   ogs2_settings.encoding 决定解码层如何解释），VM 不假设定长编码。
+   资源名无扩展名：脚本名、语音名都按原样交给宿主精确查找，
+   类型由 magic 嗅探或 opcode 上下文判定，不按扩展名推断。 */
+
+typedef struct ogs2_vm ogs2_vm;
+
+typedef enum ogs2_vm_status {
+    OGS2_VM_OK = 0,    /* 执行了一条普通指令 */
+    OGS2_VM_EVENT,     /* MSG/WAIT 类指令，事件在 ogs2_vm_event 里 */
+    OGS2_VM_STUB,      /* 未实现 opcode 已打桩跳过（有计数，不静默） */
+    OGS2_VM_CHOICE,    /* SEL_END，等待 ogs2_vm_choose */
+    OGS2_VM_DONE,      /* END 或 RET_SCR 栈空 */
+    OGS2_VM_ERROR      /* ogs2_vm_last_error 给出原因 */
+} ogs2_vm_status;
+
+typedef struct ogs2_vm_event {
+    uint32_t opcode;
+    int32_t arg;            /* WAIT 毫秒数等，无参数为 -1 */
+    const uint8_t *text;    /* MSG 正文 / 脚本名 / 标签名，原始字节 */
+    size_t text_len;
+    const uint8_t *aux;     /* MSG 语音名（无扩展名），无则 NULL */
+    size_t aux_len;
+} ogs2_vm_event;
+
+/* 宿主按名加载脚本（名字无扩展名，精确匹配）。返回的 scw 由宿主持有，
+   VM 运行期间必须保持有效（宿主做缓存）。 */
+typedef ogs2_err (*ogs2_vm_load_script)(void *user,
+                                        const uint8_t *name, size_t name_len,
+                                        const ogs2_scw **out_scw);
+
+typedef struct ogs2_vm_host {
+    void *user;
+    ogs2_vm_load_script load_script;
+} ogs2_vm_host;
+
+ogs2_vm *ogs2_vm_new(const ogs2_vm_host *host);
+void ogs2_vm_free(ogs2_vm *vm);
+void ogs2_vm_set_seed(ogs2_vm *vm, uint32_t seed);
+
+/* 按名启动（走宿主 load_script），或直接给定已加载脚本。 */
+ogs2_err ogs2_vm_start(ogs2_vm *vm, const char *script_name);
+ogs2_err ogs2_vm_start_scw(ogs2_vm *vm, const ogs2_scw *scw);
+
+/* 执行一条指令。EVENT/STUB 时 ev 填好（ev 可为 NULL）。 */
+ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev);
+ogs2_err ogs2_vm_last_error(const ogs2_vm *vm);
+
+/* 连续执行至多 max_steps 条；每条 EVENT/STUB/CHOICE 调 cb（可为 NULL），
+   cb 返回 0 则停。返回最终状态，steps_done 回填实际步数。 */
+typedef int (*ogs2_vm_event_cb)(void *user, ogs2_vm_status status,
+                                const ogs2_vm_event *ev);
+ogs2_vm_status ogs2_vm_run(ogs2_vm *vm, uint32_t max_steps,
+                           ogs2_vm_event_cb cb, void *cb_user,
+                           uint32_t *steps_done);
+
+/* 选择肢（SEL_END 后有效）。文本为原始字节，不打印由调用方决定。 */
+uint32_t ogs2_vm_choice_count(const ogs2_vm *vm);
+int ogs2_vm_choice_enabled(const ogs2_vm *vm, uint32_t index);
+ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index);
+
+/* 变量访问：kind 4=V、8=G（整数），16=S（字符串字节）。 */
+ogs2_err ogs2_vm_get_var(const ogs2_vm *vm, int kind, int32_t index,
+                         int32_t *out);
+ogs2_err ogs2_vm_set_var(ogs2_vm *vm, int kind, int32_t index, int32_t value);
+ogs2_err ogs2_vm_get_str_var(const ogs2_vm *vm, int32_t index,
+                             const uint8_t **ptr, size_t *len);
+
+/* 执行/打桩计数（opcode >= 1024 返回 0）。 */
+uint32_t ogs2_vm_exec_count(const ogs2_vm *vm, uint32_t opcode);
+uint32_t ogs2_vm_stub_count(const ogs2_vm *vm, uint32_t opcode);
+const char *ogs2_vm_script_name(const ogs2_vm *vm);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
