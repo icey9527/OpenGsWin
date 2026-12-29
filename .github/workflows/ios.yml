@@ -4,16 +4,20 @@ on:
     branches: [main, 'feat/**']
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'runner label'
+        type: string
+        default: macos-15
       bundle_game:
         description: '单游戏打包开关（CI 无游戏数据，仅占位；本地用 BUNDLE_GAME_DIR）'
         type: boolean
         default: false
 concurrency:
-  group: ios-${{ github.ref }}
+  group: ios-${{ github.ref }}-${{ inputs.runner || 'push' }}
   cancel-in-progress: true
 jobs:
   ipa:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CC: ccache clang
