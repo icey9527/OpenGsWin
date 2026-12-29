@@ -67,8 +67,11 @@ void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms);
 /* 点按（逻辑坐标）：推进文字/剧情，或点选选择肢。 */
 void ogs2_engine_tap(ogs2_engine *eng, int x, int y);
-/* 合成当前帧到内部帧缓冲并返回（800x600 RGB565）。 */
+/* 合成当前帧到内部帧缓冲并返回（800x600 RGB565）。
+   画面无变化时直接返回缓存帧不重合成；代次号随重合成递增，
+   壳层可据此跳过贴屏/转换。 */
 const ogs2_fb *ogs2_engine_frame(ogs2_engine *eng);
+uint32_t ogs2_engine_frame_generation(const ogs2_engine *eng);
 /* 状态供壳层叠加原生文字：当前 MSG 原始字节与已显示字符数、选择肢。 */
 int ogs2_engine_msg_active(const ogs2_engine *eng);
 const uint8_t *ogs2_engine_msg_text(const ogs2_engine *eng, size_t *len);

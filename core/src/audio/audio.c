@@ -50,6 +50,8 @@ struct ogs2_audio {
     int master;
     uint32_t seq_counter;
     volatile int lock;
+    float *mix;          /* 渲染 scratch，复用避免每回调分配 */
+    size_t mix_cap;      /* 以 float 个数计 */
 };
 
 /* 渲染在平台音频线程、play/stop 在主线程，简单自旋锁护住状态。 */
@@ -93,6 +95,7 @@ void ogs2_audio_free(ogs2_audio *a)
     voice_clear(&a->voice_ch);
     for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
         voice_clear(&a->se[i]);
+    free(a->mix);
     free(a);
 }
 
@@ -445,30 +448,46 @@ static void render_voice(ogs2_audio *a, voice *v, float *mix, size_t frames)
 
 void ogs2_audio_render(ogs2_audio *a, int16_t *out, size_t frames)
 {
-    float *mix;
     size_t i;
-    int s;
+    int s, any = 0;
     if (!out || frames == 0)
         return;
-    memset(out, 0, frames * 2 * sizeof(int16_t));
-    if (!a)
+    if (!a) {
+        memset(out, 0, frames * 2 * sizeof(int16_t));
         return;
-    mix = (float *)calloc(frames * 2, sizeof(float));
-    if (!mix)
-        return;
+    }
     audio_lock(a);
-    render_voice(a, &a->bgm, mix, frames);
-    render_voice(a, &a->voice_ch, mix, frames);
+    if (a->bgm.active || a->voice_ch.active)
+        any = 1;
+    for (s = 0; s < OGS2_AUDIO_SE_SLOTS && !any; s++)
+        any = a->se[s].active;
+    if (!any) { /* 静音快路径：只清零，不走混音 */
+        audio_unlock(a);
+        memset(out, 0, frames * 2 * sizeof(int16_t));
+        return;
+    }
+    if (a->mix_cap < frames * 2) { /* scratch 只增不减，稳态零分配 */
+        float *nm = (float *)realloc(a->mix, frames * 2 * sizeof(float));
+        if (!nm) {
+            audio_unlock(a);
+            memset(out, 0, frames * 2 * sizeof(int16_t));
+            return;
+        }
+        a->mix = nm;
+        a->mix_cap = frames * 2;
+    }
+    memset(a->mix, 0, frames * 2 * sizeof(float));
+    render_voice(a, &a->bgm, a->mix, frames);
+    render_voice(a, &a->voice_ch, a->mix, frames);
     for (s = 0; s < OGS2_AUDIO_SE_SLOTS; s++)
-        render_voice(a, &a->se[s], mix, frames);
+        render_voice(a, &a->se[s], a->mix, frames);
     audio_unlock(a);
     for (i = 0; i < frames * 2; i++) {
-        float x = mix[i];
+        float x = a->mix[i];
         if (x > 1.0f)
             x = 1.0f;
         else if (x < -1.0f)
             x = -1.0f;
         out[i] = (int16_t)(x * 32767.0f);
     }
-    free(mix);
 }

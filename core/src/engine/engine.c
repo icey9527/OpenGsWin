@@ -97,6 +97,12 @@ struct ogs2_engine {
     char onkey_label[64];
     int onkey_active;
     int waiting_se;
+    ogs2_image win_img;     /* SYSG001 窗口框图缓存，只解码一次 */
+    int win_tried;
+    int frame_dirty;        /* 画面变化标记，无变化不重合成 */
+    uint32_t frame_gen;
+    int frame_encoding;     /* 上次合成时的编码/atlas，变了要重画 */
+    const ogs2_atlas *frame_atlas;
     int done;
     char status[128];
 };
@@ -177,6 +183,8 @@ ogs2_engine *ogs2_engine_new(void)
     eng->hover_chip = -1;
     eng->wait_until_ms = -1;
     eng->chara_visible = 1;
+    eng->frame_dirty = 1;
+    eng->frame_encoding = -1;
     host.user = eng;
     host.load_script = load_script;
     eng->vm = ogs2_vm_new(&host);
@@ -211,6 +219,7 @@ void ogs2_engine_free(ogs2_engine *eng)
     ogs2_image_free(&eng->overlay);
     ogs2_image_free(&eng->mask);
     ogs2_image_free(&eng->menu_atlas);
+    ogs2_image_free(&eng->win_img);
     for (i = 0; i < 8; i++)
         ogs2_image_free(&eng->sprites[i].img);
     ogs2_fb_free(&eng->fb);
@@ -229,6 +238,9 @@ ogs2_err ogs2_engine_add_pak(ogs2_engine *eng, ogs2_pak_kind kind,
         return err;
     eng->paks[eng->pak_count].kind = kind;
     eng->pak_count++;
+    eng->win_tried = 0;
+    ogs2_image_free(&eng->win_img);
+    eng->frame_dirty = 1;
     return OGS2_OK;
 }
 
@@ -595,6 +607,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         return;
     eng->elapsed_ms += dt_ms;
     if (eng->effect_type >= 0) {
+        int old_progress = eng->effect_progress;
         eng->effect_accum_ms += (int)dt_ms;
         while (eng->effect_accum_ms >= 25) { /* 40fps */
             eng->effect_accum_ms -= 25;
@@ -603,12 +616,19 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         if (eng->effect_progress >= 256) {
             eng->effect_type = -1;
             eng->effect_progress = 0;
+            eng->frame_dirty = 1;
         } else {
+            if (eng->effect_progress != old_progress ||
+                effect_is_shake(eng->effect_type))
+                eng->frame_dirty = 1;
             return; /* 转场阻塞 VM（原版 e34=0） */
         }
     }
     if (eng->waiting_msg) {
+        size_t old_shown = eng->box.shown_chars;
         ogs2_textbox_update(&eng->box, dt_ms, eng->settings.text_speed);
+        if (eng->box.shown_chars != old_shown)
+            eng->frame_dirty = 1;
         return;
     }
     if (eng->waiting_choice || eng->waiting_menu || eng->waiting_book ||
@@ -630,6 +650,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return;
         eng->wait_ms = 0;
     }
+    eng->frame_dirty = 1; /* VM 将推进，画面可能变化 */
     for (steps = 0; steps < 100000; steps++) {
         ogs2_vm_event ev;
         ogs2_vm_status st = ogs2_vm_step(eng->vm, &ev);
@@ -720,6 +741,7 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
 if (!eng || eng->done)
 return;
+eng->frame_dirty = 1;
 if (eng->effect_type >= 0) { /* 点按跳过转场到终态 */
 eng->effect_type = -1;
 eng->effect_progress = 0;
@@ -830,9 +852,22 @@ cx++;
 return cy + 1;
 }
 
+uint32_t ogs2_engine_frame_generation(const ogs2_engine *eng)
+{
+    return eng ? eng->frame_gen : 0;
+}
+
 const ogs2_fb *ogs2_engine_frame(ogs2_engine *eng)
 {
 int i;
+if (!eng->frame_dirty &&
+    eng->frame_encoding == (int)eng->settings.encoding &&
+    eng->frame_atlas == eng->atlas)
+    return &eng->fb; /* 无变化：返回缓存帧，零重合成 */
+eng->frame_dirty = 0;
+eng->frame_encoding = (int)eng->settings.encoding;
+eng->frame_atlas = eng->atlas;
+eng->frame_gen++;
 ogs2_fb_clear(&eng->fb, 0);
 if (eng->has_bg)
 ogs2_fb_blit_rect(&eng->fb, &eng->bg, eng->bg_dst_x, eng->bg_dst_y,
@@ -866,16 +901,17 @@ ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, r[0], r[1],
 r[0], r[1], r[2], r[3], 1);
 }
 }
-/* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底 */
+/* 消息窗口：框图 SYSG001 若在 GRP 包则贴（缓存只解码一次），否则半透明黑底 */
 if (eng->waiting_msg || eng->box.text) {
-ogs2_pak_entry entry;
-ogs2_image win;
 int drew_win = 0;
-memset(&win, 0, sizeof(win));
-if (find_entry(eng, OGS2_PAK_GRP, "SYSG001", &entry) == OGS2_OK &&
-ogs2_grp_decode(entry.data, entry.size, &win) == OGS2_OK) {
-ogs2_fb_blit_alpha(&eng->fb, &win, 0, WIN_Y, 255);
-ogs2_image_free(&win);
+if (!eng->win_tried) {
+ogs2_pak_entry entry;
+eng->win_tried = 1;
+if (find_entry(eng, OGS2_PAK_GRP, "SYSG001", &entry) == OGS2_OK)
+ogs2_grp_decode(entry.data, entry.size, &eng->win_img);
+}
+if (eng->win_img.rgba) {
+ogs2_fb_blit_alpha(&eng->fb, &eng->win_img, 0, WIN_Y, 255);
 drew_win = 1;
 }
 if (!drew_win) {
@@ -1240,6 +1276,7 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     } else {
         ogs2_textbox_clear(&eng->box);
     }
+    eng->frame_dirty = 1;
     set_status(eng, eng->done ? "ended" : "running");
     return OGS2_OK;
 }

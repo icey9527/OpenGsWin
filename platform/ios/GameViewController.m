@@ -38,6 +38,13 @@
     CADisplayLink *_link;
     CFTimeInterval _lastTime;
     uint32_t *_rgba;
+    uint32_t _lastGen;
+    NSUInteger _lastShown;
+    uint32_t _lastChoices;
+    CGSize _lastBounds;
+    BOOL _lastFlash;
+    BOOL _presented;
+    int _lastScale;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -367,6 +374,27 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
 - (void)presentFrame
 {
     const ogs2_fb *fb = ogs2_engine_frame(_engine);
+    /* 画面/文字/选择肢/尺寸都没变就跳过全屏转换与建图 */
+    {
+        uint32_t gen = ogs2_engine_frame_generation(_engine);
+        NSUInteger shown = (NSUInteger)ogs2_engine_msg_shown(_engine);
+        uint32_t choices = ogs2_engine_choice_count(_engine);
+        CGSize bounds = [[self view] bounds].size;
+        BOOL flash = _flashMessage && CACurrentMediaTime() < _flashUntil;
+        int scaleMode = (int)ogs2_engine_settings(_engine)->scale;
+        if (_presented && gen == _lastGen && shown == _lastShown &&
+            choices == _lastChoices && flash == _lastFlash &&
+            scaleMode == _lastScale &&
+            CGSizeEqualToSize(bounds, _lastBounds))
+            return;
+        _lastScale = scaleMode;
+        _lastGen = gen;
+        _lastShown = shown;
+        _lastChoices = choices;
+        _lastBounds = bounds;
+        _lastFlash = flash;
+        _presented = YES;
+    }
     CGColorSpaceRef cs;
     CGContextRef ctx;
     CGImageRef img;

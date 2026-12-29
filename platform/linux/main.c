@@ -37,6 +37,9 @@ typedef struct {
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
     int force_draw;
+    uint32_t last_gen;
+    int presented;
+    int last_win_w, last_win_h;
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -568,6 +571,20 @@ int main(int argc, char **argv)
         {
             const ogs2_fb *fb = ogs2_engine_frame(sh.eng);
             uint32_t nchoices = ogs2_engine_choice_count(sh.eng);
+            uint32_t gen = ogs2_engine_frame_generation(sh.eng);
+            if (started && sh.presented && !sh.force_draw && !sh.menu_open &&
+                gen == sh.last_gen && win_w == sh.last_win_w &&
+                win_h == sh.last_win_h) {
+                /* 画面无变化：跳过拷贝/比较/贴屏 */
+                if (max_frames > 0 && --max_frames == 0)
+                    running = 0;
+                SDL_Delay(16);
+                continue;
+            }
+            sh.last_gen = gen;
+            sh.last_win_w = win_w;
+            sh.last_win_h = win_h;
+            sh.presented = 1;
             memcpy(sh.fb_copy, fb->px, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
             if (!started) {
                 fill_rect(sh.fb_copy, 0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H,

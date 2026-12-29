@@ -142,6 +142,13 @@ int main(int argc, char **argv)
                                      "TITLE") == 0);
                         ogs2_engine_menu_chip_rect(e2, 0, &x, &y, &w, &h);
                         CHECK(w > 0 && h > 0);
+                        /* 帧缓存：等待菜单时连续取帧不重合成 */
+                        (void)ogs2_engine_frame(e2);
+                        {
+                            uint32_t gen = ogs2_engine_frame_generation(e2);
+                            (void)ogs2_engine_frame(e2);
+                            CHECK(ogs2_engine_frame_generation(e2) == gen);
+                        }
                         ogs2_engine_tap(e2, x + w / 2, y + h / 2);
                         break;
                     }
