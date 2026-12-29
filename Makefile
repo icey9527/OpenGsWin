@@ -47,7 +47,16 @@ test: build/render_test build/headless_test build/vm_test build/engine_test
 	./build/engine_test $(PAK)
 	@if [ -n "$(PAK)" ]; then ./build/headless_test $(PAK) && ./build/vm_test $(PAK); fi
 
+# Linux / PortMaster SDL2 壳（动态链接系统 SDL2）
+SDL_CFLAGS ?= $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cflags)
+SDL_LIBS ?= $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs)
+build/opengswin: platform/linux/main.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SDL_CFLAGS) $< -L. -lopengswin2 $(SDL_LIBS) $(LDFLAGS) -o $@
+
+linux: build/opengswin
+
 clean:
 	rm -rf build libopengswin2.a
 
-.PHONY: all test clean
+.PHONY: all test clean linux

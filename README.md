@@ -24,7 +24,7 @@ engine (GsWin2 first, other versions later), targeting very low-end hardware.
 ## 目录 / Layout
 
 - `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`、`render/`、`text/`、`engine/`，后续 `audio/`
-- `platform/` 各平台壳：`android/`、`ios/`、`psv/`、`desktop/`
+- `platform/` 各平台壳：`android/`、`ios/`、`linux/`（SDL2）、`portmaster/`（Ports 打包）、`psv/`、`desktop/`
 - `docs/` 文档；`tests/` 测试；`tools/` 离线工具
 
 ## 状态 / Status
