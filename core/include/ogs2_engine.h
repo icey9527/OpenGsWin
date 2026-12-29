@@ -43,7 +43,7 @@ void ogs2_engine_set_audio_cb(ogs2_engine *eng, ogs2_engine_audio_cb cb,
                               void *user);
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
-/* 启动脚本（MAINLOOP 优先，找不到依次试 START/TITLE/首个 SCR 条目）。 */
+/* 启动脚本（原版入口 TITLE 优先，其后 MAINLOOP/START/首个 SCR 条目）。 */
 ogs2_err ogs2_engine_start(ogs2_engine *eng);
 /* 按名启动指定脚本（测试/调试用）。 */
 ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name);

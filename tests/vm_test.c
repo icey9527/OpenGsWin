@@ -224,7 +224,7 @@ static void synthetic_test(void)
     if_idx = s.count;
     body = synth_add(&s, 152);
     synth_if_head(body, if_idx, 4);
-    synth_cond(body, 1, 0x39, 5);
+    synth_cond(body, 1, 0x38, 5); /* 0x38= == */
     synth_set(&s, 2, 1, 0, 0);
     body = synth_add(&s, 140); /* GOTO ENDIF：跳过 ELSE 分支 */
     put32(body, 1);

@@ -128,7 +128,7 @@ int main(int argc, char **argv)
             CHECK(e2 != NULL);
             CHECK(ogs2_engine_add_pak(e2, OGS2_PAK_SCR, data,
                                       (size_t)size) == OGS2_OK);
-            if (ogs2_engine_start_script(e2, "CGMODE1") == OGS2_OK) {
+            if (ogs2_engine_start_script(e2, "TITLE") == OGS2_OK) {
                 for (j = 0; j < 2000 && !ogs2_engine_done(e2); j++) {
                     ogs2_engine_update(e2, 16);
                     if (ogs2_engine_menu_active(e2)) {

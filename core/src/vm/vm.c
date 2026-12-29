@@ -364,7 +364,7 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
     node_at(rnodes, 0, &rfirst);
     cmp = rfirst.op;
     if (cmp < 0x34 || cmp > 0x39)
-        cmp = 0x39; /* 无比较符时按 == */
+        cmp = 0x38; /* 无比较符时按 == */
     if (expr_is_string(lnodes, lcount) || expr_is_string(rnodes, rcount)) {
         uint8_t lbuf[512], rbuf[512];
         size_t llen = 0, rlen = 0, min_len;
@@ -380,12 +380,12 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
         c = min_len ? memcmp(lbuf, rbuf, min_len) : 0;
         if (c == 0)
             c = llen < rlen ? -1 : (llen > rlen ? 1 : 0);
-        switch (cmp) { /* sub_4094f0: 34:> 35:>= 36:< 37:<= */
+        switch (cmp) { /* 34:> 35:>= 36:< 37:<= 38:== 39:!=（TITLE 实测校正） */
         case 0x34: *out = c > 0; break;
         case 0x35: *out = c >= 0; break;
         case 0x36: *out = c < 0; break;
         case 0x37: *out = c <= 0; break;
-        case 0x38: *out = c != 0; break;
+        case 0x39: *out = c != 0; break;
         default:   *out = c == 0; break;
         }
         return OGS2_OK;
@@ -398,12 +398,12 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
         err = eval_int(vm, scw, rnodes, rcount, &rhs);
         if (err != OGS2_OK)
             return err;
-        switch (cmp) { /* sub_4094f0: 34:> 35:>= 36:< 37:<= */
+        switch (cmp) { /* 34:> 35:>= 36:< 37:<= 38:== 39:!=（TITLE 实测校正） */
         case 0x34: *out = lhs > rhs; break;
         case 0x35: *out = lhs >= rhs; break;
         case 0x36: *out = lhs < rhs; break;
         case 0x37: *out = lhs <= rhs; break;
-        case 0x38: *out = lhs != rhs; break;
+        case 0x39: *out = lhs != rhs; break;
         default:   *out = lhs == rhs; break;
         }
         return OGS2_OK;

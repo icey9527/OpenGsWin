@@ -242,7 +242,7 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
 
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
-    static const char *names[] = { "MAINLOOP", "START", "TITLE", "MAIN" };
+    static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" }; /* 原版入口 TITLE */
     size_t i;
     int p;
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

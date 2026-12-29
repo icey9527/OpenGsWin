@@ -66,6 +66,15 @@
 - ONKEY(75) sub_405ee0：`kind,ms,label` 不阻塞登记中断，
   kind0=点按跳标签（实测恒此），CLR_FLAG 注销。
 
+## 入口与比较符校正
+
+- 入口脚本 TITLE（exe 字符串 0x45f354，load 时特殊处理）【确证】：
+  logo（G[70]!=0 时）→ ENTRY 标签 → G[100]!=0 跳 MAINLOOP → 菜单。
+  G[70]/G[100] 初值 0 时跳过 logo 与跳转直接进菜单。
+- 比较符 0x38= ==、0x39= !=【确证：TITLE IF G[70]!=0 节点 op=0x39，
+  IF G[2566]==0 op=0x38】，与 helper-semantics.md 旧记录相反，已校正。
+  此 bug 会让所有 ==/!= 条件反转，是菜单进不去的根因。
+
 ## 未确证
 
 - TITLE_A/B 内部 chip 布局与存档/设置细节（先出主图+点按退出）。
