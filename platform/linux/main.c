@@ -328,6 +328,8 @@ int main(int argc, char **argv)
     if (!sh.eng)
         return 1;
     ogs2_engine_set_audio_cb(sh.eng, audio_stub, NULL);
+    /* 默认等比例铺满屏幕（保持宽高比、黑边最小），整数倍在菜单里选 */
+    ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
 
     /* 低优先先加：~/.local/share/opengswin/game/，exe 同目录 game/ 后加覆盖 */
     {
