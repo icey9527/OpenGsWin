@@ -1,4 +1,5 @@
 #import "GameViewController.h"
+#import <AVFoundation/AVFoundation.h>
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -239,6 +240,9 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     UITapGestureRecognizer *tap;
     UIButton *menuBtn;
     [super viewDidLoad];
+    [[AVAudioSession sharedInstance]
+        setCategory:AVAudioSessionCategoryPlayback error:NULL];
+    [[AVAudioSession sharedInstance] setActive:YES error:NULL];
     [[self view] setBackgroundColor:[UIColor blackColor]];
     _pakData = [[NSMutableArray alloc] init];
     _choiceButtons = [[NSMutableArray alloc] init];
