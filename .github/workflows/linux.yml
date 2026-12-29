@@ -63,7 +63,7 @@ jobs:
           ccache -s || true
       - name: SDL dummy-driver smoke test (host build)
         run: |
-          make linux
+          make clean && make linux
           SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
             ./build/opengswin --frames 60
       - name: Package PortMaster zip
