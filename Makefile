@@ -1,13 +1,35 @@
 CC ?= cc
 CFLAGS ?= -O2 -std=c99 -Wall -Wextra -Icore/include
+# ASan 构建：make ASAN=1 test PAK=/path/to/SCR.pak
+ifdef ASAN
+CFLAGS += -O1 -g -fsanitize=address,undefined
+LDFLAGS += -fsanitize=address,undefined
+endif
 
-core/src/%.o: core/src/%.c
+CORE_SRCS = core/src/version.c \
+            core/src/pak/lzss.c \
+            core/src/pak/pak.c \
+            core/src/scw/scw.c
+CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
+
+all: libopengswin2.a
+
+build/%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-libopengswin2.a: core/src/version.o
+libopengswin2.a: $(CORE_OBJS)
 	ar rcs $@ $^
 
-clean:
-	rm -f core/src/*.o libopengswin2.a
+build/headless_test: tests/headless_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
 
-.PHONY: clean
+# 用法：make test PAK=/path/to/SCR.pak
+test: build/headless_test
+	./build/headless_test $(PAK)
+
+clean:
+	rm -rf build libopengswin2.a
+
+.PHONY: all test clean

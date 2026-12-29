@@ -20,11 +20,17 @@ engine, targeting very low-end hardware.
 - 内存预算 32MB 以内，资源按需读取
 - 平台层只负责文件、贴屏、声音、输入四件事，加平台不动核心
 
+## 目录 / Layout
+
+- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`，后续 `vm/`、`render/`、`audio/`
+- `platform/` 各平台壳：`android/`、`ios/`、`psv/`、`desktop/`
+- `docs/` 文档；`tests/` 测试；`tools/` 离线工具
+
 ## 状态 / Status
 
-早期开发。已完成目标游戏全部 298 个 SCW 脚本的 opcode 普查
-（见 [docs/opcode-census.md](docs/opcode-census.md)）：实际用到的
-opcode 正好 55 个，调度器其余 70 个本游戏不用。
+无头核心已通：PAK 读取、LZSS、SCW 加载与指令迭代，SCR.pak 全量解析
+298 脚本 / 49,096 指令 / 55 种 opcode / 0 错误（`make test PAK=...`）。
+opcode 普查见 [docs/opcode-census.md](docs/opcode-census.md)。
 
 不含游戏数据，自备。
 

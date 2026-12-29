@@ -12,7 +12,32 @@ extern "C" {
 #define OGS2_VERSION_MINOR 1
 #define OGS2_VERSION_PATCH 0
 
-/* 平台层接口：每个平台只实现这四组回调，核心不直接碰系统 API。 */
+typedef enum ogs2_err {
+    OGS2_OK = 0,
+    OGS2_ERR_INVAL,     /* 参数无效 */
+    OGS2_ERR_NOMEM,     /* 分配失败 */
+    OGS2_ERR_FORMAT,    /* 格式不对（magic、字段取值等） */
+    OGS2_ERR_TRUNCATED, /* 数据被截断 */
+    OGS2_ERR_RANGE      /* 偏移/长度越界或溢出 */
+} ogs2_err;
+
+/* 输入以触摸点按为主，不做物理按键映射。
+   坐标为游戏逻辑像素（平台负责从屏幕坐标换算）。 */
+typedef enum ogs2_touch_type {
+    OGS2_TOUCH_DOWN = 0,
+    OGS2_TOUCH_UP,
+    OGS2_TOUCH_MOVE
+} ogs2_touch_type;
+
+typedef struct ogs2_touch_event {
+    ogs2_touch_type type;
+    int x;
+    int y;
+    int id;            /* 多点触摸编号，单点为 0 */
+    uint32_t time_ms;
+} ogs2_touch_event;
+
+/* 平台层接口：每个平台只实现这几组回调，核心不直接碰系统 API。 */
 typedef struct ogs2_platform {
     void *user;
     /* 读取游戏目录下的文件，成功返回 1 并把内容写入 buf（调用方分配）。
@@ -24,11 +49,14 @@ typedef struct ogs2_platform {
     /* 队列一段 16 位立体声 PCM，平台负责混音输出。 */
     void (*queue_audio)(void *user, const int16_t *pcm, size_t frames,
                         int sample_rate);
+    /* 取一个触摸事件，有事件返回 1，无事件返回 0。 */
+    int (*poll_touch)(void *user, ogs2_touch_event *ev);
     /* 单调时钟，毫秒。 */
     uint32_t (*now_ms)(void *user);
 } ogs2_platform;
 
 const char *ogs2_version(void);
+const char *ogs2_err_str(ogs2_err err);
 
 #ifdef __cplusplus
 }

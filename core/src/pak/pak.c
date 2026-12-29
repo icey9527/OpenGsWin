@@ -1,0 +1,151 @@
+#include "ogs2_pak.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "../common/ogs2_endian.h"
+#include "ogs2_lzss.h"
+
+/* GswSys PACK 2.0：
+   头 0x1C：magic(15) + ?(1) + 索引压缩大小 u32@0x10 + 条目数 u32@0x14
+            + 数据区偏移 u32@0x18
+   索引紧跟头：XOR+LZSS，解压后每条 0x28：名字 0x20 + 相对偏移 u32 + 大小 u32
+   条目数据在 data_off + 相对偏移 处。 */
+#define OGS2_PAK_HEADER_SIZE 0x1Cu
+#define OGS2_PAK_ENTRY_SIZE 0x28u
+#define OGS2_PAK_NAME_SIZE 0x20u
+static const char ogs2_pak_magic[] = "GswSys PACK 2.0"; /* 15 字节 */
+
+ogs2_err ogs2_pak_open(const uint8_t *data, size_t size, ogs2_pak *pak)
+{
+    uint32_t idx_comp_size, count, data_off;
+    uint8_t *idx_comp = NULL, *index = NULL;
+    size_t index_size, out_len = 0, i;
+    ogs2_err err;
+
+    if (!data || !pak)
+        return OGS2_ERR_INVAL;
+    memset(pak, 0, sizeof(*pak));
+    if (size < OGS2_PAK_HEADER_SIZE)
+        return OGS2_ERR_TRUNCATED;
+    if (memcmp(data, ogs2_pak_magic, 15) != 0)
+        return OGS2_ERR_FORMAT;
+
+    idx_comp_size = ogs2_rd32(data + 0x10);
+    count = ogs2_rd32(data + 0x14);
+    data_off = ogs2_rd32(data + 0x18);
+
+    if ((size_t)idx_comp_size > size - OGS2_PAK_HEADER_SIZE)
+        return OGS2_ERR_TRUNCATED;
+    if ((size_t)data_off > size)
+        return OGS2_ERR_RANGE;
+    index_size = (size_t)count * OGS2_PAK_ENTRY_SIZE;
+    if (index_size / OGS2_PAK_ENTRY_SIZE != count)
+        return OGS2_ERR_RANGE;
+
+    idx_comp = (uint8_t *)malloc(idx_comp_size ? idx_comp_size : 1);
+    index = (uint8_t *)malloc(index_size ? index_size : 1);
+    if (!idx_comp || !index) {
+        err = OGS2_ERR_NOMEM;
+        goto fail;
+    }
+    memcpy(idx_comp, data + OGS2_PAK_HEADER_SIZE, idx_comp_size);
+    ogs2_xor_inplace(idx_comp, idx_comp_size);
+    err = ogs2_lzss_decompress(idx_comp, idx_comp_size,
+                               index, index_size, &out_len);
+    free(idx_comp);
+    idx_comp = NULL;
+    if (err != OGS2_OK)
+        goto fail;
+    if (out_len != index_size) {
+        err = OGS2_ERR_FORMAT;
+        goto fail;
+    }
+
+    /* 每条条目的数据范围都必须落在文件内。 */
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = index + i * OGS2_PAK_ENTRY_SIZE;
+        uint32_t rel = ogs2_rd32(e + OGS2_PAK_NAME_SIZE);
+        uint32_t entry_size = ogs2_rd32(e + OGS2_PAK_NAME_SIZE + 4);
+        if ((size_t)rel > size - data_off ||
+            (size_t)entry_size > size - data_off - rel) {
+            err = OGS2_ERR_RANGE;
+            goto fail;
+        }
+    }
+
+    pak->data = data;
+    pak->size = size;
+    pak->count = count;
+    pak->data_off = data_off;
+    pak->index = index;
+    return OGS2_OK;
+
+fail:
+    free(idx_comp);
+    free(index);
+    memset(pak, 0, sizeof(*pak));
+    return err;
+}
+
+void ogs2_pak_close(ogs2_pak *pak)
+{
+    if (!pak)
+        return;
+    free(pak->index);
+    memset(pak, 0, sizeof(*pak));
+}
+
+ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
+                           ogs2_pak_entry *entry)
+{
+    const uint8_t *e;
+    size_t name_len = 0;
+
+    if (!pak || !pak->index || !entry)
+        return OGS2_ERR_INVAL;
+    if (index >= pak->count)
+        return OGS2_ERR_RANGE;
+    e = pak->index + (size_t)index * OGS2_PAK_ENTRY_SIZE;
+    while (name_len < OGS2_PAK_NAME_SIZE && e[name_len] != 0)
+        name_len++;
+    memcpy(entry->name, e, name_len);
+    entry->name[name_len] = '\0';
+    entry->data = pak->data + pak->data_off +
+                  ogs2_rd32(e + OGS2_PAK_NAME_SIZE);
+    entry->size = ogs2_rd32(e + OGS2_PAK_NAME_SIZE + 4);
+    return OGS2_OK;
+}
+
+static int ogs2_ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+    }
+    return *a == *b;
+}
+
+ogs2_err ogs2_pak_find(const ogs2_pak *pak, const char *name,
+                       ogs2_pak_entry *entry)
+{
+    uint32_t i;
+    if (!pak || !name || !entry)
+        return OGS2_ERR_INVAL;
+    for (i = 0; i < pak->count; i++) {
+        ogs2_pak_entry cur;
+        ogs2_err err = ogs2_pak_entry_at(pak, i, &cur);
+        if (err != OGS2_OK)
+            return err;
+        if (ogs2_ascii_ieq(cur.name, name)) {
+            *entry = cur;
+            return OGS2_OK;
+        }
+    }
+    return OGS2_ERR_RANGE;
+}
