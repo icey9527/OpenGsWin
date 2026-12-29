@@ -47,6 +47,7 @@ typedef struct ogs2_choice {
     const uint8_t *text;
     size_t text_len;
     int enabled;
+    uint8_t *owned_text; /* 读档恢复时自有副本，平时 NULL（text 指脚本字符串） */
 } ogs2_choice;
 
 struct ogs2_vm {
@@ -82,6 +83,18 @@ static ogs2_err vm_fail(ogs2_vm *vm, ogs2_err err)
 static ogs2_frame *vm_top(ogs2_vm *vm)
 {
     return vm->frame_count ? &vm->frames[vm->frame_count - 1] : NULL;
+}
+
+static void clear_choices(ogs2_vm *vm)
+{
+    uint32_t i;
+    for (i = 0; i < vm->choice_count && i < OGS2_VM_CHOICES; i++) {
+        free(vm->choices[i].owned_text);
+        vm->choices[i].owned_text = NULL;
+        vm->choices[i].text = NULL;
+        vm->choices[i].text_len = 0;
+    }
+    vm->choice_count = 0;
 }
 
 /* ---------- 参数游标 ---------- */
@@ -975,7 +988,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame_set_name(frame, name, name_len);
             vm->gosub_count = 0;
             vm->if_count = 0;
-            vm->choice_count = 0;
+            clear_choices(vm);
             vm->collecting = 0;
         } else {
             err = push_script(vm, target, name, name_len);
@@ -1053,7 +1066,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         frame->ip = vm->gosubs[vm->gosub_count].ip;
         break;
     case 146: /* SEL_START */
-        vm->choice_count = 0;
+        clear_choices(vm);
         vm->collecting = 1;
         break;
     case 148: { /* SEL_ITEM：文本、标签、可选条件变量 */
@@ -1256,6 +1269,7 @@ void ogs2_vm_free(ogs2_vm *vm)
     int i;
     if (!vm)
         return;
+    clear_choices(vm);
     for (i = 0; i < OGS2_VM_STR_COUNT; i++)
         free(vm->str_vars[i]);
     free(vm->vars_v);
@@ -1274,7 +1288,7 @@ static void vm_reset_run(ogs2_vm *vm)
     vm->frame_count = 0;
     vm->gosub_count = 0;
     vm->if_count = 0;
-    vm->choice_count = 0;
+    clear_choices(vm);
     vm->collecting = 0;
     vm->pending_choice = 0;
     vm->done = 0;
@@ -1345,7 +1359,7 @@ ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index)
     if (err != OGS2_OK)
         return vm_fail(vm, err);
     vm->pending_choice = 0;
-    vm->choice_count = 0;
+    clear_choices(vm);
     return OGS2_OK;
 }
 
@@ -1396,4 +1410,265 @@ const char *ogs2_vm_script_name(const ogs2_vm *vm)
     if (!vm || vm->frame_count == 0)
         return "";
     return vm->frames[vm->frame_count - 1].name;
+}
+
+/* ---------- 存读档（自定格式 v1，小端） ----------
+   "OGS2SAVE" + ver u32 + rng u32 + sys_flag i32 + done/collecting/pending u8x3+pad
+   V/G 稀疏变量：count u32 + (idx u32, val i32)*
+   S 字符串：count u32 + (idx u32, len u32, bytes)*
+   脚本栈：count u32 + (name_len u32, name, ip u32)*
+   GOSUB 栈：count u32 + (frame u32, ip u32)*
+   IF 栈：count u32 + (depth u32, taken u32)*
+   选择肢：count u32 + (label_len u32, label, text_len u32, text, enabled u32)* */
+
+typedef struct save_writer {
+    uint8_t *buf;
+    size_t cap;
+    size_t pos;
+    int overflow;
+} save_writer;
+
+static void sw_bytes(save_writer *w, const void *data, size_t len)
+{
+    if (w->buf && w->pos + len <= w->cap)
+        memcpy(w->buf + w->pos, data, len);
+    else if (w->buf)
+        w->overflow = 1;
+    w->pos += len;
+}
+static void sw_u32(save_writer *w, uint32_t v)
+{
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16),
+                     (uint8_t)(v >> 24) };
+    sw_bytes(w, b, 4);
+}
+static void sw_str(save_writer *w, const void *data, size_t len)
+{
+    sw_u32(w, (uint32_t)len);
+    sw_bytes(w, data, len);
+}
+
+ogs2_err ogs2_vm_save(const ogs2_vm *vm, uint8_t *buf, size_t cap,
+                      size_t *out_size)
+{
+    save_writer w;
+    uint32_t i, count;
+    int s;
+    if (!vm || !out_size)
+        return OGS2_ERR_INVAL;
+    w.buf = buf;
+    w.cap = cap;
+    w.pos = 0;
+    w.overflow = 0;
+    sw_bytes(&w, "OGS2SAVE", 8);
+    sw_u32(&w, 1);
+    sw_u32(&w, vm->rng);
+    sw_u32(&w, (uint32_t)vm->sys_flag);
+    {
+        uint8_t flags[4] = { (uint8_t)vm->done, (uint8_t)vm->collecting,
+                             (uint8_t)vm->pending_choice, 0 };
+        sw_bytes(&w, flags, 4);
+    }
+    for (s = 0; s < 2; s++) {
+        const int32_t *vars = s == 0 ? vm->vars_v : vm->vars_g;
+        count = 0;
+        for (i = 0; i < OGS2_VM_VAR_COUNT; i++)
+            if (vars[i] != 0)
+                count++;
+        sw_u32(&w, count);
+        for (i = 0; i < OGS2_VM_VAR_COUNT; i++)
+            if (vars[i] != 0) {
+                sw_u32(&w, i);
+                sw_u32(&w, (uint32_t)vars[i]);
+            }
+    }
+    count = 0;
+    for (i = 0; i < OGS2_VM_STR_COUNT; i++)
+        if (vm->str_var_lens[i] > 0)
+            count++;
+    sw_u32(&w, count);
+    for (i = 0; i < OGS2_VM_STR_COUNT; i++)
+        if (vm->str_var_lens[i] > 0) {
+            sw_u32(&w, i);
+            sw_str(&w, vm->str_vars[i], vm->str_var_lens[i]);
+        }
+    sw_u32(&w, vm->frame_count);
+    for (i = 0; i < vm->frame_count; i++) {
+        sw_str(&w, vm->frames[i].name, strlen(vm->frames[i].name));
+        sw_u32(&w, vm->frames[i].ip);
+    }
+    sw_u32(&w, vm->gosub_count);
+    for (i = 0; i < vm->gosub_count; i++) {
+        sw_u32(&w, vm->gosubs[i].frame);
+        sw_u32(&w, vm->gosubs[i].ip);
+    }
+    sw_u32(&w, vm->if_count);
+    for (i = 0; i < vm->if_count; i++) {
+        sw_u32(&w, vm->ifs[i].depth);
+        sw_u32(&w, (uint32_t)vm->ifs[i].taken);
+    }
+    sw_u32(&w, vm->choice_count);
+    for (i = 0; i < vm->choice_count; i++) {
+        sw_str(&w, vm->choices[i].label, strlen(vm->choices[i].label));
+        sw_str(&w, vm->choices[i].text, vm->choices[i].text_len);
+        sw_u32(&w, (uint32_t)vm->choices[i].enabled);
+    }
+    *out_size = w.pos;
+    return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
+}
+
+typedef struct save_reader {
+    const uint8_t *p;
+    size_t left;
+} save_reader;
+
+static int sr_bytes(save_reader *r, const uint8_t **out, size_t len)
+{
+    if (r->left < len)
+        return 0;
+    *out = r->p;
+    r->p += len;
+    r->left -= len;
+    return 1;
+}
+static int sr_u32(save_reader *r, uint32_t *out)
+{
+    const uint8_t *b;
+    if (!sr_bytes(r, &b, 4))
+        return 0;
+    *out = ogs2_rd32(b);
+    return 1;
+}
+static int sr_str(save_reader *r, const uint8_t **out, uint32_t *len)
+{
+    return sr_u32(r, len) && sr_bytes(r, out, *len);
+}
+
+ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
+{
+    save_reader r;
+    const uint8_t *magic;
+    uint32_t ver, count, i;
+    int s;
+    if (!vm || !buf)
+        return OGS2_ERR_INVAL;
+    r.p = buf;
+    r.left = size;
+    if (!sr_bytes(&r, &magic, 8) || memcmp(magic, "OGS2SAVE", 8) != 0 ||
+        !sr_u32(&r, &ver) || ver != 1)
+        return OGS2_ERR_FORMAT;
+    /* 先清运行状态，变量全清后按稀疏表恢复 */
+    clear_choices(vm);
+    vm->frame_count = 0;
+    vm->gosub_count = 0;
+    vm->if_count = 0;
+    memset(vm->vars_v, 0, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    memset(vm->vars_g, 0, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    for (s = 0; s < OGS2_VM_STR_COUNT; s++) {
+        free(vm->str_vars[s]);
+        vm->str_vars[s] = NULL;
+        vm->str_var_lens[s] = 0;
+    }
+    if (!sr_u32(&r, &vm->rng))
+        return OGS2_ERR_TRUNCATED;
+    {
+        uint32_t flag;
+        const uint8_t *flags;
+        if (!sr_u32(&r, &flag) || !sr_bytes(&r, &flags, 4))
+            return OGS2_ERR_TRUNCATED;
+        vm->sys_flag = (int32_t)flag;
+        vm->done = flags[0] != 0;
+        vm->collecting = flags[1] != 0;
+        vm->pending_choice = flags[2] != 0;
+    }
+    for (s = 0; s < 2; s++) {
+        int32_t *vars = s == 0 ? vm->vars_v : vm->vars_g;
+        if (!sr_u32(&r, &count) || count > OGS2_VM_VAR_COUNT)
+            return OGS2_ERR_FORMAT;
+        for (i = 0; i < count; i++) {
+            uint32_t idx, val;
+            if (!sr_u32(&r, &idx) || !sr_u32(&r, &val) ||
+                idx >= OGS2_VM_VAR_COUNT)
+                return OGS2_ERR_FORMAT;
+            vars[idx] = (int32_t)val;
+        }
+    }
+    if (!sr_u32(&r, &count) || count > OGS2_VM_STR_COUNT)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < count; i++) {
+        uint32_t idx, len;
+        const uint8_t *bytes;
+        if (!sr_u32(&r, &idx) || idx >= OGS2_VM_STR_COUNT ||
+            !sr_str(&r, &bytes, &len) || len > OGS2_VM_STR_MAX)
+            return OGS2_ERR_FORMAT;
+        vm->str_vars[idx] = (uint8_t *)malloc(len ? len : 1);
+        if (!vm->str_vars[idx])
+            return OGS2_ERR_NOMEM;
+        memcpy(vm->str_vars[idx], bytes, len);
+        vm->str_var_lens[idx] = len;
+    }
+    if (!sr_u32(&r, &count) || count > OGS2_VM_FRAMES)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < count; i++) {
+        const uint8_t *name;
+        uint32_t name_len, ip;
+        const ogs2_scw *scw = NULL;
+        ogs2_err err;
+        if (!sr_str(&r, &name, &name_len) || name_len >= OGS2_VM_NAME_MAX ||
+            !sr_u32(&r, &ip))
+            return OGS2_ERR_FORMAT;
+        err = load_named(vm, name, name_len, &scw);
+        if (err != OGS2_OK || !scw || ip > scw->instr_count)
+            return OGS2_ERR_FORMAT;
+        err = push_script(vm, scw, name, name_len);
+        if (err != OGS2_OK)
+            return err;
+        vm->frames[vm->frame_count - 1].ip = ip;
+    }
+    if (!sr_u32(&r, &count) || count > OGS2_VM_GOSUBS)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < count; i++) {
+        uint32_t frame, ip;
+        if (!sr_u32(&r, &frame) || !sr_u32(&r, &ip) ||
+            frame >= OGS2_VM_FRAMES)
+            return OGS2_ERR_FORMAT;
+        vm->gosubs[vm->gosub_count].frame = frame;
+        vm->gosubs[vm->gosub_count].ip = ip;
+        vm->gosub_count++;
+    }
+    if (!sr_u32(&r, &count) || count > OGS2_VM_IFS)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < count; i++) {
+        uint32_t depth, taken;
+        if (!sr_u32(&r, &depth) || !sr_u32(&r, &taken))
+            return OGS2_ERR_FORMAT;
+        vm->ifs[vm->if_count].depth = depth;
+        vm->ifs[vm->if_count].taken = taken != 0;
+        vm->if_count++;
+    }
+    if (!sr_u32(&r, &count) || count > OGS2_VM_CHOICES)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < count; i++) {
+        const uint8_t *label, *text;
+        uint32_t label_len, text_len, enabled;
+        ogs2_choice *choice;
+        if (!sr_str(&r, &label, &label_len) ||
+            label_len >= OGS2_VM_NAME_MAX || !sr_str(&r, &text, &text_len) ||
+            text_len > 4096 || !sr_u32(&r, &enabled))
+            return OGS2_ERR_FORMAT;
+        choice = &vm->choices[vm->choice_count];
+        memset(choice, 0, sizeof(*choice));
+        memcpy(choice->label, label, label_len);
+        choice->label[label_len] = '\0';
+        choice->owned_text = (uint8_t *)malloc(text_len ? text_len : 1);
+        if (!choice->owned_text)
+            return OGS2_ERR_NOMEM;
+        memcpy(choice->owned_text, text, text_len);
+        choice->text = choice->owned_text;
+        choice->text_len = text_len;
+        choice->enabled = enabled != 0;
+        vm->choice_count++;
+    }
+    vm->last_error = OGS2_OK;
+    return OGS2_OK;
 }

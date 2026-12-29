@@ -1,0 +1,151 @@
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ogs2_audio.h"
+#include "ogg_sample.h"
+
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { \
+    printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+static void wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+static void wr32(uint8_t *p, uint32_t v)
+{
+    wr16(p, (uint16_t)v);
+    wr16(p + 2, (uint16_t)(v >> 16));
+}
+
+/* 生成 16-bit PCM WAVE：rate 采样率、channels 声道、frames 帧正弦。 */
+static uint8_t *make_wav(int rate, int channels, int frames, int amp,
+                         size_t *out_size)
+{
+    size_t data_bytes = (size_t)frames * channels * 2;
+    uint8_t *buf = (uint8_t *)malloc(44 + data_bytes);
+    int i, ch;
+    memcpy(buf, "RIFF", 4);
+    wr32(buf + 4, (uint32_t)(36 + data_bytes));
+    memcpy(buf + 8, "WAVEfmt ", 8);
+    wr32(buf + 16, 16);
+    wr16(buf + 20, 1);
+    wr16(buf + 22, (uint16_t)channels);
+    wr32(buf + 24, (uint32_t)rate);
+    wr32(buf + 28, (uint32_t)(rate * channels * 2));
+    wr16(buf + 32, (uint16_t)(channels * 2));
+    wr16(buf + 34, 16);
+    memcpy(buf + 36, "data", 4);
+    wr32(buf + 40, (uint32_t)data_bytes);
+    for (i = 0; i < frames; i++)
+        for (ch = 0; ch < channels; ch++) {
+            double t = (double)i / rate;
+            int16_t s = (int16_t)(amp * sin(2 * 3.14159265 * 440 * t));
+            wr16(buf + 44 + ((size_t)i * channels + ch) * 2, (uint16_t)s);
+        }
+    *out_size = 44 + data_bytes;
+    return buf;
+}
+
+static long peak(const int16_t *pcm, size_t frames)
+{
+    long m = 0;
+    size_t i;
+    for (i = 0; i < frames * 2; i++) {
+        long v = pcm[i] < 0 ? -(long)pcm[i] : pcm[i];
+        if (v > m)
+            m = v;
+    }
+    return m;
+}
+
+int main(void)
+{
+    ogs2_audio *a = ogs2_audio_new();
+    static int16_t pcm[44100 * 2];
+    uint8_t *wav;
+    size_t wav_size;
+    CHECK(a != NULL);
+
+    /* 静音渲染 */
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak(pcm, 4410) == 0);
+    CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_BGM));
+
+    /* WAVE BGM 循环：22050Hz 0.25s，渲染 1s 应一直有声（循环+重采样） */
+    wav = make_wav(22050, 1, 5512, 16000, &wav_size);
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_BGM, wav, wav_size, 1, 0) == OGS2_OK);
+    CHECK(ogs2_audio_playing(a, OGS2_AUDIO_BGM));
+    ogs2_audio_render(a, pcm, 44100);
+    CHECK(peak(pcm, 44100) > 8000);
+    CHECK(ogs2_audio_playing(a, OGS2_AUDIO_BGM)); /* 循环未停 */
+    /* 淡出停止 */
+    ogs2_audio_stop(a, OGS2_AUDIO_BGM, 100);
+    ogs2_audio_render(a, pcm, 44100);
+    CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_BGM));
+    CHECK(peak(pcm + 22050 * 2, 22050) == 0);
+    free(wav);
+
+    /* SE 多路 + 播完自动停 */
+    wav = make_wav(44100, 2, 4410, 12000, &wav_size); /* 0.1s */
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, wav, wav_size, 0, 0) == OGS2_OK);
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, wav, wav_size, 0, 0) == OGS2_OK);
+    CHECK(ogs2_audio_playing(a, OGS2_AUDIO_SE));
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak(pcm, 4410) > 8000);
+    ogs2_audio_render(a, pcm, 44100);
+    CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_SE));
+    free(wav);
+
+    /* 音量：主音量 0 静音，分路音量生效 */
+    wav = make_wav(44100, 1, 44100, 16000, &wav_size);
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_VOICE, wav, wav_size, 0, 0) == OGS2_OK);
+    ogs2_audio_set_master_volume(a, 0);
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak(pcm, 4410) == 0);
+    ogs2_audio_set_master_volume(a, 100);
+    ogs2_audio_set_volume(a, OGS2_AUDIO_VOICE, 25);
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak(pcm, 4410) > 1000 && peak(pcm, 4410) < 8000);
+    ogs2_audio_stop_all(a);
+    CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_VOICE));
+    free(wav);
+
+    /* OGG Vorbis 流式解码（合成样本） */
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_BGM, ogg_sample,
+                          sizeof(ogg_sample), 0, 0) == OGS2_OK);
+    ogs2_audio_render(a, pcm, 22050); /* 0.5s 源 22050Hz，渲染 0.5s */
+    CHECK(peak(pcm, 22050) > 4000);
+    ogs2_audio_render(a, pcm, 44100);
+    CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_BGM)); /* 非循环播完 */
+    /* OGG 循环 */
+    CHECK(ogs2_audio_play(a, OGS2_AUDIO_BGM, ogg_sample,
+                          sizeof(ogg_sample), 1, 0) == OGS2_OK);
+    ogs2_audio_render(a, pcm, 44100);
+    CHECK(ogs2_audio_playing(a, OGS2_AUDIO_BGM));
+    CHECK(peak(pcm + 33075 * 2, 11025) > 1000); /* 第二圈仍有声 */
+    ogs2_audio_stop_all(a);
+
+    /* 坏数据被拒不崩 */
+    {
+        const uint8_t junk[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const uint8_t ogg_junk[] = {'O', 'g', 'g', 'S', 0, 0, 0, 0};
+        CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, junk, sizeof(junk),
+                              0, 0) == OGS2_ERR_FORMAT);
+        CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, ogg_junk, sizeof(ogg_junk),
+                              0, 0) == OGS2_ERR_FORMAT);
+        CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, NULL, 0, 0, 0) ==
+              OGS2_ERR_INVAL);
+    }
+
+    ogs2_audio_free(a);
+    if (failures) {
+        printf("audio_test: %d failures\n", failures);
+        return 1;
+    }
+    printf("audio_test: ok\n");
+    return 0;
+}

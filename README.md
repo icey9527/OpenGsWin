@@ -23,14 +23,15 @@ engine (GsWin2 first, other versions later), targeting very low-end hardware.
 
 ## 目录 / Layout
 
-- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`、`render/`、`text/`、`engine/`，后续 `audio/`
+- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`、`render/`、`text/`、`audio/`、`engine/`
 - `platform/` 各平台壳：`android/`、`ios/`、`psv/`、`desktop/`
 - `docs/` 文档；`tests/` 测试；`tools/` 离线工具
 
 ## 状态 / Status
 
 核心已通：PAK/LZSS/SCW 298 脚本 / 49,096 指令 / 0 错误；VM+渲染+文字+引擎
-可连跑剧情（BG/CHARA/MSG/选择肢），iOS 壳与 CI 出 IPA（声音打桩）。
+可连跑剧情（BG/CHARA/MSG/选择肢）；声音混音（BGM 循环/SE 8 路/语音，
+OGG Vorbis+WAVE，淡入淡出）与存读档（自定格式多槽位）已接，iOS 壳与 CI 出 IPA。
 `make test PAK=...` 全量 ASan 测试。
 opcode 普查见 [docs/opcode-census.md](docs/opcode-census.md)。
 
