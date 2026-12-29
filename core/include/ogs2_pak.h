@@ -30,6 +30,11 @@ ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
 /* 按名查找（ASCII 大小写不敏感），找不到返回 OGS2_ERR_RANGE。 */
 ogs2_err ogs2_pak_find(const ogs2_pak *pak, const char *name,
                        ogs2_pak_entry *entry);
+/* 多包覆盖查找：paks 按优先级从高到低排列（如 chs.pak 在原版 pak 之前），
+   先找到的条目胜出，原版资源不改动。资源来源优先级由壳层决定：
+   数据目录（Documents/game/）> app bundle 内置 game/。 */
+ogs2_err ogs2_pak_set_find(const ogs2_pak *const *paks, size_t pak_count,
+                           const char *name, ogs2_pak_entry *entry);
 
 #ifdef __cplusplus
 }

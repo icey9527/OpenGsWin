@@ -149,3 +149,22 @@ ogs2_err ogs2_pak_find(const ogs2_pak *pak, const char *name,
     }
     return OGS2_ERR_RANGE;
 }
+
+ogs2_err ogs2_pak_set_find(const ogs2_pak *const *paks, size_t pak_count,
+                           const char *name, ogs2_pak_entry *entry)
+{
+    size_t i;
+    if (!paks || !name || !entry)
+        return OGS2_ERR_INVAL;
+    for (i = 0; i < pak_count; i++) {
+        ogs2_err err;
+        if (!paks[i])
+            continue;
+        err = ogs2_pak_find(paks[i], name, entry);
+        if (err == OGS2_OK)
+            return OGS2_OK;
+        if (err != OGS2_ERR_RANGE)
+            return err;
+    }
+    return OGS2_ERR_RANGE;
+}

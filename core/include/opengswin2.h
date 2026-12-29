@@ -55,6 +55,26 @@ typedef struct ogs2_platform {
     uint32_t (*now_ms)(void *user);
 } ogs2_platform;
 
+/* 小菜单设置（触屏操作）：编码、文字速度、缩放、音量；存读档入口在壳层。 */
+typedef enum ogs2_text_encoding {
+    OGS2_ENCODING_CP932 = 0,
+    OGS2_ENCODING_GBK
+} ogs2_text_encoding;
+
+typedef enum ogs2_scale_mode {
+    OGS2_SCALE_INTEGER = 0, /* 整数倍 */
+    OGS2_SCALE_FIT          /* 等比铺满 */
+} ogs2_scale_mode;
+
+typedef struct ogs2_settings {
+    ogs2_text_encoding encoding;
+    int text_speed;       /* 0=瞬间显示，越大越慢（毫秒/字） */
+    ogs2_scale_mode scale;
+    int volume;           /* 0..100 */
+} ogs2_settings;
+
+void ogs2_settings_default(ogs2_settings *settings);
+
 const char *ogs2_version(void);
 const char *ogs2_err_str(ogs2_err err);
 

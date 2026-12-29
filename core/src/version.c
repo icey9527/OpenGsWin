@@ -17,3 +17,13 @@ const char *ogs2_err_str(ogs2_err err)
     }
     return "unknown error";
 }
+
+void ogs2_settings_default(ogs2_settings *settings)
+{
+    if (!settings)
+        return;
+    settings->encoding = OGS2_ENCODING_CP932;
+    settings->text_speed = 30;
+    settings->scale = OGS2_SCALE_INTEGER;
+    settings->volume = 80;
+}
