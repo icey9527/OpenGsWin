@@ -6,5 +6,7 @@
 - 指令：opcode u32 + 总长 u32 + 头共 24 字节 + 参数体；指令表首 u32 为指令在代码区的偏移。
 - 输入触摸点按为主，不适配物理按键。
 - 两种形态同一核心：通用运行器读数据目录 Documents/game/ 的原版 pak；单游戏版资源打进 bundle game/（仅本地自用，不进公开 Release）。查找优先级：数据目录 > bundle，chs.pak > 原版 pak。
-- 小菜单（触屏）：编码 CP932/GBK、文字速度、缩放整数倍/等比铺满、音量、存读档。
+- 小菜单（触屏）：编码 CP932/CP936/UTF-8、文字速度、缩放整数倍/等比铺满、音量、存读档。
 - GRP：头 40 字节（comp_size、raw_size、magic 0x0F53FFFF、ver=1、w、h、bpp），载荷 LZSS（comp_size=0 为未压缩）；8bpp=调色板 BGRA 1024 字节+索引，24bpp=BGR，32bpp=BGRA；alpha 全零视为不透明。
+- 资源名全无扩展名：按名字精确匹配，类型按所属 PAK 类别+opcode 上下文（必要时 magic）判定，不看扩展名。
+- VM（core/src/vm/）：V/G 整数变量、S 字符串变量 500 槽×128B，字符串按字节存；比较 0x34:> 0x35:>= 0x36:< 0x37:<= 0x38:!= 0x39:==（sub_4094f0 原始语义）；FILL 为起始+个数+值；MSG/WAIT 类抛事件，未实现 opcode 打桩计数不静默跳过。
