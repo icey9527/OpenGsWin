@@ -63,7 +63,7 @@ SDL_CFLAGS ?= $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cfla
 SDL_LIBS ?= $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs)
 build/opengswin: platform/linux/main.c libopengswin2.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(SDL_CFLAGS) $< -L. -lopengswin2 $(SDL_LIBS) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(SDL_CFLAGS) $< -L. -lopengswin2 $(SDL_LIBS) $(LDFLAGS) -lm -o $@
 
 linux: build/opengswin
 
