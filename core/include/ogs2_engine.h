@@ -45,6 +45,14 @@ void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
 /* 启动脚本（MAINLOOP 优先，找不到依次试 START/TITLE/首个 SCR 条目）。 */
 ogs2_err ogs2_engine_start(ogs2_engine *eng);
+/* 启动指定脚本（如 TITLE 入口：logo+主菜单，MENU 选择后进 MAINLOOP）。 */
+ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name);
+const char *ogs2_engine_script_name(const ogs2_engine *eng);
+/* 主菜单（MENU_INIT/BTN/RUN）：RUN 时暂停等待选择，方向键+A 或点按按钮。
+   选择后继续执行脚本（START 分支进 MAINLOOP）。 */
+uint32_t ogs2_engine_menu_count(const ogs2_engine *eng);
+void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
+                           int *x, int *y, int *w, int *h);
 /* 每帧调用：推进 VM 到等待点（MSG/选择肢/WAIT/结束），更新文字与淡入淡出。 */
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms);
 /* 点按（逻辑坐标）：推进文字/剧情，或点选选择肢。 */

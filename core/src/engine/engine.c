@@ -38,6 +38,9 @@ struct ogs2_engine {
     void *audio_user;
     int waiting_msg;
     int waiting_choice;
+    int waiting_menu;
+    int menu_btns[16][4];
+    int menu_count;
     int32_t wait_ms;
     int done;
     char status[128];
@@ -174,6 +177,40 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
     return &eng->settings;
 }
 
+ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
+{
+    if (!eng || !name)
+        return OGS2_ERR_INVAL;
+    if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
+        set_status(eng, "running");
+        return OGS2_OK;
+    }
+    return OGS2_ERR_RANGE;
+}
+
+const char *ogs2_engine_script_name(const ogs2_engine *eng)
+{
+    return eng ? ogs2_vm_script_name(eng->vm) : "";
+}
+
+uint32_t ogs2_engine_menu_count(const ogs2_engine *eng)
+{
+    return eng && eng->waiting_menu ? (uint32_t)eng->menu_count : 0;
+}
+
+void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
+                           int *x, int *y, int *w, int *h)
+{
+    if (!eng || index >= (uint32_t)eng->menu_count) {
+        *x = *y = *w = *h = 0;
+        return;
+    }
+    *x = eng->menu_btns[index][0];
+    *y = eng->menu_btns[index][1];
+    *w = eng->menu_btns[index][2];
+    *h = eng->menu_btns[index][3];
+}
+
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
     static const char *names[] = { "MAINLOOP", "START", "TITLE", "MAIN" };
@@ -278,8 +315,23 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 171: /* SE_FADE */
         play_audio(eng, 1, NULL, 0, 1);
         break;
+    case 172: /* MENU_INIT */
+        eng->menu_count = 0;
+        eng->waiting_menu = 0;
+        break;
+    case 177: /* MENU_BTN：args = 类型,x,y,w,h,图源x,图源y,... */
+        if (eng->menu_count < 16 && ev->arg_count >= 5) {
+            int *b = eng->menu_btns[eng->menu_count++];
+            b[0] = ev->args[1]; b[1] = ev->args[2];
+            b[2] = ev->args[3]; b[3] = ev->args[4];
+        }
+        break;
+    case 174: /* MENU_RUN：暂停等待选择，点按/按键选按钮后继续 */
+        if (eng->menu_count > 0)
+            eng->waiting_menu = 1;
+        break;
     default:
-        break; /* EFFECT/SPRITE/MENU/ANIM/THUMB/MOVIE 等先打桩 */
+        break; /* EFFECT/SPRITE/ANIM/THUMB/MOVIE 等先打桩 */
     }
 }
 
@@ -292,7 +344,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         ogs2_textbox_update(&eng->box, dt_ms, eng->settings.text_speed);
         return;
     }
-    if (eng->waiting_choice)
+    if (eng->waiting_choice || eng->waiting_menu)
         return;
     if (eng->wait_ms > 0) {
         eng->wait_ms -= (int32_t)dt_ms;
@@ -307,6 +359,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             continue;
         if (st == OGS2_VM_STUB) {
             handle_stub(eng, &ev);
+            if (eng->waiting_menu)
+                return;
             continue;
         }
         if (st == OGS2_VM_EVENT) {
@@ -354,6 +408,18 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
     if (!eng || eng->done)
         return;
+    if (eng->waiting_menu) {
+        int i;
+        for (i = 0; i < eng->menu_count; i++) {
+            int *b = eng->menu_btns[i];
+            if (x >= b[0] && x < b[0] + b[2] && y >= b[1] &&
+                y < b[1] + b[3]) {
+                eng->waiting_menu = 0;
+                return;
+            }
+        }
+        return;
+    }
     if (eng->waiting_choice) {
         uint32_t i, count = ogs2_engine_choice_count(eng);
         for (i = 0; i < count; i++) {

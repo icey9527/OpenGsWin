@@ -276,9 +276,18 @@ static int menu_adjust(shell *sh, int dir)
 static int action_confirm(shell *sh)
 {
     uint32_t n = ogs2_engine_choice_count(sh->eng);
+    uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open)
         return menu_adjust(sh, 1);
-    if (n > 0) {
+    if (mn > 0) {
+        int x, y, w, h;
+        if (sh->choice_sel < 0 || sh->choice_sel >= (int)mn)
+            sh->choice_sel = 0;
+        ogs2_engine_menu_rect(sh->eng, (uint32_t)sh->choice_sel,
+                              &x, &y, &w, &h);
+        ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
+        sh->choice_sel = 0;
+    } else if (n > 0) {
         int x, y, w, h;
         if (sh->choice_sel < 0 || sh->choice_sel >= (int)n)
             sh->choice_sel = 0;
@@ -295,8 +304,11 @@ static int action_confirm(shell *sh)
 static void action_move(shell *sh, int dir)
 {
     uint32_t n = ogs2_engine_choice_count(sh->eng);
+    uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open) {
         sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+    } else if (mn > 0) {
+        sh->choice_sel = (sh->choice_sel + dir + (int)mn) % (int)mn;
     } else if (n > 0) {
         sh->choice_sel = (sh->choice_sel + dir + (int)n) % (int)n;
     }
@@ -352,7 +364,9 @@ int main(int argc, char **argv)
     if (sh.atlas.data)
         ogs2_engine_set_atlas(sh.eng, &sh.atlas);
 
-    started = ogs2_engine_start(sh.eng) == OGS2_OK;
+    /* 入口 TITLE（logo+主菜单），找不到再退回默认入口 */
+    started = ogs2_engine_start_script(sh.eng, "TITLE") == OGS2_OK ||
+              ogs2_engine_start(sh.eng) == OGS2_OK;
     if (!started) {
         snprintf(sh.status, sizeof(sh.status),
                  "No game data found.\n\n"
@@ -540,6 +554,19 @@ int main(int argc, char **argv)
                           ogs2_rgb565(255, 255, 0), 3);
                 draw_text(sh.fb_copy, 60, 130, sh.status,
                           ogs2_rgb565(255, 255, 255), 2);
+            } else if (ogs2_engine_menu_count(sh.eng) > 0 && !sh.menu_open) {
+                int x, y, w, h;
+                uint32_t mn = ogs2_engine_menu_count(sh.eng);
+                if (sh.choice_sel < 0 || sh.choice_sel >= (int)mn)
+                    sh.choice_sel = 0;
+                ogs2_engine_menu_rect(sh.eng, (uint32_t)sh.choice_sel,
+                                      &x, &y, &w, &h);
+                fill_rect(sh.fb_copy, x, y, w, 3, ogs2_rgb565(255, 255, 0));
+                fill_rect(sh.fb_copy, x, y + h - 3, w, 3,
+                          ogs2_rgb565(255, 255, 0));
+                fill_rect(sh.fb_copy, x, y, 3, h, ogs2_rgb565(255, 255, 0));
+                fill_rect(sh.fb_copy, x + w - 3, y, 3, h,
+                          ogs2_rgb565(255, 255, 0));
             } else if (nchoices > 0 && !sh.menu_open) {
                 int x, y, w, h;
                 if (sh.choice_sel < 0 || sh.choice_sel >= (int)nchoices)

@@ -71,8 +71,30 @@ int main(int argc, char **argv)
         CHECK(eng != NULL);
         CHECK(ogs2_engine_add_pak(eng, OGS2_PAK_SCR, data,
                                   (size_t)size) == OGS2_OK);
-        CHECK(ogs2_engine_start(eng) == OGS2_OK);
+        /* 入口 TITLE：logo 后脚本进 MAINLOOP 或主菜单，菜单选首项继续 */
+        CHECK(ogs2_engine_start_script(eng, "TITLE") == OGS2_OK);
         ogs2_engine_settings(eng)->text_speed = 0;
+        for (i = 0; i < 600; i++) {
+            ogs2_engine_update(eng, 100);
+            if (ogs2_engine_menu_count(eng) > 0) {
+                int x, y, w, h;
+                ogs2_engine_menu_rect(eng, 0, &x, &y, &w, &h);
+                CHECK(w > 0 && h > 0);
+                ogs2_engine_tap(eng, x + w / 2, y + h / 2);
+            } else if (ogs2_engine_choice_count(eng) > 0) {
+                int x, y, w, h;
+                ogs2_engine_choice_rect(eng, 0, &x, &y, &w, &h);
+                ogs2_engine_tap(eng, x + w / 2, y + h / 2);
+            } else {
+                ogs2_engine_tap(eng, 400, 300);
+            }
+            if (strcmp(ogs2_engine_script_name(eng), "MAINLOOP") == 0 ||
+                ogs2_engine_msg_active(eng))
+                break;
+        }
+        printf("engine: TITLE walk script=%s menu=%u\n",
+               ogs2_engine_script_name(eng), ogs2_engine_menu_count(eng));
+        CHECK(!ogs2_engine_done(eng));
         for (i = 0; i < 3000 && !ogs2_engine_done(eng); i++) {
             ogs2_engine_update(eng, 16);
             if (ogs2_engine_msg_active(eng))
