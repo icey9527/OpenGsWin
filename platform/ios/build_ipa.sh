@@ -9,7 +9,7 @@ MIN=${MIN_IOS:-7.0}
 APP=build/ios/Payload/OpenGsWin2.app
 rm -rf build/ios
 mkdir -p "$APP"
-clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
+${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   -O2 -std=c99 -Wall -Wextra -Icore/include \
   core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c \
   core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \

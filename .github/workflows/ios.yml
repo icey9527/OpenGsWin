@@ -8,16 +8,37 @@ on:
         description: '单游戏打包开关（CI 无游戏数据，仅占位；本地用 BUNDLE_GAME_DIR）'
         type: boolean
         default: false
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   ipa:
     runs-on: macos-26
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CC: ccache clang
     steps:
       - uses: actions/checkout@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ios-ccache-v1
+          restore-keys: |
+            ios-ccache-
+      - name: Ensure ccache
+        run: command -v ccache || brew install ccache
       - name: Core tests
         run: make ASAN=1 test
       - name: Build IPA
-        run: ./platform/ios/build_ipa.sh
+        run: ./platform/ios/build_ipa.sh && ccache -s || true
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenGsWin2-ipa
+          name: OpenGsWin-ipa
           path: build/OpenGsWin2.ipa
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ios-ccache-v1
