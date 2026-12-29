@@ -12,7 +12,7 @@ mkdir -p "$APP"
 # stb_vorbis.c 由 audio.c 直接 include，不要单独编（会重复符号）
 ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   -O2 -std=c99 -Wall -Wextra -Icore/include \
-  core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c \
+  core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c core/src/pak/inflate.c \
   core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \
   core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c \
   -fno-objc-arc -framework UIKit -framework Foundation \
