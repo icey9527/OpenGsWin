@@ -1,9 +1,9 @@
-# OpenGsWin2
+# OpenGsWin
 
-GsWin2 引擎的开源跨平台重实现，目标是极低配置老设备也能流畅运行。
+GsWin 引擎的开源跨平台重实现，当前支持 GsWin2，以后扩展其他版本，目标是极低配置老设备也能流畅运行。
 
-An open-source, cross-platform reimplementation of the GsWin2 visual novel
-engine, targeting very low-end hardware.
+An open-source, cross-platform reimplementation of the GsWin visual novel
+engine (GsWin2 first, other versions later), targeting very low-end hardware.
 
 ## 目标平台 / Targets
 
