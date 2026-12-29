@@ -26,9 +26,7 @@ engine, targeting very low-end hardware.
 （见 [docs/opcode-census.md](docs/opcode-census.md)）：实际用到的
 opcode 正好 55 个，调度器其余 70 个本游戏不用。
 
-本仓库不包含任何游戏数据，需要自备正版游戏文件。
-
-This repository contains no game data; you need your own copy of the game.
+不含游戏数据，自备。
 
 ## 相关项目 / Related
 
