@@ -23,15 +23,15 @@ engine, targeting very low-end hardware.
 
 ## 目录 / Layout
 
-- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`，后续 `render/`、`audio/`
+- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`、`render/`、`text/`、`engine/`，后续 `audio/`
 - `platform/` 各平台壳：`android/`、`ios/`、`psv/`、`desktop/`
 - `docs/` 文档；`tests/` 测试；`tools/` 离线工具
 
 ## 状态 / Status
 
-无头核心与 VM 已通：PAK/LZSS/SCW 全量解析 298 脚本 / 49,096 指令 / 0 错误；
-VM 从 MAINLOOP 连跑 20 次选择肢、11,601 步、5,623 条 MSG 无错误，
-画面/音频类 opcode 先打桩计数（`make test PAK=...`）。
+核心已通：PAK/LZSS/SCW 298 脚本 / 49,096 指令 / 0 错误；VM+渲染+文字+引擎
+可连跑剧情（BG/CHARA/MSG/选择肢），iOS 壳与 CI 出 IPA（声音打桩）。
+`make test PAK=...` 全量 ASan 测试。
 opcode 普查见 [docs/opcode-census.md](docs/opcode-census.md)。
 
 不含游戏数据，自备。

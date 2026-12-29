@@ -751,21 +751,70 @@ static ogs2_vm_status vm_event(ogs2_vm_event *ev, uint32_t opcode,
         ev->text_len = text_len;
         ev->aux = aux;
         ev->aux_len = aux_len;
+        memset(ev->args, 0, sizeof(ev->args));
+        ev->arg_count = 0;
     }
     return OGS2_VM_EVENT;
 }
 
-static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev, uint32_t opcode)
+static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
+                              const ogs2_scw *scw, const ogs2_instr *instr)
 {
+    uint32_t opcode = instr->opcode;
     if (opcode < OGS2_VM_OPCODE_SLOTS)
         vm->stub_counts[opcode]++;
     if (ev) {
+        const uint8_t *args[16];
+        uint32_t counts[16];
+        int argc, i;
+        memset(ev, 0, sizeof(*ev));
         ev->opcode = opcode;
         ev->arg = -1;
-        ev->text = NULL;
-        ev->text_len = 0;
-        ev->aux = NULL;
-        ev->aux_len = 0;
+        /* 通用参数尽力解析：字符串首参进 text，整数参进 args。
+           尾部 -1 填充等非通用尾巴解析失败就停，已得参数保留。 */
+        argc = read_args(instr->body, instr->body_len, args, counts, 16);
+        if (argc < 0) {
+            /* 逐个试读，读到坏尾巴为止 */
+            ogs2_cursor cur;
+            cur.p = instr->body;
+            cur.left = instr->body_len;
+            argc = 0;
+            while (argc < 16 &&
+                   cur_arg(&cur, &args[argc], &counts[argc]) == OGS2_OK)
+                argc++;
+        }
+        for (i = 0; i < argc && ev->arg_count < 8; i++) {
+            ogs2_node node;
+            if (counts[i] == 0) {
+                ev->arg_count++;
+                continue;
+            }
+            node_at(args[i], 0, &node);
+            if (node.kind == 2 || node.kind == 16 || node.kind == 32) {
+                if (!ev->text) {
+                    uint8_t buf[512];
+                    size_t len = 0;
+                    if (eval_str(vm, scw, args[i], counts[i], buf,
+                                 sizeof(buf), &len) == OGS2_OK &&
+                        node.kind == 2 && node.value >= 0 &&
+                        ogs2_scw_string_at(scw, (uint32_t)node.value,
+                                           &ev->text, &ev->text_len) == OGS2_OK) {
+                        /* text 指向脚本字符串区 */
+                    } else if (len > 0) {
+                        /* 拼接字符串无稳定存储，退化为不给 text */
+                        ev->text = NULL;
+                        ev->text_len = 0;
+                    }
+                }
+            } else {
+                int32_t value = 0;
+                if (eval_int(vm, scw, args[i], counts[i], &value) == OGS2_OK)
+                    ev->args[ev->arg_count] = value;
+            }
+            ev->arg_count++;
+        }
+        if (ev->arg_count > 0)
+            ev->arg = ev->args[0];
     }
     return OGS2_VM_STUB;
 }
@@ -1066,6 +1115,8 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             ev->text_len = 0;
             ev->aux = NULL;
             ev->aux_len = 0;
+            memset(ev->args, 0, sizeof(ev->args));
+            ev->arg_count = 0;
         }
         return OGS2_VM_CHOICE;
     case 152: { /* IF：头 24 字节，f1=嵌套深度，f2=下一分支指令下标 */
@@ -1145,7 +1196,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         vm->if_count--;
         break;
     default:
-        return vm_stub(vm, ev, instr.opcode);
+        return vm_stub(vm, ev, scw, &instr);
     }
 
     if (err != OGS2_OK) {
@@ -1268,6 +1319,18 @@ int ogs2_vm_choice_enabled(const ogs2_vm *vm, uint32_t index)
     if (!vm || index >= vm->choice_count)
         return 0;
     return vm->choices[index].enabled;
+}
+
+ogs2_err ogs2_vm_choice_text(const ogs2_vm *vm, uint32_t index,
+                             const uint8_t **ptr, size_t *len)
+{
+    if (!vm || !ptr || !len)
+        return OGS2_ERR_INVAL;
+    if (index >= vm->choice_count)
+        return OGS2_ERR_RANGE;
+    *ptr = vm->choices[index].text;
+    *len = vm->choices[index].text_len;
+    return OGS2_OK;
 }
 
 ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index)

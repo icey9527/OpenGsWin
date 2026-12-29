@@ -30,6 +30,10 @@ typedef struct ogs2_vm_event {
     size_t text_len;
     const uint8_t *aux;     /* MSG 语音名（无扩展名），无则 NULL */
     size_t aux_len;
+    /* 打桩 opcode 的已求值参数：首个字符串参数进 text（如 BG/CHARA 资源名），
+       整数参数按序进 args（字符串参数位置填 0）。 */
+    int32_t args[8];
+    uint32_t arg_count;
 } ogs2_vm_event;
 
 /* 宿主按名加载脚本（名字无扩展名，精确匹配）。返回的 scw 由宿主持有，
@@ -66,6 +70,9 @@ ogs2_vm_status ogs2_vm_run(ogs2_vm *vm, uint32_t max_steps,
 /* 选择肢（SEL_END 后有效）。文本为原始字节，不打印由调用方决定。 */
 uint32_t ogs2_vm_choice_count(const ogs2_vm *vm);
 int ogs2_vm_choice_enabled(const ogs2_vm *vm, uint32_t index);
+/* 选择肢文本原始字节，越界返回 OGS2_ERR_RANGE。 */
+ogs2_err ogs2_vm_choice_text(const ogs2_vm *vm, uint32_t index,
+                             const uint8_t **ptr, size_t *len);
 ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index);
 
 /* 变量访问：kind 4=V、8=G（整数），16=S（字符串字节）。 */

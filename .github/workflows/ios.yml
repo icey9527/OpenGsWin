@@ -1,0 +1,23 @@
+name: iOS IPA
+on:
+  push:
+    branches: [main, 'feat/**']
+  workflow_dispatch:
+    inputs:
+      bundle_game:
+        description: '单游戏打包开关（CI 无游戏数据，仅占位；本地用 BUNDLE_GAME_DIR）'
+        type: boolean
+        default: false
+jobs:
+  ipa:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests
+        run: make ASAN=1 test
+      - name: Build IPA
+        run: ./platform/ios/build_ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin2-ipa
+          path: build/OpenGsWin2.ipa

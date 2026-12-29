@@ -10,3 +10,5 @@
 - GRP：头 40 字节（comp_size、raw_size、magic 0x0F53FFFF、ver=1、w、h、bpp），载荷 LZSS（comp_size=0 为未压缩）；8bpp=调色板 BGRA 1024 字节+索引，24bpp=BGR，32bpp=BGRA；alpha 全零视为不透明。
 - 资源名全无扩展名：按名字精确匹配，类型按所属 PAK 类别+opcode 上下文（必要时 magic）判定，不看扩展名。
 - VM（core/src/vm/）：V/G 整数变量、S 字符串变量 500 槽×128B，字符串按字节存；比较 0x34:> 0x35:>= 0x36:< 0x37:<= 0x38:!= 0x39:==（sub_4094f0 原始语义）；FILL 为起始+个数+值；MSG/WAIT 类抛事件，未实现 opcode 打桩计数不静默跳过。
+- 文字：CP932/CP936/UTF-8 解码到字形键，图集 `tools/make_atlas.py` 生成（缺失占位方块）；逻辑分辨率 800x600。
+- 引擎（core/src/engine/）：BG/CHARA 按名从 GRP 包加载（BLACK 清除），MSG 逐字+点按，WAIT/PAUSE/选择肢等待点按；EFFECT/SPRITE/MENU/ANIM/THUMB/MOVIE 打桩。
