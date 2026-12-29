@@ -247,6 +247,40 @@ void ogs2_fb_blit_alpha(ogs2_fb *fb, const ogs2_image *img, int x, int y,
     }
 }
 
+void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
+                       int dx, int dy, int sx, int sy, int w, int h,
+                       int alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->rgba || w <= 0 || h <= 0)
+        return;
+    for (yy = 0; yy < h; yy++) {
+        int ty = dy + yy, syy = sy + yy;
+        if (ty < 0 || ty >= fb->height || syy < 0 || syy >= img->height)
+            continue;
+        for (xx = 0; xx < w; xx++) {
+            int tx = dx + xx, sxx = sx + xx;
+            const uint8_t *src;
+            if (tx < 0 || tx >= fb->width || sxx < 0 || sxx >= img->width)
+                continue;
+            src = img->rgba + ((size_t)syy * img->width + sxx) * 4;
+            if (alpha && src[3] == 0)
+                continue;
+            if (!alpha || src[3] == 255) {
+                fb->px[(size_t)ty * fb->width + tx] =
+                    ogs2_rgb565(src[0], src[1], src[2]);
+            } else {
+                int dr, dg, db, a = src[3];
+                expand565(fb->px[(size_t)ty * fb->width + tx], &dr, &dg, &db);
+                fb->px[(size_t)ty * fb->width + tx] = ogs2_rgb565(
+                    (src[0] * a + dr * (255 - a)) / 255,
+                    (src[1] * a + dg * (255 - a)) / 255,
+                    (src[2] * a + db * (255 - a)) / 255);
+            }
+        }
+    }
+}
+
 void ogs2_fb_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b, int t)
 {
     size_t i, n;

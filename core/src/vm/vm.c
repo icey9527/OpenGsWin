@@ -783,7 +783,7 @@ static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
                    cur_arg(&cur, &args[argc], &counts[argc]) == OGS2_OK)
                 argc++;
         }
-        for (i = 0; i < argc && ev->arg_count < 8; i++) {
+        for (i = 0; i < argc && ev->arg_count < 16; i++) {
             ogs2_node node;
             if (counts[i] == 0) {
                 ev->arg_count++;
@@ -791,21 +791,17 @@ static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
             }
             node_at(args[i], 0, &node);
             if (node.kind == 2 || node.kind == 16 || node.kind == 32) {
-                if (!ev->text) {
-                    uint8_t buf[512];
-                    size_t len = 0;
-                    if (eval_str(vm, scw, args[i], counts[i], buf,
-                                 sizeof(buf), &len) == OGS2_OK &&
-                        node.kind == 2 && node.value >= 0 &&
-                        ogs2_scw_string_at(scw, (uint32_t)node.value,
-                                           &ev->text, &ev->text_len) == OGS2_OK) {
-                        /* text 指向脚本字符串区 */
-                    } else if (len > 0) {
-                        /* 拼接字符串无稳定存储，退化为不给 text */
-                        ev->text = NULL;
-                        ev->text_len = 0;
-                    }
-                }
+                /* kind2 字面量与 kind32 按名引用（MENU_BTN 标签）：
+                   node.value 都是字符串表索引，直接取切片；
+                   首个进 text，第二个进 aux。 */
+                const uint8_t **slot = !ev->text ? &ev->text
+                                       : !ev->aux ? &ev->aux : NULL;
+                size_t *slot_len = slot == &ev->text ? &ev->text_len
+                                   : &ev->aux_len;
+                if (slot && (node.kind == 2 || node.kind == 32) &&
+                    node.value >= 0)
+                    ogs2_scw_string_at(scw, (uint32_t)node.value,
+                                       slot, slot_len);
             } else {
                 int32_t value = 0;
                 if (eval_int(vm, scw, args[i], counts[i], &value) == OGS2_OK)
@@ -879,7 +875,19 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = eval_int(vm, scw, args[0], counts[0], &value);
         if (err != OGS2_OK)
             break;
-        return vm_event(ev, instr.opcode, value, NULL, 0, NULL, 0);
+        {
+            ogs2_vm_status st =
+                vm_event(ev, instr.opcode, value, NULL, 0, NULL, 0);
+            if (ev) { /* WAIT_ALT arg2=clickSkip（原版 sub_406830） */
+                ev->args[0] = value;
+                ev->arg_count = 1;
+                if (argc >= 2 && counts[1] > 0 &&
+                    eval_int(vm, scw, args[1], counts[1],
+                             &ev->args[1]) == OGS2_OK)
+                    ev->arg_count = 2;
+            }
+            return st;
+        }
     }
     case 87: /* TITLE_RET */
         return vm_event(ev, instr.opcode, -1, NULL, 0, NULL, 0);
@@ -1346,6 +1354,17 @@ ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index)
         return vm_fail(vm, err);
     vm->pending_choice = 0;
     vm->choice_count = 0;
+    return OGS2_OK;
+}
+
+ogs2_err ogs2_vm_jump_label(ogs2_vm *vm, const uint8_t *name, size_t len)
+{
+    ogs2_err err;
+    if (!vm || !name)
+        return OGS2_ERR_INVAL;
+    err = jump_label(vm, name, len);
+    if (err != OGS2_OK)
+        return vm_fail(vm, err);
     return OGS2_OK;
 }
 

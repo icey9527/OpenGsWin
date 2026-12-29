@@ -21,6 +21,7 @@ static void audio_stub(void *user, int kind, const char *name,
     NSMutableArray *_pakData;   /* 持有 pak 字节，引擎只借指针 */
     UIImageView *_imageView;
     UILabel *_msgLabel;
+    UILabel *_nameLabel;
     UILabel *_statusLabel;
     UIView *_menuPanel;
     NSMutableArray *_choiceButtons;
@@ -109,6 +110,12 @@ static void audio_stub(void *user, int kind, const char *name,
     [_msgLabel setNumberOfLines:0];
     [_msgLabel setFont:[UIFont systemFontOfSize:20]];
     [[self view] addSubview:_msgLabel];
+
+    _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    [_nameLabel setTextColor:[UIColor colorWithRed:0.94 green:0.90 blue:0.90 alpha:1]];
+    [_nameLabel setBackgroundColor:[UIColor clearColor]];
+    [_nameLabel setFont:[UIFont systemFontOfSize:20]];
+    [[self view] addSubview:_nameLabel];
 
     _statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     [_statusLabel setTextColor:[UIColor yellowColor]];
@@ -210,14 +217,32 @@ static void audio_stub(void *user, int kind, const char *name,
         NSUInteger shown = (NSUInteger)ogs2_engine_msg_shown(_engine);
         if (shown > [full length])
             shown = [full length];
+        size_t nameLen;
+        const uint8_t *name = ogs2_engine_msg_name(_engine, &nameLen);
+        CGFloat textX = 210 * scale;
         [_msgLabel setText:[full substringToIndex:shown]];
-        [_msgLabel setFrame:CGRectMake(gr.origin.x + 28 * scale,
-                                       gr.origin.y + 462 * scale,
-                                       gr.size.width - 56 * scale,
-                                       120 * scale)];
+        if (name) {
+            [_nameLabel setText:[NSString stringWithFormat:@"\u3010%@\u3011",
+                [self decodeText:name length:nameLen]]];
+            [_nameLabel setFrame:CGRectMake(gr.origin.x + textX,
+                                            gr.origin.y + 452 * scale,
+                                            400 * scale, 24 * scale)];
+            [_nameLabel setHidden:NO];
+            [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
+                                           gr.origin.y + 476 * scale,
+                                           gr.size.width - textX - 20 * scale,
+                                           100 * scale)];
+        } else {
+            [_nameLabel setHidden:YES];
+            [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
+                                           gr.origin.y + 456 * scale,
+                                           gr.size.width - textX - 20 * scale,
+                                           120 * scale)];
+        }
         [_msgLabel setHidden:NO];
     } else {
         [_msgLabel setHidden:YES];
+        [_nameLabel setHidden:YES];
     }
     [_statusLabel setFrame:CGRectInset(gr, 40, gr.size.height / 3)];
     if (ogs2_engine_done(_engine) ||
@@ -401,6 +426,7 @@ static void audio_stub(void *user, int kind, const char *name,
     [_choiceButtons release];
     [_imageView release];
     [_msgLabel release];
+    [_nameLabel release];
     [_statusLabel release];
     [_menuPanel release];
     [super dealloc];

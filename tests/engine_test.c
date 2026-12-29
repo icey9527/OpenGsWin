@@ -41,6 +41,21 @@ static void test_text(void)
     CHECK(ogs2_textbox_done(&box));
     CHECK(ogs2_textbox_tap(&box) == 1);
 
+    /* 名字解析 #F【名前】#F\n正文（CP932） */
+    {
+        const uint8_t m[] = {'#','F',0x81,0x79,0x96,0xBC,0x81,0x7A,
+                             '#','F','\n','A','B'};
+        const uint8_t *name, *body;
+        size_t name_len, body_len;
+        CHECK(ogs2_msg_parse_name(OGS2_ENCODING_CP932, m, sizeof(m),
+                                  &name, &name_len, &body, &body_len) == 1);
+        CHECK(name_len == 2 && body_len == 2 && body[0] == 'A');
+        CHECK(ogs2_msg_parse_name(OGS2_ENCODING_CP932, u, 4,
+                                  &name, &name_len, &body, &body_len) == 0);
+        ogs2_textbox_set(&box, m, sizeof(m), OGS2_ENCODING_CP932);
+        CHECK(box.name_len == 2 && box.total_chars == 2);
+    }
+
     /* 无图集绘制占位不崩，坏图集被拒 */
     ogs2_fb fb;
     ogs2_atlas atlas;
@@ -58,7 +73,7 @@ int main(int argc, char **argv)
         long size;
         uint8_t *data;
         ogs2_engine *eng;
-        int i, msgs = 0;
+        int i, msgs = 0, named = 0, menus = 0, books = 0;
         CHECK(f != NULL);
         if (!f) return 1;
         fseek(f, 0, SEEK_END);
@@ -73,10 +88,26 @@ int main(int argc, char **argv)
                                   (size_t)size) == OGS2_OK);
         CHECK(ogs2_engine_start(eng) == OGS2_OK);
         ogs2_engine_settings(eng)->text_speed = 0;
-        for (i = 0; i < 3000 && !ogs2_engine_done(eng); i++) {
+        for (i = 0; i < 30000 && !ogs2_engine_done(eng); i++) {
             ogs2_engine_update(eng, 16);
-            if (ogs2_engine_msg_active(eng))
+            if (ogs2_engine_msg_active(eng)) {
+                size_t nl;
                 msgs++;
+                if (ogs2_engine_msg_name(eng, &nl))
+                    named++;
+            }
+            if (ogs2_engine_menu_active(eng)) {
+                int x, y, w, h;
+                menus++;
+                ogs2_engine_menu_chip_rect(eng, 0, &x, &y, &w, &h);
+                ogs2_engine_tap(eng, x + w / 2, y + h / 2);
+                continue;
+            }
+            if (ogs2_engine_book_active(eng)) {
+                books++;
+                ogs2_engine_tap(eng, 400, 110);
+                continue;
+            }
             if (ogs2_engine_choice_count(eng) > 0) {
                 int x, y, w, h;
                 ogs2_engine_choice_rect(eng, 0, &x, &y, &w, &h);
@@ -86,9 +117,37 @@ int main(int argc, char **argv)
             }
             if (i % 500 == 0) (void)ogs2_engine_frame(eng);
         }
-        printf("engine: msgs seen=%d done=%d status=%s\n", msgs,
+        printf("engine: msgs=%d named=%d menus=%d books=%d done=%d status=%s\n", msgs, named, menus, books,
                ogs2_engine_done(eng), ogs2_engine_status(eng));
         CHECK(msgs > 0);
+        CHECK(named > 0);
+        /* TITLE 菜单路径：MENU_INIT/BG/BTN/FREE/RUN 应等点击 */
+        {
+            ogs2_engine *e2 = ogs2_engine_new();
+            int j, menu_seen = 0;
+            CHECK(e2 != NULL);
+            CHECK(ogs2_engine_add_pak(e2, OGS2_PAK_SCR, data,
+                                      (size_t)size) == OGS2_OK);
+            if (ogs2_engine_start_script(e2, "CGMODE1") == OGS2_OK) {
+                for (j = 0; j < 2000 && !ogs2_engine_done(e2); j++) {
+                    ogs2_engine_update(e2, 16);
+                    if (ogs2_engine_menu_active(e2)) {
+                        int x, y, w, h;
+                        menu_seen = 1;
+                        CHECK(ogs2_engine_menu_chip_count(e2) >= 1);
+                        ogs2_engine_menu_chip_rect(e2, 0, &x, &y, &w, &h);
+                        CHECK(w > 0 && h > 0);
+                        ogs2_engine_tap(e2, x + w / 2, y + h / 2);
+                        break;
+                    }
+                    ogs2_engine_tap(e2, 400, 300);
+                }
+            }
+            printf("engine: title menu_seen=%d chips=%u\n", menu_seen,
+                   ogs2_engine_menu_chip_count(e2));
+            CHECK(menu_seen);
+            ogs2_engine_free(e2);
+        }
         ogs2_engine_free(eng);
         free(data);
     }

@@ -181,15 +181,67 @@ void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
     }
 }
 
+/* 【 】在各编码下的字节序列 */
+static const uint8_t *bracket_open(ogs2_text_encoding enc, size_t *n)
+{
+    static const uint8_t cp932[] = {0x81, 0x79};
+    static const uint8_t cp936[] = {0xA1, 0xBE};
+    static const uint8_t utf8[] = {0xE3, 0x80, 0x90};
+    if (enc == OGS2_ENCODING_UTF8) { *n = 3; return utf8; }
+    *n = 2;
+    return enc == OGS2_ENCODING_CP936 ? cp936 : cp932;
+}
+static const uint8_t *bracket_close(ogs2_text_encoding enc, size_t *n)
+{
+    static const uint8_t cp932[] = {0x81, 0x7A};
+    static const uint8_t cp936[] = {0xA1, 0xBF};
+    static const uint8_t utf8[] = {0xE3, 0x80, 0x91};
+    if (enc == OGS2_ENCODING_UTF8) { *n = 3; return utf8; }
+    *n = 2;
+    return enc == OGS2_ENCODING_CP936 ? cp936 : cp932;
+}
+
+int ogs2_msg_parse_name(ogs2_text_encoding enc, const uint8_t *s, size_t len,
+                        const uint8_t **name, size_t *name_len,
+                        const uint8_t **body, size_t *body_len)
+{
+    size_t on, cn, i;
+    const uint8_t *open, *close;
+    if (name) *name = NULL;
+    if (name_len) *name_len = 0;
+    if (body) *body = s;
+    if (body_len) *body_len = len;
+    if (!s || len < 8 || s[0] != '#' || s[1] != 'F')
+        return 0;
+    open = bracket_open(enc, &on);
+    close = bracket_close(enc, &cn);
+    if (len < 2 + on || memcmp(s + 2, open, on) != 0)
+        return 0;
+    for (i = 2 + on; i + cn + 3 <= len; i++) {
+        if (memcmp(s + i, close, cn) == 0 &&
+            s[i + cn] == '#' && s[i + cn + 1] == 'F' &&
+            s[i + cn + 2] == '\n') {
+            if (name) *name = s + 2 + on;
+            if (name_len) *name_len = i - (2 + on);
+            if (body) *body = s + i + cn + 3;
+            if (body_len) *body_len = len - (i + cn + 3);
+            return 1;
+        }
+        if (s[i] == '\n')
+            break; /* 名字头必须在首行内闭合 */
+    }
+    return 0;
+}
+
 void ogs2_textbox_set(ogs2_textbox *box, const uint8_t *text, size_t len,
                       ogs2_text_encoding enc)
 {
     if (!box)
         return;
-    box->text = text;
-    box->text_len = len;
+    ogs2_msg_parse_name(enc, text, len, &box->name, &box->name_len,
+                        &box->text, &box->text_len);
     box->enc = enc;
-    box->total_chars = ogs2_text_count(enc, text, len);
+    box->total_chars = ogs2_text_count(enc, box->text, box->text_len);
     box->shown_chars = 0;
     box->elapsed_ms = 0;
     box->visible = 1;
@@ -201,6 +253,8 @@ void ogs2_textbox_clear(ogs2_textbox *box)
         return;
     box->text = NULL;
     box->text_len = 0;
+    box->name = NULL;
+    box->name_len = 0;
     box->total_chars = 0;
     box->shown_chars = 0;
     box->elapsed_ms = 0;

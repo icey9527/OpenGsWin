@@ -45,6 +45,8 @@ void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
 /* 启动脚本（MAINLOOP 优先，找不到依次试 START/TITLE/首个 SCR 条目）。 */
 ogs2_err ogs2_engine_start(ogs2_engine *eng);
+/* 按名启动指定脚本（测试/调试用）。 */
+ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name);
 /* 每帧调用：推进 VM 到等待点（MSG/选择肢/WAIT/结束），更新文字与淡入淡出。 */
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms);
 /* 点按（逻辑坐标）：推进文字/剧情，或点选选择肢。 */
@@ -54,6 +56,8 @@ const ogs2_fb *ogs2_engine_frame(ogs2_engine *eng);
 /* 状态供壳层叠加原生文字：当前 MSG 原始字节与已显示字符数、选择肢。 */
 int ogs2_engine_msg_active(const ogs2_engine *eng);
 const uint8_t *ogs2_engine_msg_text(const ogs2_engine *eng, size_t *len);
+/* 说话人名（已剥 #F【】#F 头），无名字返回 NULL。 */
+const uint8_t *ogs2_engine_msg_name(const ogs2_engine *eng, size_t *len);
 size_t ogs2_engine_msg_shown(const ogs2_engine *eng);
 uint32_t ogs2_engine_choice_count(const ogs2_engine *eng);
 ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
@@ -61,6 +65,12 @@ ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
 /* 选择肢矩形（逻辑坐标），壳层画按钮/判定点选用同一布局。 */
 void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
                              int *x, int *y, int *w, int *h);
+/* 菜单/书本选择状态（壳层画按钮、测试验证用）。 */
+int ogs2_engine_menu_active(const ogs2_engine *eng);
+uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);
+void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
+                                int *x, int *y, int *w, int *h);
+int ogs2_engine_book_active(const ogs2_engine *eng);
 int ogs2_engine_done(const ogs2_engine *eng);
 const char *ogs2_engine_status(const ogs2_engine *eng);
 

@@ -24,6 +24,6 @@ void ogs2_settings_default(ogs2_settings *settings)
         return;
     settings->encoding = OGS2_ENCODING_CP932;
     settings->text_speed = 30;
-    settings->scale = OGS2_SCALE_INTEGER;
+    settings->scale = OGS2_SCALE_FIT; /* 默认等比例铺满，整数倍为菜单选项 */
     settings->volume = 80;
 }

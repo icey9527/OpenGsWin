@@ -47,6 +47,11 @@ void ogs2_fb_blit(ogs2_fb *fb, const ogs2_image *img, int x, int y);
    与像素 alpha 相乘；自动裁剪。 */
 void ogs2_fb_blit_alpha(ogs2_fb *fb, const ogs2_image *img, int x, int y,
                         int global_alpha);
+/* 源矩形裁切贴图（MENU_BTN 图集、BG 源偏移、SPRITE 开窗）。
+   alpha=0 不透明贴，alpha=1 按像素 alpha 混合。自动裁剪。 */
+void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
+                       int dx, int dy, int sx, int sy, int w, int h,
+                       int alpha);
 
 /* 两帧插值：dst = a*(255-t)/255 + b*t/255，t 0..255。
    三者尺寸必须一致，否则不做任何事。dst 可与 a 或 b 相同。 */

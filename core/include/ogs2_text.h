@@ -36,10 +36,18 @@ void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
                           int x, int y, int cell_w, int cell_h,
                           uint16_t color);
 
+/* MSG 名字解析：原版格式 #F【名字】#F\n正文（SCR.pak 19,811 条确证）。
+   命中时 name/body 指向原字节内切片并返回 1；无名字头返回 0，body=全文。 */
+int ogs2_msg_parse_name(ogs2_text_encoding enc, const uint8_t *s, size_t len,
+                        const uint8_t **name, size_t *name_len,
+                        const uint8_t **body, size_t *body_len);
+
 /* 对话框逐字显示状态机。 */
 typedef struct ogs2_textbox {
-    const uint8_t *text;   /* 原始字节，调用方持有 */
+    const uint8_t *text;   /* 正文原始字节（已剥名字头），调用方持有 */
     size_t text_len;
+    const uint8_t *name;   /* 说话人名切片，无名字为 NULL */
+    size_t name_len;
     ogs2_text_encoding enc;
     size_t total_chars;
     size_t shown_chars;
