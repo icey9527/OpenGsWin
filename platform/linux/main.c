@@ -37,6 +37,9 @@ typedef struct {
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
     int force_draw;
+    uint32_t last_gen; /* 帧代次未变且无叠加变化时跳过复制/比较/贴屏 */
+    int last_sel;
+    int last_menu_open;
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -123,7 +126,8 @@ static void load_dir(shell *sh, const char *dir)
                 free(data);
             continue; /* atlas 持有 data，退出时释放 */
         }
-        if (size < 0x1C || memcmp(data, "GswSys PACK 2.0", 15) != 0 ||
+        if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
+            memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
             sh->pak_count >= MAX_PAKS) {
             free(data);
             continue; /* 只认 PAK，散文件/存档跳过 */
@@ -567,6 +571,18 @@ int main(int argc, char **argv)
 
         {
             const ogs2_fb *fb = ogs2_engine_frame(sh.eng);
+            uint32_t gen = ogs2_engine_frame_gen(sh.eng);
+            if (started && !sh.force_draw && gen == sh.last_gen &&
+                sh.choice_sel == sh.last_sel &&
+                sh.menu_open == sh.last_menu_open) {
+                if (max_frames > 0 && --max_frames == 0)
+                    running = 0;
+                SDL_Delay(16);
+                continue;
+            }
+            sh.last_gen = gen;
+            sh.last_sel = sh.choice_sel;
+            sh.last_menu_open = sh.menu_open;
             uint32_t nchoices = ogs2_engine_choice_count(sh.eng);
             memcpy(sh.fb_copy, fb->px, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
             if (!started) {

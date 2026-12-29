@@ -7,18 +7,21 @@
 extern "C" {
 #endif
 
-/* 解码后的图像：RGBA8888，行优先，左上为原点。
-   GRP 的 alpha 约定：8/32bpp 若 alpha 字节全为 0 视为不透明（has_alpha=0，
-   解码后 alpha 填 255）；只要有非零 alpha 就按真实 alpha 用（0=全透明）。 */
+/* 解码后的图像：RGB565 像素 + 可选 alpha 平面，行优先，左上为原点。
+   直接存帧缓冲格式：不透明图 2B/px 且贴图可整行 memcpy，带 alpha 图
+   3B/px（旧 RGBA8888 为 4B/px）。px 与 alpha 同一块分配，alpha 指向
+   px 之后，无 alpha 时为 NULL。GRP alpha 约定：8/32bpp 若 alpha 字节
+   全为 0 视为不透明（has_alpha=0）；有非零 alpha 按真实 alpha 用。 */
 typedef struct ogs2_image {
     int width;
     int height;
     int has_alpha;
-    uint8_t *rgba; /* width*height*4，ogs2_image_free 释放 */
+    uint16_t *px;   /* width*height，ogs2_image_free 释放 */
+    uint8_t *alpha; /* width*height 或 NULL（不透明） */
 } ogs2_image;
 
 /* GRP 解码（8/24/32bpp，载荷可 LZSS 压缩）。坏数据返回错误码，不崩溃。
-   成功后 img 持有 rgba，调用方用 ogs2_image_free 释放；失败时 img 清零。 */
+   成功后 img 持有 px/alpha，调用方用 ogs2_image_free 释放；失败时 img 清零。 */
 ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img);
 void ogs2_image_free(ogs2_image *img);
 

@@ -42,7 +42,9 @@ typedef struct voice {
     int v_eof;
 } voice;
 
+#define MIX_CHUNK 1024 /* 固定混音缓冲，渲染零分配（旧版每回调 calloc） */
 struct ogs2_audio {
+    float mix[MIX_CHUNK * 2];
     voice bgm;
     voice se[OGS2_AUDIO_SE_SLOTS];
     voice voice_ch;
@@ -445,30 +447,33 @@ static void render_voice(ogs2_audio *a, voice *v, float *mix, size_t frames)
 
 void ogs2_audio_render(ogs2_audio *a, int16_t *out, size_t frames)
 {
-    float *mix;
-    size_t i;
-    int s;
+    size_t done = 0;
     if (!out || frames == 0)
         return;
-    memset(out, 0, frames * 2 * sizeof(int16_t));
-    if (!a)
+    if (!a) {
+        memset(out, 0, frames * 2 * sizeof(int16_t));
         return;
-    mix = (float *)calloc(frames * 2, sizeof(float));
-    if (!mix)
-        return;
-    audio_lock(a);
-    render_voice(a, &a->bgm, mix, frames);
-    render_voice(a, &a->voice_ch, mix, frames);
-    for (s = 0; s < OGS2_AUDIO_SE_SLOTS; s++)
-        render_voice(a, &a->se[s], mix, frames);
-    audio_unlock(a);
-    for (i = 0; i < frames * 2; i++) {
-        float x = mix[i];
-        if (x > 1.0f)
-            x = 1.0f;
-        else if (x < -1.0f)
-            x = -1.0f;
-        out[i] = (int16_t)(x * 32767.0f);
     }
-    free(mix);
+    audio_lock(a);
+    while (done < frames) {
+        size_t chunk = frames - done, i;
+        int s;
+        if (chunk > MIX_CHUNK)
+            chunk = MIX_CHUNK;
+        memset(a->mix, 0, chunk * 2 * sizeof(float));
+        render_voice(a, &a->bgm, a->mix, chunk);
+        render_voice(a, &a->voice_ch, a->mix, chunk);
+        for (s = 0; s < OGS2_AUDIO_SE_SLOTS; s++)
+            render_voice(a, &a->se[s], a->mix, chunk);
+        for (i = 0; i < chunk * 2; i++) {
+            float x = a->mix[i];
+            if (x > 1.0f)
+                x = 1.0f;
+            else if (x < -1.0f)
+                x = -1.0f;
+            out[done * 2 + i] = (int16_t)(x * 32767.0f);
+        }
+        done += chunk;
+    }
+    audio_unlock(a);
 }

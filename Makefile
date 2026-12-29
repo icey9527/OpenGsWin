@@ -9,6 +9,7 @@ endif
 CORE_SRCS = core/src/version.c \
             core/src/pak/lzss.c \
             core/src/pak/pak.c \
+            core/src/pak/inflate.c \
             core/src/scw/scw.c \
             core/src/render/render.c \
             core/src/vm/vm.c \
@@ -67,7 +68,15 @@ build/opengswin: platform/linux/main.c libopengswin2.a
 
 linux: build/opengswin
 
+# 基准：make bench [PAK=/path/to/SCR.pak]（--wrap 统计分配次数，glibc）
+build/bench: tests/bench.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -Wl,--wrap,malloc -Wl,--wrap,calloc -o $@
+
+bench: build/bench
+	./build/bench $(PAK)
+
 clean:
 	rm -rf build libopengswin2.a
 
-.PHONY: all test clean linux
+.PHONY: all test clean linux bench

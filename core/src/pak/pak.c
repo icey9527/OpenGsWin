@@ -5,6 +5,7 @@
 
 #include "../common/ogs2_endian.h"
 #include "ogs2_lzss.h"
+#include "ogs2_inflate.h"
 
 /* GswSys PACK 2.0：
    头 0x1C：magic(15) + ?(1) + 索引压缩大小 u32@0x10 + 条目数 u32@0x14
@@ -15,6 +16,45 @@
 #define OGS2_PAK_ENTRY_SIZE 0x28u
 #define OGS2_PAK_NAME_SIZE 0x20u
 static const char ogs2_pak_magic[] = "GswSys PACK 2.0"; /* 15 字节 */
+/* 重打包格式：头 0x1C 同布局，magic "OGS2 PACK 1.0"，索引明文紧跟头，
+   每条 0x30：名字 0x20 + 相对偏移 + 压缩大小 + 原始大小 + method
+   (0=store 1=deflate)；data_off 指向数据区。 */
+static const char ogs2_repack_magic[] = "OGS2 PACK 1.0";
+#define OGS2_REPACK_ENTRY_SIZE 0x30u
+
+static ogs2_err repack_open(const uint8_t *data, size_t size, ogs2_pak *pak)
+{
+    uint32_t count = ogs2_rd32(data + 0x14);
+    uint32_t data_off = ogs2_rd32(data + 0x18);
+    size_t index_size = (size_t)count * OGS2_REPACK_ENTRY_SIZE;
+    uint32_t i;
+    if (data_off > size || index_size > size - OGS2_PAK_HEADER_SIZE ||
+        OGS2_PAK_HEADER_SIZE + index_size > data_off)
+        return OGS2_ERR_RANGE;
+    pak->index = (uint8_t *)malloc(index_size ? index_size : 1);
+    if (!pak->index)
+        return OGS2_ERR_NOMEM;
+    memcpy(pak->index, data + OGS2_PAK_HEADER_SIZE, index_size);
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = pak->index + (size_t)i * OGS2_REPACK_ENTRY_SIZE;
+        uint32_t rel = ogs2_rd32(e + 0x20);
+        uint32_t comp = ogs2_rd32(e + 0x24);
+        uint32_t method = ogs2_rd32(e + 0x2C);
+        if (method > 1 || (size_t)rel > size - data_off ||
+            (size_t)comp > size - data_off - rel) {
+            free(pak->index);
+            memset(pak, 0, sizeof(*pak));
+            return OGS2_ERR_RANGE;
+        }
+    }
+    pak->data = data;
+    pak->size = size;
+    pak->count = count;
+    pak->data_off = data_off;
+    pak->repacked = 1;
+    pak->cache_index = 0xFFFFFFFFu;
+    return OGS2_OK;
+}
 
 ogs2_err ogs2_pak_open(const uint8_t *data, size_t size, ogs2_pak *pak)
 {
@@ -28,6 +68,8 @@ ogs2_err ogs2_pak_open(const uint8_t *data, size_t size, ogs2_pak *pak)
     memset(pak, 0, sizeof(*pak));
     if (size < OGS2_PAK_HEADER_SIZE)
         return OGS2_ERR_TRUNCATED;
+    if (memcmp(data, ogs2_repack_magic, 13) == 0)
+        return repack_open(data, size, pak);
     if (memcmp(data, ogs2_pak_magic, 15) != 0)
         return OGS2_ERR_FORMAT;
 
@@ -93,6 +135,7 @@ void ogs2_pak_close(ogs2_pak *pak)
     if (!pak)
         return;
     free(pak->index);
+    free(pak->cache);
     memset(pak, 0, sizeof(*pak));
 }
 
@@ -106,6 +149,41 @@ ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
         return OGS2_ERR_INVAL;
     if (index >= pak->count)
         return OGS2_ERR_RANGE;
+    if (pak->repacked) {
+        ogs2_pak *mp = (ogs2_pak *)pak; /* 解压缓存可变，单线程使用 */
+        const uint8_t *re = pak->index + (size_t)index * OGS2_REPACK_ENTRY_SIZE;
+        uint32_t rel = ogs2_rd32(re + 0x20);
+        uint32_t comp = ogs2_rd32(re + 0x24);
+        uint32_t raw = ogs2_rd32(re + 0x28);
+        uint32_t method = ogs2_rd32(re + 0x2C);
+        while (name_len < OGS2_PAK_NAME_SIZE && re[name_len] != 0)
+            name_len++;
+        memcpy(entry->name, re, name_len);
+        entry->name[name_len] = '\0';
+        entry->size = raw;
+        if (method == 0) {
+            entry->data = pak->data + pak->data_off + rel;
+            return OGS2_OK;
+        }
+        if (mp->cache_index != index) {
+            size_t out_len = 0;
+            ogs2_err err;
+            if (mp->cache_cap < raw) {
+                uint8_t *nb = (uint8_t *)realloc(mp->cache, raw ? raw : 1);
+                if (!nb)
+                    return OGS2_ERR_NOMEM;
+                mp->cache = nb;
+                mp->cache_cap = raw;
+            }
+            err = ogs2_inflate(pak->data + pak->data_off + rel, comp,
+                               mp->cache, raw, &out_len);
+            if (err != OGS2_OK)
+                return err;
+            mp->cache_index = index;
+        }
+        entry->data = mp->cache;
+        return OGS2_OK;
+    }
     e = pak->index + (size_t)index * OGS2_PAK_ENTRY_SIZE;
     while (name_len < OGS2_PAK_NAME_SIZE && e[name_len] != 0)
         name_len++;

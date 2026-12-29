@@ -11,12 +11,37 @@
 #define GRP_MAX_DIM 8192u
 #define GRP_MAX_PIXELS (16u * 1024u * 1024u)
 
+/* x/255 精确整数式（x<=255*255）：免除法，低配 CPU 友好。 */
+static int div255(int x)
+{
+    return (x + (x >> 8) + 1) >> 8;
+}
+
+/* RGB565 按 alpha 混合：src 盖 dst，a 0..255。通道展开到 8bit 后
+   整数混合再压回，与旧 RGBA 路径结果一致（源色已量化到 565）。 */
+/* RGB565 打包混合：R/B 两通道并行乘加，G 单独。a 0..255，
+   结果与逐通道展开混合差 <=1 LSB（仅转场中间帧）。 */
+static uint16_t blend565(uint16_t dst, uint16_t src, int a)
+{
+    int ia = 255 - a;
+    uint32_t s_rb = ((uint32_t)(src & 0xF800) << 8) | (src & 0x001F);
+    uint32_t d_rb = ((uint32_t)(dst & 0xF800) << 8) | (dst & 0x001F);
+    uint32_t y = s_rb * (uint32_t)a + d_rb * (uint32_t)ia;
+    uint32_t rb = ((y + ((y >> 8) & 0x00FF00FFu) + 0x00010001u) >> 8) &
+                  0x00F8001Fu;
+    int g = ((src >> 5) & 63) * a + ((dst >> 5) & 63) * ia;
+    g = (g + (g >> 8) + 1) >> 8;
+    return (uint16_t)(((rb >> 8) & 0xF800) | (g << 5) | (rb & 0x001F));
+}
+
 ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
 {
     uint32_t comp_size, raw_size, w, h, bpp;
     size_t pixels, expect_raw, payload_len;
-    const uint8_t *payload;
-    uint8_t *raw = NULL, *rgba = NULL;
+    const uint8_t *payload, *raw;
+    uint8_t *raw_owned = NULL;
+    uint16_t *px;
+    uint8_t *alpha = NULL;
     int has_alpha = 0;
     size_t i;
 
@@ -46,73 +71,74 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
 
     payload = data + GRP_HEADER_SIZE;
     payload_len = size - GRP_HEADER_SIZE;
-    raw = (uint8_t *)malloc(expect_raw);
-    if (!raw)
-        return OGS2_ERR_NOMEM;
     if (comp_size != 0) {
         size_t out_len = 0;
         ogs2_err err;
-        if (comp_size > payload_len) {
-            free(raw);
+        if (comp_size > payload_len)
             return OGS2_ERR_TRUNCATED;
-        }
-        err = ogs2_lzss_decompress(payload, comp_size, raw, expect_raw,
-                                   &out_len);
+        raw_owned = (uint8_t *)malloc(expect_raw);
+        if (!raw_owned)
+            return OGS2_ERR_NOMEM;
+        err = ogs2_lzss_decompress(payload, comp_size, raw_owned,
+                                   expect_raw, &out_len);
         if (err != OGS2_OK || out_len != expect_raw) {
-            free(raw);
+            free(raw_owned);
             return err != OGS2_OK ? err : OGS2_ERR_FORMAT;
         }
+        raw = raw_owned;
     } else {
-        if (payload_len < expect_raw) {
-            free(raw);
+        if (payload_len < expect_raw)
             return OGS2_ERR_TRUNCATED;
-        }
-        memcpy(raw, payload, expect_raw);
+        raw = payload; /* 未压缩：零拷贝直读，省一次整图复制 */
     }
 
-    rgba = (uint8_t *)malloc(pixels * 4);
-    if (!rgba) {
-        free(raw);
+    /* 先扫 alpha 决定是否需要 alpha 平面，再单次分配 px(+alpha)。 */
+    if (bpp == 8) {
+        for (i = 3; i < 1024; i += 4)
+            if (raw[i] != 0) { has_alpha = 1; break; }
+    } else if (bpp == 32) {
+        for (i = 3; i < pixels * 4; i += 4)
+            if (raw[i] != 0) { has_alpha = 1; break; }
+    }
+    px = (uint16_t *)malloc(pixels * 2 + (has_alpha ? pixels : 0));
+    if (!px) {
+        free(raw_owned);
         return OGS2_ERR_NOMEM;
     }
+    if (has_alpha)
+        alpha = (uint8_t *)(px + pixels);
 
     if (bpp == 8) {
-        const uint8_t *pal = raw;
+        uint16_t pal565[256];
+        uint8_t pal_a[256];
         const uint8_t *idx = raw + 1024;
-        for (i = 3; i < 1024; i += 4)
-            if (pal[i] != 0)
-                has_alpha = 1;
+        for (i = 0; i < 256; i++) {
+            const uint8_t *p = raw + i * 4;
+            pal565[i] = ogs2_rgb565(p[2], p[1], p[0]);
+            pal_a[i] = p[3];
+        }
         for (i = 0; i < pixels; i++) {
-            const uint8_t *p = pal + (size_t)idx[i] * 4;
-            rgba[i * 4] = p[2];
-            rgba[i * 4 + 1] = p[1];
-            rgba[i * 4 + 2] = p[0];
-            rgba[i * 4 + 3] = has_alpha ? p[3] : 255;
+            px[i] = pal565[idx[i]];
+            if (alpha)
+                alpha[i] = pal_a[idx[i]];
         }
     } else if (bpp == 24) {
-        for (i = 0; i < pixels; i++) {
-            rgba[i * 4] = raw[i * 3 + 2];
-            rgba[i * 4 + 1] = raw[i * 3 + 1];
-            rgba[i * 4 + 2] = raw[i * 3];
-            rgba[i * 4 + 3] = 255;
-        }
+        for (i = 0; i < pixels; i++)
+            px[i] = ogs2_rgb565(raw[i * 3 + 2], raw[i * 3 + 1], raw[i * 3]);
     } else {
-        for (i = 3; i < pixels * 4; i += 4)
-            if (raw[i] != 0)
-                has_alpha = 1;
         for (i = 0; i < pixels; i++) {
-            rgba[i * 4] = raw[i * 4 + 2];
-            rgba[i * 4 + 1] = raw[i * 4 + 1];
-            rgba[i * 4 + 2] = raw[i * 4];
-            rgba[i * 4 + 3] = has_alpha ? raw[i * 4 + 3] : 255;
+            px[i] = ogs2_rgb565(raw[i * 4 + 2], raw[i * 4 + 1], raw[i * 4]);
+            if (alpha)
+                alpha[i] = raw[i * 4 + 3];
         }
     }
-    free(raw);
+    free(raw_owned);
 
     img->width = (int)w;
     img->height = (int)h;
     img->has_alpha = has_alpha;
-    img->rgba = rgba;
+    img->px = px;
+    img->alpha = alpha;
     return OGS2_OK;
 }
 
@@ -120,7 +146,7 @@ void ogs2_image_free(ogs2_image *img)
 {
     if (!img)
         return;
-    free(img->rgba);
+    free(img->px);
     memset(img, 0, sizeof(*img));
 }
 
@@ -153,6 +179,10 @@ void ogs2_fb_clear(ogs2_fb *fb, uint16_t color)
     if (!fb || !fb->px)
         return;
     n = (size_t)fb->width * (size_t)fb->height;
+    if ((color & 0xFF) == (color >> 8)) {
+        memset(fb->px, color & 0xFF, n * 2);
+        return;
+    }
     for (i = 0; i < n; i++)
         fb->px[i] = color;
 }
@@ -163,18 +193,19 @@ void ogs2_fb_fill_rect(ogs2_fb *fb, int x, int y, int w, int h,
     int x0, y0, x1, y1, xx, yy;
     if (!fb || !fb->px || w <= 0 || h <= 0)
         return;
+    if (x + w < x || y + h < y)
+        return;
     x0 = x < 0 ? 0 : x;
     y0 = y < 0 ? 0 : y;
     x1 = x + w > fb->width ? fb->width : x + w;
     y1 = y + h > fb->height ? fb->height : y + h;
-    if (x + w < x || y + h < y)
-        return; /* 整数溢出，视为无效矩形 */
-    for (yy = y0; yy < y1; yy++)
+    for (yy = y0; yy < y1; yy++) {
+        uint16_t *dst = fb->px + (size_t)yy * fb->width;
         for (xx = x0; xx < x1; xx++)
-            fb->px[(size_t)yy * fb->width + xx] = color;
+            dst[xx] = color;
+    }
 }
 
-/* 裁剪后源图与帧缓冲的交集，返回 0 表示完全在画面外。 */
 static int clip_blit(const ogs2_fb *fb, const ogs2_image *img, int x, int y,
                      int *sx, int *sy, int *dx, int *dy, int *w, int *h)
 {
@@ -193,56 +224,43 @@ static int clip_blit(const ogs2_fb *fb, const ogs2_image *img, int x, int y,
 
 void ogs2_fb_blit(ogs2_fb *fb, const ogs2_image *img, int x, int y)
 {
-    int sx, sy, dx, dy, w, h, xx, yy;
-    if (!fb || !fb->px || !img || !img->rgba)
+    int sx, sy, dx, dy, w, h, yy;
+    if (!fb || !fb->px || !img || !img->px)
         return;
     if (!clip_blit(fb, img, x, y, &sx, &sy, &dx, &dy, &w, &h))
         return;
-    for (yy = 0; yy < h; yy++) {
-        const uint8_t *src =
-            img->rgba + ((size_t)(sy + yy) * img->width + sx) * 4;
-        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
-        for (xx = 0; xx < w; xx++, src += 4)
-            dst[xx] = ogs2_rgb565(src[0], src[1], src[2]);
-    }
-}
-
-static void expand565(uint16_t c, int *r, int *g, int *b)
-{
-    int r5 = (c >> 11) & 0x1F, g6 = (c >> 5) & 0x3F, b5 = c & 0x1F;
-    *r = (r5 << 3) | (r5 >> 2);
-    *g = (g6 << 2) | (g6 >> 4);
-    *b = (b5 << 3) | (b5 >> 2);
+    for (yy = 0; yy < h; yy++)
+        memcpy(fb->px + (size_t)(dy + yy) * fb->width + dx,
+               img->px + (size_t)(sy + yy) * img->width + sx,
+               (size_t)w * 2);
 }
 
 void ogs2_fb_blit_alpha(ogs2_fb *fb, const ogs2_image *img, int x, int y,
                         int global_alpha)
 {
     int sx, sy, dx, dy, w, h, xx, yy;
-    if (!fb || !fb->px || !img || !img->rgba || global_alpha <= 0)
+    if (!fb || !fb->px || !img || !img->px || global_alpha <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
     if (!clip_blit(fb, img, x, y, &sx, &sy, &dx, &dy, &w, &h))
         return;
+    if (!img->alpha && global_alpha == 255) {
+        ogs2_fb_blit(fb, img, x, y);
+        return;
+    }
     for (yy = 0; yy < h; yy++) {
-        const uint8_t *src =
-            img->rgba + ((size_t)(sy + yy) * img->width + sx) * 4;
+        const uint16_t *src =
+            img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa =
+            img->alpha ? img->alpha + (size_t)(sy + yy) * img->width + sx
+                       : NULL;
         uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
-        for (xx = 0; xx < w; xx++, src += 4) {
-            int a = src[3] * global_alpha / 255;
-            int dr, dg, db;
+        for (xx = 0; xx < w; xx++) {
+            int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
             if (a == 0)
                 continue;
-            if (a == 255) {
-                dst[xx] = ogs2_rgb565(src[0], src[1], src[2]);
-                continue;
-            }
-            expand565(dst[xx], &dr, &dg, &db);
-            dst[xx] = ogs2_rgb565(
-                (src[0] * a + dr * (255 - a)) / 255,
-                (src[1] * a + dg * (255 - a)) / 255,
-                (src[2] * a + db * (255 - a)) / 255);
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
         }
     }
 }
@@ -251,32 +269,38 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
                        int dx, int dy, int sx, int sy, int w, int h,
                        int alpha)
 {
-    int xx, yy;
-    if (!fb || !fb->px || !img || !img->rgba || w <= 0 || h <= 0)
+    int xx, yy, cw, ch;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0)
         return;
+    /* 一次裁剪到源图与帧缓冲交集，内层无分支检查。 */
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    cw = img->width - sx;
+    if (w > cw) w = cw;
+    if (w > fb->width - dx) w = fb->width - dx;
+    ch = img->height - sy;
+    if (h > ch) h = ch;
+    if (h > fb->height - dy) h = fb->height - dy;
+    if (w <= 0 || h <= 0)
+        return;
+    if (!alpha || !img->alpha) {
+        for (yy = 0; yy < h; yy++)
+            memcpy(fb->px + (size_t)(dy + yy) * fb->width + dx,
+                   img->px + (size_t)(sy + yy) * img->width + sx,
+                   (size_t)w * 2);
+        return;
+    }
     for (yy = 0; yy < h; yy++) {
-        int ty = dy + yy, syy = sy + yy;
-        if (ty < 0 || ty >= fb->height || syy < 0 || syy >= img->height)
-            continue;
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa = img->alpha + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
         for (xx = 0; xx < w; xx++) {
-            int tx = dx + xx, sxx = sx + xx;
-            const uint8_t *src;
-            if (tx < 0 || tx >= fb->width || sxx < 0 || sxx >= img->width)
+            int a = sa[xx];
+            if (a == 0)
                 continue;
-            src = img->rgba + ((size_t)syy * img->width + sxx) * 4;
-            if (alpha && src[3] == 0)
-                continue;
-            if (!alpha || src[3] == 255) {
-                fb->px[(size_t)ty * fb->width + tx] =
-                    ogs2_rgb565(src[0], src[1], src[2]);
-            } else {
-                int dr, dg, db, a = src[3];
-                expand565(fb->px[(size_t)ty * fb->width + tx], &dr, &dg, &db);
-                fb->px[(size_t)ty * fb->width + tx] = ogs2_rgb565(
-                    (src[0] * a + dr * (255 - a)) / 255,
-                    (src[1] * a + dg * (255 - a)) / 255,
-                    (src[2] * a + db * (255 - a)) / 255);
-            }
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
         }
     }
 }
@@ -294,14 +318,18 @@ void ogs2_fb_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b, int t)
     if (t > 255)
         t = 255;
     n = (size_t)dst->width * (size_t)dst->height;
-    for (i = 0; i < n; i++) {
-        int ar, ag, ab, br, bg, bb;
-        expand565(a->px[i], &ar, &ag, &ab);
-        expand565(b->px[i], &br, &bg, &bb);
-        dst->px[i] = ogs2_rgb565((ar * (255 - t) + br * t) / 255,
-                                 (ag * (255 - t) + bg * t) / 255,
-                                 (ab * (255 - t) + bb * t) / 255);
+    if (t == 0) {
+        if (dst->px != a->px)
+            memcpy(dst->px, a->px, n * 2);
+        return;
     }
+    if (t == 255) {
+        if (dst->px != b->px)
+            memcpy(dst->px, b->px, n * 2);
+        return;
+    }
+    for (i = 0; i < n; i++)
+        dst->px[i] = blend565(a->px[i], b->px[i], t);
 }
 
 void ogs2_fade_start(ogs2_fade *fade, const ogs2_fb *from,

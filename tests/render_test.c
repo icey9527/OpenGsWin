@@ -49,10 +49,8 @@ static void test_grp_32(void)
     ogs2_image img;
     CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
     CHECK(img.width == 2 && img.height == 1 && img.has_alpha == 1);
-    CHECK(img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 &&
-          img.rgba[3] == 255);
-    CHECK(img.rgba[4] == 0 && img.rgba[5] == 255 && img.rgba[6] == 0 &&
-          img.rgba[7] == 128);
+    CHECK(img.px[0] == 0xF800 && img.alpha[0] == 255);
+    CHECK(img.px[1] == 0x07E0 && img.alpha[1] == 128);
     ogs2_image_free(&img);
 
     /* alpha 全零 = 不透明 */
@@ -61,8 +59,7 @@ static void test_grp_32(void)
         n = make_grp(buf, 1, 1, 32, pix0, sizeof(pix0), 0, sizeof(pix0));
         CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
         CHECK(img.has_alpha == 0);
-        CHECK(img.rgba[0] == 10 && img.rgba[1] == 20 && img.rgba[2] == 30 &&
-              img.rgba[3] == 255);
+        CHECK(img.px[0] == ogs2_rgb565(10, 20, 30) && img.alpha == NULL);
         ogs2_image_free(&img);
     }
 
@@ -73,7 +70,7 @@ static void test_grp_32(void)
         memcpy(comp + 1, pix, 8);
         n = make_grp(buf, 2, 1, 32, comp, sizeof(comp), sizeof(comp), 8);
         CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
-        CHECK(img.rgba[0] == 255 && img.rgba[7] == 128);
+        CHECK(img.px[0] == 0xF800 && img.alpha[1] == 128);
         ogs2_image_free(&img);
     }
 }
@@ -90,9 +87,8 @@ static void test_grp_24_8(void)
         n = make_grp(buf, 2, 1, 24, pix, sizeof(pix), 0, sizeof(pix));
         CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
         CHECK(img.has_alpha == 0);
-        CHECK(img.rgba[0] == 3 && img.rgba[1] == 2 && img.rgba[2] == 1 &&
-              img.rgba[3] == 255);
-        CHECK(img.rgba[4] == 6 && img.rgba[5] == 5 && img.rgba[6] == 4);
+        CHECK(img.px[0] == ogs2_rgb565(3, 2, 1) && img.alpha == NULL);
+        CHECK(img.px[1] == ogs2_rgb565(6, 5, 4));
         ogs2_image_free(&img);
     }
 
@@ -110,10 +106,8 @@ static void test_grp_24_8(void)
                      sizeof(payload));
         CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
         CHECK(img.has_alpha == 1);
-        CHECK(img.rgba[0] == 30 && img.rgba[1] == 20 && img.rgba[2] == 10 &&
-              img.rgba[3] == 0);
-        CHECK(img.rgba[4] == 60 && img.rgba[5] == 50 && img.rgba[6] == 40 &&
-              img.rgba[7] == 128);
+        CHECK(img.px[0] == ogs2_rgb565(30, 20, 10) && img.alpha[0] == 0);
+        CHECK(img.px[1] == ogs2_rgb565(60, 50, 40) && img.alpha[1] == 128);
         ogs2_image_free(&img);
     }
 }
@@ -128,7 +122,7 @@ static void test_grp_negative(void)
     n = make_grp(buf, 1, 1, 32, pix, sizeof(pix), 0, sizeof(pix));
     buf[8] ^= 0xFF; /* 坏 magic */
     CHECK(ogs2_grp_decode(buf, n, &img) != OGS2_OK);
-    CHECK(img.rgba == NULL);
+    CHECK(img.px == NULL);
 
     n = make_grp(buf, 1, 1, 32, pix, sizeof(pix), 0, sizeof(pix));
     CHECK(ogs2_grp_decode(buf, 20, &img) == OGS2_ERR_TRUNCATED);
@@ -153,12 +147,11 @@ static ogs2_image solid_image(int w, int h, uint8_t r, uint8_t g, uint8_t b,
     img.width = w;
     img.height = h;
     img.has_alpha = a != 255;
-    img.rgba = (uint8_t *)malloc((size_t)w * h * 4);
+    img.px = (uint16_t *)malloc((size_t)w * h * 2 + (a != 255 ? (size_t)w * h : 0));
+    img.alpha = a != 255 ? (uint8_t *)(img.px + (size_t)w * h) : NULL;
     for (i = 0; i < w * h; i++) {
-        img.rgba[i * 4] = r;
-        img.rgba[i * 4 + 1] = g;
-        img.rgba[i * 4 + 2] = b;
-        img.rgba[i * 4 + 3] = a;
+        img.px[i] = ogs2_rgb565(r, g, b);
+        if (img.alpha) img.alpha[i] = a;
     }
     return img;
 }
@@ -184,14 +177,14 @@ static void test_blit(void)
     ogs2_fb_blit(&fb, &red, 100, 100); /* 完全在外，不崩 */
     ogs2_fb_blit(&fb, NULL, 0, 0);
 
-    /* alpha 混合：半透明红盖黑底 -> r=128 */
+    /* alpha 混合：半透明红盖黑底 -> r5=15（打包混合差 <=1 LSB） */
     ogs2_fb_clear(&fb, 0x0000);
     ogs2_fb_blit_alpha(&fb, &half_red, 0, 0, 255);
-    CHECK(fb.px[0] == ogs2_rgb565(128, 0, 0));
+    CHECK(fb.px[0] == (15 << 11));
     /* 整体 alpha 128 × 像素 255 同样效果 */
     ogs2_fb_clear(&fb, 0x0000);
     ogs2_fb_blit_alpha(&fb, &red, 0, 0, 128);
-    CHECK(fb.px[0] == ogs2_rgb565(128, 0, 0));
+    CHECK(fb.px[0] == (15 << 11));
     /* alpha 0 不动底图 */
     ogs2_fb_blit_alpha(&fb, &red, 3, 3, 0);
     CHECK(fb.px[3 * 4 + 3] == 0x0000);
@@ -229,7 +222,7 @@ static void test_fade(void)
     ogs2_fade_start(&fade, &a, &b, 10);
     CHECK(ogs2_fade_advance(&fade, 5) == 0);
     ogs2_fade_render(&fade, &dst);
-    CHECK(dst.px[0] == ogs2_rgb565(128, 0, 127));
+    CHECK(dst.px[0] == ((15 << 11) | 15));
     CHECK(ogs2_fade_advance(&fade, 100) == 1);
     ogs2_fade_render(&fade, &dst);
     CHECK(dst.px[0] == 0x001F);

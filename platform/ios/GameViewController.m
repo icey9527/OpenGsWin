@@ -38,6 +38,8 @@
     CADisplayLink *_link;
     CFTimeInterval _lastTime;
     uint32_t *_rgba;
+    uint32_t _lastGen;   /* 帧代次未变跳过整帧转换与贴屏 */
+    CGSize _lastBounds;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -108,7 +110,8 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
         data = [NSData dataWithContentsOfFile:path];
         if (!data || [data length] < 0x1C)
             continue;
-        if (memcmp([data bytes], "GswSys PACK 2.0", 15) != 0)
+        if (memcmp([data bytes], "GswSys PACK 2.0", 15) != 0 &&
+            memcmp([data bytes], "OGS2 PACK 1.0", 13) != 0)
             continue; /* 只认 PAK，散文件/存档跳过 */
         [_pakData addObject:data];
         ogs2_engine_add_pak(_engine, [self kindForName:file],
@@ -367,6 +370,13 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
 - (void)presentFrame
 {
     const ogs2_fb *fb = ogs2_engine_frame(_engine);
+    uint32_t gen = ogs2_engine_frame_gen(_engine);
+    CGSize bounds = [[self view] bounds].size;
+    if (gen == _lastGen && gen != 0 &&
+        CGSizeEqualToSize(bounds, _lastBounds) && !_flashMessage)
+        return; /* 静止画面：零转换、零贴屏 */
+    _lastGen = gen;
+    _lastBounds = bounds;
     CGColorSpaceRef cs;
     CGContextRef ctx;
     CGImageRef img;
@@ -376,8 +386,8 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     for (i = 0; i < n; i++) {
         uint16_t px = fb->px[i];
         uint32_t r = (px >> 11) & 31, g = (px >> 5) & 63, b = px & 31;
-        _rgba[i] = 0xFF000000u | ((r * 255 / 31) << 16) |
-                   ((g * 255 / 63) << 8) | (b * 255 / 31);
+        _rgba[i] = 0xFF000000u | (((r << 3) | (r >> 2)) << 16) |
+                   (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
     }
     cs = CGColorSpaceCreateDeviceRGB();
     ctx = CGBitmapContextCreate(_rgba, OGS2_LOGICAL_W, OGS2_LOGICAL_H, 8,
