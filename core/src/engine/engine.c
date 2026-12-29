@@ -259,6 +259,38 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
     return &eng->settings;
 }
 
+ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
+{
+    if (!eng || !name)
+        return OGS2_ERR_INVAL;
+    ogs2_audio_stop_all(eng->audio);
+    if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
+        set_status(eng, "running");
+        return OGS2_OK;
+    }
+    return OGS2_ERR_RANGE;
+}
+
+const char *ogs2_engine_script_name(const ogs2_engine *eng)
+{
+    return eng ? ogs2_vm_script_name(eng->vm) : "";
+}
+
+uint32_t ogs2_engine_menu_count(const ogs2_engine *eng)
+{
+    return eng && eng->waiting_menu ? (uint32_t)eng->chip_count : 0;
+}
+
+void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
+                           int *x, int *y, int *w, int *h)
+{
+    if (!eng) {
+        *x = *y = *w = *h = 0;
+        return;
+    }
+    ogs2_engine_menu_chip_rect(eng, index, x, y, w, h);
+}
+
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
     ogs2_audio_stop_all(eng->audio);
@@ -283,15 +315,6 @@ ogs2_err ogs2_engine_start(ogs2_engine *eng)
         }
     }
     set_status(eng, "SCR pak not found: copy game data to Documents/game/");
-    return OGS2_ERR_RANGE;
-}
-
-ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
-{
-    if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
-        set_status(eng, "running");
-        return OGS2_OK;
-    }
     return OGS2_ERR_RANGE;
 }
 

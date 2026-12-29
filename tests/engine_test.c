@@ -86,7 +86,8 @@ int main(int argc, char **argv)
         CHECK(eng != NULL);
         CHECK(ogs2_engine_add_pak(eng, OGS2_PAK_SCR, data,
                                   (size_t)size) == OGS2_OK);
-        CHECK(ogs2_engine_start(eng) == OGS2_OK);
+        /* 入口 TITLE：logo 后脚本进 MAINLOOP 或主菜单，菜单选首项继续 */
+        CHECK(ogs2_engine_start_script(eng, "TITLE") == OGS2_OK);
         ogs2_engine_settings(eng)->text_speed = 0;
         for (i = 0; i < 30000 && !ogs2_engine_done(eng); i++) {
             ogs2_engine_update(eng, 16);
@@ -135,6 +136,10 @@ int main(int argc, char **argv)
                         int x, y, w, h;
                         menu_seen = 1;
                         CHECK(ogs2_engine_menu_chip_count(e2) >= 1);
+                        CHECK(ogs2_engine_menu_count(e2) ==
+                              ogs2_engine_menu_chip_count(e2));
+                        CHECK(strcmp(ogs2_engine_script_name(e2),
+                                     "TITLE") == 0);
                         ogs2_engine_menu_chip_rect(e2, 0, &x, &y, &w, &h);
                         CHECK(w > 0 && h > 0);
                         ogs2_engine_tap(e2, x + w / 2, y + h / 2);
