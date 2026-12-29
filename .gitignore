@@ -1,0 +1,22 @@
+# 游戏数据，永不入库
+*.pak
+*.grp
+*.scw
+*.ogg
+*.wav
+*.mpg
+*.mpeg
+game/
+data/
+saves/
+*.sav
+
+# 构建产物
+build/
+*.o
+*.a
+*.so
+*.apk
+*.ipa
+*.vpk
+.DS_Store
