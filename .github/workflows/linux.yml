@@ -35,7 +35,8 @@ jobs:
                 core/src/text/text.c core/src/engine/engine.c"
           mkdir -p build/pm/SDL2
           cp /usr/include/x86_64-linux-gnu/SDL2/_real_SDL_config.h build/pm/SDL2/
-          sed -i '/SDL_CPU_X86\|SDL_MMX\|SDL_SSE\|SDL_3DNOW/d' build/pm/SDL2/_real_SDL_config.h
+          sed -i '/SDL_CPU_X86\|SDL_MMX\|SDL_SSE\|SDL_3DNOW\|INTRIN/d' build/pm/SDL2/_real_SDL_config.h
+          grep -n 'X86\|INTRIN\|SSE' build/pm/SDL2/_real_SDL_config.h || true
           SDL_INC="$(pkg-config --cflags sdl2) -Ibuild/pm"
           # SDL 符号桩：只生成 DT_NEEDED libSDL2-2.0.so.0，
           # 不绑 Ubuntu 的 SDL 符号版本，运行时用掌机系统库。
