@@ -53,7 +53,7 @@ ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
 ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size);
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
-/* 启动脚本（MAINLOOP 优先，找不到依次试 START/TITLE/首个 SCR 条目）。 */
+/* 启动脚本（TITLE 优先：logo+主菜单，找不到依次试 MAINLOOP/START/首个 SCR 条目）。 */
 ogs2_err ogs2_engine_start(ogs2_engine *eng);
 /* 每帧调用：推进 VM 到等待点（MSG/选择肢/WAIT/结束），更新文字与淡入淡出。 */
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms);

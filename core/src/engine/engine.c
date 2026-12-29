@@ -197,7 +197,8 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
 
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
-    static const char *names[] = { "MAINLOOP", "START", "TITLE", "MAIN" };
+    ogs2_audio_stop_all(eng->audio);
+    static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" };
     size_t i;
     int p;
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -374,6 +375,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             if (ev.opcode == 78 || ev.opcode == 88) { /* WAIT */
                 eng->wait_ms = ev.arg > 0 ? ev.arg : 0;
                 return;
+            }
+            if (ev.opcode == 87) { /* TITLE_RET：回标题停声 */
+                ogs2_audio_stop_all(eng->audio);
+                continue;
             }
             if (ev.opcode == 89) { /* PAUSE 等点按 */
                 eng->waiting_msg = 1;
