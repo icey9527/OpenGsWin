@@ -90,6 +90,14 @@ uint32_t ogs2_vm_exec_count(const ogs2_vm *vm, uint32_t opcode);
 uint32_t ogs2_vm_stub_count(const ogs2_vm *vm, uint32_t opcode);
 const char *ogs2_vm_script_name(const ogs2_vm *vm);
 
+/* 存读档：自定格式（原版存档格式未逆出，不兼容原版 System.sav/data%02d.sav）。
+   序列化 VM 全部状态：V/G/S 变量、脚本调用栈+指令位置、GOSUB/IF 栈、
+   选择肢状态、随机种子。buf 为 NULL 时只算大小（*out_size）。
+   读档需宿主 load_script 能按名加载栈中脚本。 */
+ogs2_err ogs2_vm_save(const ogs2_vm *vm, uint8_t *buf, size_t cap,
+                      size_t *out_size);
+ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

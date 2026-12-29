@@ -73,8 +73,11 @@ struct ogs2_engine {
     ogs2_textbox box;
     const ogs2_atlas *atlas;
     ogs2_settings settings;
-    ogs2_engine_audio_cb audio_cb;
-    void *audio_user;
+    ogs2_audio *audio;
+    ogs2_engine_file_cb file_cb;
+    void *file_user;
+    uint8_t *msg_copy;      /* 读档恢复的对话框文本自有副本 */
+    size_t msg_copy_len;
     int waiting_msg;
     int waiting_choice;
     int waiting_menu;
@@ -93,6 +96,7 @@ struct ogs2_engine {
     int effect_accum_ms;
     char onkey_label[64];
     int onkey_active;
+    int waiting_se;
     int done;
     char status[128];
 };
@@ -176,7 +180,10 @@ ogs2_engine *ogs2_engine_new(void)
     host.user = eng;
     host.load_script = load_script;
     eng->vm = ogs2_vm_new(&host);
-    if (!eng->vm) {
+    eng->audio = ogs2_audio_new();
+    if (!eng->vm || !eng->audio) {
+        ogs2_vm_free(eng->vm);
+        ogs2_audio_free(eng->audio);
         ogs2_fb_free(&eng->fb);
         ogs2_fb_free(&eng->prev_fb);
         free(eng);
@@ -197,6 +204,8 @@ void ogs2_engine_free(ogs2_engine *eng)
         if (eng->scripts[i].loaded)
             ogs2_scw_free(&eng->scripts[i].scw);
     ogs2_vm_free(eng->vm);
+    ogs2_audio_free(eng->audio);
+    free(eng->msg_copy);
     ogs2_image_free(&eng->bg);
     ogs2_image_free(&eng->chara);
     ogs2_image_free(&eng->overlay);
@@ -223,11 +232,21 @@ ogs2_err ogs2_engine_add_pak(ogs2_engine *eng, ogs2_pak_kind kind,
     return OGS2_OK;
 }
 
-void ogs2_engine_set_audio_cb(ogs2_engine *eng, ogs2_engine_audio_cb cb,
-                              void *user)
+void ogs2_engine_set_file_cb(ogs2_engine *eng, ogs2_engine_file_cb cb,
+                             void *user)
 {
-    eng->audio_cb = cb;
-    eng->audio_user = user;
+    eng->file_cb = cb;
+    eng->file_user = user;
+}
+
+ogs2_audio *ogs2_engine_audio(ogs2_engine *eng)
+{
+    return eng->audio;
+}
+
+void ogs2_engine_apply_volume(ogs2_engine *eng)
+{
+    ogs2_audio_set_master_volume(eng->audio, eng->settings.volume);
 }
 
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas)
@@ -242,6 +261,7 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
 
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
+    ogs2_audio_stop_all(eng->audio);
     static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" }; /* 原版入口 TITLE */
     size_t i;
     int p;
@@ -298,25 +318,52 @@ static int load_image(ogs2_engine *eng, ogs2_image *dst,
     return 1;
 }
 
-static void play_audio(ogs2_engine *eng, int kind, const uint8_t *name,
-                       size_t name_len, int stop)
+/* 存档恢复用：按名装图并更新 has 标志（BLACK 按普通图名处理）。 */
+static void set_image(ogs2_engine *eng, ogs2_image *dst, int *has,
+                      char *name_store, const uint8_t *name, size_t name_len)
+{
+    if (load_image(eng, dst, name, name_len, name_store))
+        *has = 1;
+    else {
+        ogs2_image_free(dst);
+        *has = 0;
+        name_store[0] = '\0';
+    }
+}
+
+/* 按类别+名字找音频字节：CHS 包 > 同类包 > 散文件回调。 */
+static void play_audio(ogs2_engine *eng, ogs2_audio_kind kind,
+                       const uint8_t *name, size_t name_len, int loop)
 {
     char buf[64];
     ogs2_pak_entry entry;
-    ogs2_pak_kind pk = kind == 0 ? OGS2_PAK_BGM
-                       : kind == 1 ? OGS2_PAK_SE : OGS2_PAK_VOICE;
-    if (!eng->audio_cb)
+    ogs2_pak_kind pk = kind == OGS2_AUDIO_BGM ? OGS2_PAK_BGM
+                       : kind == OGS2_AUDIO_SE ? OGS2_PAK_SE
+                                               : OGS2_PAK_VOICE;
+    if (!name || name_len == 0 || name_len >= sizeof(buf))
         return;
-    if (!name || name_len >= sizeof(buf)) {
-        eng->audio_cb(eng->audio_user, kind, "", NULL, 0, stop);
-        return;
-    }
     memcpy(buf, name, name_len);
     buf[name_len] = '\0';
-    if (!stop && find_entry(eng, pk, buf, &entry) == OGS2_OK)
-        eng->audio_cb(eng->audio_user, kind, buf, entry.data, entry.size, 0);
-    else
-        eng->audio_cb(eng->audio_user, kind, buf, NULL, 0, stop);
+    if (find_entry(eng, pk, buf, &entry) == OGS2_OK) {
+        ogs2_audio_play(eng->audio, kind, entry.data, entry.size, loop, 0);
+        return;
+    }
+    if (eng->file_cb) {
+        const uint8_t *data = NULL;
+        size_t size = 0;
+        if (eng->file_cb(eng->file_user, pk, buf, &data, &size) &&
+            data && size > 0)
+            ogs2_audio_play(eng->audio, kind, data, size, loop, 0);
+    }
+    /* 找不到静默跳过，不崩 */
+}
+
+/* 淡变时长参数语义未确证：首个整数参数在合理范围按毫秒用，否则默认 500ms。 */
+static int fade_ms_of(const ogs2_vm_event *ev)
+{
+    if (ev->arg_count > 0 && ev->args[0] > 0 && ev->args[0] <= 10000)
+        return ev->args[0];
+    return 500;
 }
 
 /* EFFECT 步长：40fps，慢 4/帧、快 8/帧（原版 sub_420690 速度表）。 */
@@ -418,19 +465,27 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 151: /* WIN_CLR: 清文本层，不关窗口 */
         ogs2_textbox_clear(&eng->box);
         break;
-    case 157:
-        play_audio(eng, 0, ev->text, ev->text_len, 0);
+    case 157: /* BGM_PLAY：循环 */
+        play_audio(eng, OGS2_AUDIO_BGM, ev->text, ev->text_len, 1);
         break;
-    case 156:
-    case 169:
-        play_audio(eng, 0, NULL, 0, 1);
+    case 156: /* BGM_STOP */
+        ogs2_audio_stop(eng->audio, OGS2_AUDIO_BGM, 0);
         break;
-    case 160:
-        play_audio(eng, 1, ev->text, ev->text_len, 0);
+    case 169: /* BGM_FADE */
+        ogs2_audio_stop(eng->audio, OGS2_AUDIO_BGM, fade_ms_of(ev));
         break;
-    case 158:
-    case 171:
-        play_audio(eng, 1, NULL, 0, 1);
+    case 160: /* SE_PLAY */
+        play_audio(eng, OGS2_AUDIO_SE, ev->text, ev->text_len, 0);
+        break;
+    case 158: /* SE_STOP */
+        ogs2_audio_stop(eng->audio, OGS2_AUDIO_SE, 0);
+        break;
+    case 171: /* SE_FADE */
+        ogs2_audio_stop(eng->audio, OGS2_AUDIO_SE, fade_ms_of(ev));
+        break;
+    case 159: /* SE_WAIT：等 SE 播完，点按可跳过 */
+        if (ogs2_audio_playing(eng->audio, OGS2_AUDIO_SE))
+            eng->waiting_se = 1;
         break;
     case 172: /* MENU_INIT: flags，清旧 chip */
         eng->menu_flags = ev->args[0];
@@ -541,6 +596,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return;
         eng->wait_until_ms = -1;
     }
+        if (eng->waiting_se) {
+        if (ogs2_audio_playing(eng->audio, OGS2_AUDIO_SE))
+            return;
+        eng->waiting_se = 0;
+    }
     if (eng->wait_ms > 0) { /* WAIT_ALT 相对时长 */
         eng->wait_ms -= (int32_t)dt_ms;
         if (eng->wait_ms > 0)
@@ -555,7 +615,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         if (st == OGS2_VM_STUB) {
             handle_stub(eng, &ev);
             if (eng->effect_type >= 0 || eng->waiting_menu ||
-                eng->waiting_book || eng->waiting_title)
+                eng->waiting_book || eng->waiting_title || eng->waiting_se)
                 return;
             continue;
         }
@@ -565,7 +625,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                                  eng->settings.encoding);
                 eng->waiting_msg = 1;
                 if (ev.aux)
-                    play_audio(eng, 2, ev.aux, ev.aux_len, 0);
+                    play_audio(eng, OGS2_AUDIO_VOICE, ev.aux, ev.aux_len, 0);
                 ogs2_textbox_update(&eng->box, 0, eng->settings.text_speed);
                 return;
             }
@@ -582,6 +642,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 eng->wait_click_skip =
                     ev.arg_count > 1 ? ev.args[1] != 0 : 0;
                 return;
+            }
+            if (ev.opcode == 87) { /* TITLE_RET：回标题停声 */
+                ogs2_audio_stop_all(eng->audio);
+                continue;
             }
             if (ev.opcode == 89) { /* PAUSE 等点按 */
                 eng->waiting_pause = 1;
@@ -694,6 +758,7 @@ return;
 }
 if (eng->wait_ms > 0 && eng->wait_click_skip)
 eng->wait_ms = 0;
+eng->waiting_se = 0; /* 点按跳过 SE_WAIT */
 if (eng->onkey_active) {
 eng->onkey_active = 0;
 ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
@@ -968,4 +1033,190 @@ void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
 int ogs2_engine_book_active(const ogs2_engine *eng)
 {
     return eng->waiting_book;
+}
+
+/* ---------- 存读档（自定格式，VM 块见 ogs2_vm_save） ----------
+   "OGS2ENG1" + settings(enc/speed/scale/volume i32x4)
+   + waiting_msg/waiting_choice/wait_ms/done i32x4
+   + bg_name/chara_name (len u32+bytes) + msg (len u32+bytes, shown u32, visible u32)
+   + vm_len u32 + vm 块 */
+
+typedef struct eng_writer {
+    uint8_t *buf;
+    size_t cap, pos;
+    int overflow;
+} eng_writer;
+
+static void ew_bytes(eng_writer *w, const void *data, size_t len)
+{
+    if (len == 0)
+        ;
+    else if (w->buf && w->pos + len <= w->cap)
+        memcpy(w->buf + w->pos, data, len);
+    else if (w->buf)
+        w->overflow = 1;
+    w->pos += len;
+}
+static void ew_u32(eng_writer *w, uint32_t v)
+{
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16),
+                     (uint8_t)(v >> 24) };
+    ew_bytes(w, b, 4);
+}
+static void ew_str(eng_writer *w, const void *data, size_t len)
+{
+    ew_u32(w, (uint32_t)len);
+    ew_bytes(w, data, len);
+}
+
+ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
+                          size_t *out_size)
+{
+    eng_writer w;
+    size_t vm_size = 0;
+    ogs2_err err;
+    if (!eng || !out_size)
+        return OGS2_ERR_INVAL;
+    err = ogs2_vm_save(eng->vm, NULL, 0, &vm_size);
+    if (err != OGS2_OK)
+        return err;
+    w.buf = buf;
+    w.cap = cap;
+    w.pos = 0;
+    w.overflow = 0;
+    ew_bytes(&w, "OGS2ENG1", 8);
+    ew_u32(&w, (uint32_t)eng->settings.encoding);
+    ew_u32(&w, (uint32_t)eng->settings.text_speed);
+    ew_u32(&w, (uint32_t)eng->settings.scale);
+    ew_u32(&w, (uint32_t)eng->settings.volume);
+    ew_u32(&w, (uint32_t)eng->waiting_msg);
+    ew_u32(&w, (uint32_t)eng->waiting_choice);
+    ew_u32(&w, (uint32_t)eng->wait_ms);
+    ew_u32(&w, (uint32_t)eng->done);
+    ew_str(&w, eng->bg_name, strlen(eng->bg_name));
+    ew_str(&w, eng->chara_name, strlen(eng->chara_name));
+    ew_str(&w, eng->box.text, eng->box.text ? eng->box.text_len : 0);
+    ew_u32(&w, (uint32_t)eng->box.shown_chars);
+    ew_u32(&w, (uint32_t)eng->box.visible);
+    ew_u32(&w, (uint32_t)vm_size);
+    if (buf && !w.overflow && w.pos + vm_size <= cap) {
+        size_t written = 0;
+        err = ogs2_vm_save(eng->vm, buf + w.pos, vm_size, &written);
+        if (err != OGS2_OK)
+            return err;
+    } else if (buf) {
+        w.overflow = 1;
+    }
+    w.pos += vm_size;
+    *out_size = w.pos;
+    return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
+}
+
+typedef struct eng_reader {
+    const uint8_t *p;
+    size_t left;
+} eng_reader;
+
+static int er_bytes(eng_reader *r, const uint8_t **out, size_t len)
+{
+    if (r->left < len)
+        return 0;
+    *out = r->p;
+    r->p += len;
+    r->left -= len;
+    return 1;
+}
+static int er_u32(eng_reader *r, uint32_t *out)
+{
+    const uint8_t *b;
+    if (!er_bytes(r, &b, 4))
+        return 0;
+    *out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+           ((uint32_t)b[3] << 24);
+    return 1;
+}
+static int er_str(eng_reader *r, const uint8_t **out, uint32_t *len)
+{
+    return er_u32(r, len) && er_bytes(r, out, *len);
+}
+
+ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
+{
+    eng_reader r;
+    const uint8_t *magic, *str;
+    uint32_t v[8], len, shown, visible, vm_len;
+    int i;
+    ogs2_err err;
+    if (!eng || !buf)
+        return OGS2_ERR_INVAL;
+    r.p = buf;
+    r.left = size;
+    if (!er_bytes(&r, &magic, 8) || memcmp(magic, "OGS2ENG1", 8) != 0)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < 8; i++)
+        if (!er_u32(&r, &v[i]))
+            return OGS2_ERR_TRUNCATED;
+    if (v[0] > OGS2_ENCODING_UTF8 || v[2] > OGS2_SCALE_FIT)
+        return OGS2_ERR_FORMAT;
+    eng->settings.encoding = (ogs2_text_encoding)v[0];
+    eng->settings.text_speed = (int32_t)v[1];
+    eng->settings.scale = (ogs2_scale_mode)v[2];
+    eng->settings.volume = (int32_t)v[3];
+    eng->waiting_msg = v[4] != 0;
+    eng->waiting_choice = v[5] != 0;
+    eng->wait_ms = (int32_t)v[6];
+    eng->done = v[7] != 0;
+    eng->waiting_se = 0;
+    if (!er_str(&r, &str, &len) || len >= sizeof(eng->bg_name))
+        return OGS2_ERR_FORMAT;
+    memcpy(eng->bg_name, str, len);
+    eng->bg_name[len] = '\0';
+    if (!er_str(&r, &str, &len) || len >= sizeof(eng->chara_name))
+        return OGS2_ERR_FORMAT;
+    memcpy(eng->chara_name, str, len);
+    eng->chara_name[len] = '\0';
+    if (!er_str(&r, &str, &len) || len > 65536 ||
+        !er_u32(&r, &shown) || !er_u32(&r, &visible))
+        return OGS2_ERR_FORMAT;
+    free(eng->msg_copy);
+    eng->msg_copy = (uint8_t *)malloc(len ? len : 1);
+    if (!eng->msg_copy)
+        return OGS2_ERR_NOMEM;
+    memcpy(eng->msg_copy, str, len);
+    eng->msg_copy_len = len;
+    if (!er_u32(&r, &vm_len) || r.left < vm_len)
+        return OGS2_ERR_TRUNCATED;
+    err = ogs2_vm_load(eng->vm, r.p, vm_len);
+    if (err != OGS2_OK)
+        return err;
+    /* 恢复画面与对话框 */
+    ogs2_audio_stop_all(eng->audio);
+    ogs2_engine_apply_volume(eng);
+    if (eng->bg_name[0])
+        set_image(eng, &eng->bg, &eng->has_bg, eng->bg_name,
+                  (const uint8_t *)eng->bg_name, strlen(eng->bg_name));
+    else {
+        ogs2_image_free(&eng->bg);
+        eng->has_bg = 0;
+    }
+    eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
+    if (eng->chara_name[0]) {
+        set_image(eng, &eng->chara, &eng->has_chara, eng->chara_name,
+                  (const uint8_t *)eng->chara_name, strlen(eng->chara_name));
+        eng->chara_visible = eng->has_chara;
+    } else {
+        ogs2_image_free(&eng->chara);
+        eng->has_chara = 0;
+    }
+    if (eng->msg_copy_len > 0) {
+        ogs2_textbox_set(&eng->box, eng->msg_copy, eng->msg_copy_len,
+                         eng->settings.encoding);
+        eng->box.shown_chars = shown <= eng->box.total_chars
+                                   ? shown : eng->box.total_chars;
+        eng->box.visible = visible != 0;
+    } else {
+        ogs2_textbox_clear(&eng->box);
+    }
+    set_status(eng, eng->done ? "ended" : "running");
+    return OGS2_OK;
 }

@@ -1,6 +1,7 @@
 #ifndef OGS2_ENGINE_H
 #define OGS2_ENGINE_H
 
+#include "ogs2_audio.h"
 #include "ogs2_pak.h"
 #include "ogs2_text.h"
 #include "ogs2_vm.h"
@@ -25,12 +26,12 @@ typedef enum ogs2_pak_kind {
 
 typedef struct ogs2_engine ogs2_engine;
 
-/* 声音回调（本阶段壳层可打桩）：kind 0=BGM 1=SE 2=语音，name 无扩展名，
-   data 为条目字节（找不到为 NULL）。 */
-typedef void (*ogs2_engine_audio_cb)(void *user, int kind,
-                                     const char *name,
-                                     const uint8_t *data, size_t size,
-                                     int stop);
+/* 散文件回调：包里找不到时按类别+名字（无扩展名）向壳层要散文件
+   （如 Documents/game/BGM/<name>、VOICE/<name>、<name>.OGG）。
+   成功返回 1 并给出字节（引擎复制，回调返回后可释放）。可为 NULL。 */
+typedef int (*ogs2_engine_file_cb)(void *user, ogs2_pak_kind kind,
+                                   const char *name,
+                                   const uint8_t **data, size_t *size);
 
 ogs2_engine *ogs2_engine_new(void);
 void ogs2_engine_free(ogs2_engine *eng);
@@ -39,8 +40,17 @@ void ogs2_engine_free(ogs2_engine *eng);
    壳层按 bundle 先、Documents 后加入即可实现数据目录优先。 */
 ogs2_err ogs2_engine_add_pak(ogs2_engine *eng, ogs2_pak_kind kind,
                              const uint8_t *data, size_t size);
-void ogs2_engine_set_audio_cb(ogs2_engine *eng, ogs2_engine_audio_cb cb,
-                              void *user);
+void ogs2_engine_set_file_cb(ogs2_engine *eng, ogs2_engine_file_cb cb,
+                             void *user);
+/* 混音器归引擎所有，平台层拉 PCM 输出；音量菜单改 settings.volume 后
+   调 ogs2_engine_apply_volume 同步主音量。 */
+ogs2_audio *ogs2_engine_audio(ogs2_engine *eng);
+void ogs2_engine_apply_volume(ogs2_engine *eng);
+/* 存读档（自定格式，见 ogs2_vm_save）：含 VM 状态、设置、等待状态、
+   当前 BG/CHARA 名与对话框文本。buf 为 NULL 时只算大小。 */
+ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
+                          size_t *out_size);
+ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size);
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
 /* 启动脚本（原版入口 TITLE 优先，其后 MAINLOOP/START/首个 SCR 条目）。 */

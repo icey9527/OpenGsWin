@@ -12,3 +12,5 @@
 - VM（core/src/vm/）：V/G 整数变量、S 字符串变量 500 槽×128B，字符串按字节存；比较 0x34:> 0x35:>= 0x36:< 0x37:<= 0x38:!= 0x39:==（sub_4094f0 原始语义）；FILL 为起始+个数+值；MSG/WAIT 类抛事件，未实现 opcode 打桩计数不静默跳过。
 - 文字：CP932/CP936/UTF-8 解码到字形键，图集 `tools/make_atlas.py` 生成（缺失占位方块）；逻辑分辨率 800x600。
 - 引擎（core/src/engine/）：BG/CHARA 按名从 GRP 包加载（BLACK 清除），MSG 逐字+点按，WAIT/PAUSE/选择肢等待点按；EFFECT/SPRITE/MENU/ANIM/THUMB/MOVIE 打桩。
+- 声音（core/src/audio/）：BGM 1 路循环、SE 8 路、语音 1 路，44100Hz 16-bit 立体声拉取式混音；资源无扩展名按 magic 判定，OggS 走 stb_vorbis（公有领域，许可证在文件尾）流式解码，RIFF/WAVE 走 PCM（8/16/24/32-bit，含 float）；重采样线性插值。查找 CHS 包 > BGM/SE/VOICE 类别包 > 散文件（类别子目录无扩展名，或 .OGG/.WAV）。BGM_FADE/SE_FADE 时长参数语义未确证：首参合理范围按毫秒，否则 500ms（推测）。SE_WAIT 等 SE 播完，点按跳过。
+- 存档自定格式 v1（原版 System.sav/data%02d.sav 内部格式未逆出，不兼容原版）：VM 稀疏变量/字符串/脚本栈+指令位置/GOSUB/IF 栈/选择肢 + 引擎设置/等待状态/BG/CHARA 名/对话框文本；壳层存 Documents/saves/slotN.sav 多槽位。

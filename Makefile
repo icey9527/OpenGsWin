@@ -13,6 +13,7 @@ CORE_SRCS = core/src/version.c \
             core/src/render/render.c \
             core/src/vm/vm.c \
             core/src/text/text.c \
+            core/src/audio/audio.c \
             core/src/engine/engine.c
 CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
 
@@ -27,23 +28,33 @@ libopengswin2.a: $(CORE_OBJS)
 
 build/headless_test: tests/headless_test.c libopengswin2.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
 build/render_test: tests/render_test.c libopengswin2.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
 build/vm_test: tests/vm_test.c libopengswin2.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
 build/engine_test: tests/engine_test.c libopengswin2.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
+
+build/audio_test: tests/audio_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
+
+build/save_test: tests/save_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
 # 用法：make test PAK=/path/to/SCR.pak（PAK 可省略，只跑合成测试）
-test: build/render_test build/headless_test build/vm_test build/engine_test
+test: build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test
 	./build/render_test
+	./build/audio_test
+	./build/save_test $(PAK)
 	./build/engine_test $(PAK)
 	@if [ -n "$(PAK)" ]; then ./build/headless_test $(PAK) && ./build/vm_test $(PAK); fi
 

@@ -1,35 +1,76 @@
 #import "GameViewController.h"
+#import <AVFoundation/AVFoundation.h>
 
+#include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
+#import <AudioToolbox/AudioToolbox.h>
 #include "ogs2_engine.h"
 
 /* iOS 壳：手动内存管理，不用 ARC/AutoLayout/Swift。
    资源：bundle game/ 先加入、Documents/game/ 后加入（后加入优先），
-   chs.pak 覆盖优先由核心保证。声音本阶段打桩（只记日志）。 */
+   chs.pak 覆盖优先由核心保证；包外散文件走 ogs2_engine_set_file_cb
+   兜底（Documents 优先于 bundle）。声音：AudioQueue 拉核心混音器 PCM。
+   存档：Documents/saves/slotN.sav，菜单 4 槽存/读。 */
 
-static void audio_stub(void *user, int kind, const char *name,
-                       const uint8_t *data, size_t size, int stop)
-{
-    (void)user;
-    NSLog(@"audio kind=%d name=%s size=%lu stop=%d", kind, name,
-          (unsigned long)(data ? size : 0), stop);
-}
+#define OGS2_IOS_AUDIO_BUFFERS 3
+#define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
+#define OGS2_IOS_SAVE_SLOTS 4
 
 @interface GameViewController () {
     ogs2_engine *_engine;
     ogs2_atlas _atlas;
     NSMutableArray *_pakData;   /* 持有 pak 字节，引擎只借指针 */
+    NSString *_docsDir;
+    NSString *_bundleGameDir;
+    AudioQueueRef _audioQueue;
     UIImageView *_imageView;
     UILabel *_msgLabel;
     UILabel *_nameLabel;
     UILabel *_statusLabel;
+    NSString *_flashMessage;    /* 存/读档等一次性提示，盖过状态行数秒 */
+    CFTimeInterval _flashUntil;
     UIView *_menuPanel;
+    NSMutableArray *_menuButtons;
+    NSMutableArray *_saveSlotButtons;
+    NSMutableArray *_loadSlotButtons;
     NSMutableArray *_choiceButtons;
     CADisplayLink *_link;
     CFTimeInterval _lastTime;
     uint32_t *_rgba;
 }
+- (void)startAudio;
+- (void)stopAudio;
+- (int)loadLooseFileKind:(ogs2_pak_kind)kind name:(const char *)name
+                    data:(const uint8_t **)data size:(size_t *)size;
+- (NSString *)savePathForSlot:(int)slot;
+- (void)flashMessage:(NSString *)message;
 @end
+
+/* AudioQueue 回调（队列内部线程）：拉混音器 PCM 填满后重新入队。
+   user 是引擎指针；stopAudio 在引擎释放前先销毁队列，不会悬空。 */
+static void audio_queue_cb(void *user, AudioQueueRef queue,
+                           AudioQueueBufferRef buffer)
+{
+    ogs2_engine *engine = (ogs2_engine *)user;
+    size_t frames = buffer->mAudioDataBytesCapacity / (2 * sizeof(int16_t));
+    if (engine && ogs2_engine_audio(engine))
+        ogs2_audio_render(ogs2_engine_audio(engine),
+                          (int16_t *)buffer->mAudioData, frames);
+    else
+        memset(buffer->mAudioData, 0, buffer->mAudioDataBytesCapacity);
+    buffer->mAudioDataByteSize = buffer->mAudioDataBytesCapacity;
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
+
+/* 散文件回调：引擎复制字节，NSData autorelease 即可，
+   指针在回调期间（当前 autorelease pool 内）有效。 */
+static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
+                         const uint8_t **data, size_t *size)
+{
+    return [(GameViewController *)user loadLooseFileKind:kind name:name
+                                                    data:data size:size];
+}
 
 @implementation GameViewController
 
@@ -75,29 +116,157 @@ static void audio_stub(void *user, int kind, const char *name,
     }
 }
 
+/* 包外散文件兜底：<game>/<类别>/<name>[.OGG|.ogg|.WAV|.wav]，
+   Documents/game 优先于 bundle game（chs 覆盖由核心包查找保证）。 */
+- (int)loadLooseFileKind:(ogs2_pak_kind)kind name:(const char *)name
+                    data:(const uint8_t **)data size:(size_t *)size
+{
+    NSString *cat, *fileName;
+    NSMutableArray *roots;
+    NSArray *exts;
+    NSUInteger r, e;
+    if (!name || !name[0] || !data || !size)
+        return 0;
+    if (strchr(name, '/') || strchr(name, '\\'))
+        return 0; /* 资源名本无分隔符，防路径穿越出 game 目录 */
+    switch (kind) {
+    case OGS2_PAK_SCR:   cat = @"SCR";   break;
+    case OGS2_PAK_GRP:   cat = @"GRP";   break;
+    case OGS2_PAK_BGM:   cat = @"BGM";   break;
+    case OGS2_PAK_SE:    cat = @"SE";    break;
+    case OGS2_PAK_VOICE: cat = @"VOICE"; break;
+    case OGS2_PAK_CHS:   cat = @"CHS";   break;
+    default:             cat = @"";      break; /* OTHER 在 game 根目录找 */
+    }
+    fileName = [NSString stringWithUTF8String:name];
+    if (!fileName)
+        return 0;
+    roots = [NSMutableArray array];
+    if (_docsDir)
+        [roots addObject:[_docsDir stringByAppendingPathComponent:@"game"]];
+    if (_bundleGameDir)
+        [roots addObject:_bundleGameDir];
+    exts = [NSArray arrayWithObjects:@"", @".OGG", @".ogg",
+                                     @".WAV", @".wav", nil];
+    for (r = 0; r < [roots count]; r++) {
+        NSString *dir = [roots objectAtIndex:r];
+        if ([cat length] > 0)
+            dir = [dir stringByAppendingPathComponent:cat];
+        for (e = 0; e < [exts count]; e++) {
+            NSString *path = [[dir stringByAppendingPathComponent:fileName]
+                                 stringByAppendingString:
+                                     [exts objectAtIndex:e]];
+            NSData *fileData = [NSData dataWithContentsOfFile:path];
+            if (fileData && [fileData length] > 0) {
+                *data = [fileData bytes];
+                *size = [fileData length];
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* AudioQueue 输出：44100Hz 16-bit 立体声，3 个 buffer 轮转。
+   随 view 生命周期启停（viewWillAppear/viewWillDisappear），
+   stop 时直接销毁队列，下次 start 重建，避免停后 buffer 状态问题。 */
+- (void)startAudio
+{
+    AudioStreamBasicDescription fmt;
+    AudioQueueRef queue = NULL;
+    OSStatus err;
+    int i;
+    if (_audioQueue || !_engine)
+        return;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = OGS2_AUDIO_RATE;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsSignedInteger |
+                       kAudioFormatFlagIsPacked;
+    fmt.mBytesPerPacket = (UInt32)(2 * sizeof(int16_t));
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerFrame = (UInt32)(2 * sizeof(int16_t));
+    fmt.mChannelsPerFrame = 2;
+    fmt.mBitsPerChannel = 16;
+    /* runloop 传 NULL：回调在 AudioQueue 内部线程，不依赖主 runloop */
+    err = AudioQueueNewOutput(&fmt, audio_queue_cb, _engine,
+                              NULL, NULL, 0, &queue);
+    if (err != noErr || !queue) {
+        NSLog(@"AudioQueueNewOutput failed: %d", (int)err);
+        return;
+    }
+    for (i = 0; i < OGS2_IOS_AUDIO_BUFFERS; i++) {
+        AudioQueueBufferRef buffer = NULL;
+        err = AudioQueueAllocateBuffer(
+            queue, (UInt32)(OGS2_IOS_AUDIO_FRAMES * 2 * sizeof(int16_t)), &buffer);
+        if (err != noErr || !buffer)
+            break;
+        audio_queue_cb(_engine, queue, buffer); /* 预填并入队 */
+    }
+    if (err == noErr)
+        err = AudioQueueStart(queue, NULL);
+    if (err != noErr) {
+        NSLog(@"AudioQueue start failed: %d", (int)err);
+        AudioQueueDispose(queue, true);
+        return;
+    }
+    _audioQueue = queue;
+}
+
+- (void)stopAudio
+{
+    if (!_audioQueue)
+        return;
+    AudioQueueStop(_audioQueue, true);
+    AudioQueueDispose(_audioQueue, true);
+    _audioQueue = NULL;
+}
+
+- (NSString *)savePathForSlot:(int)slot
+{
+    return [_docsDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"saves/slot%d.sav", slot + 1]];
+}
+
+- (void)flashMessage:(NSString *)message
+{
+    [_flashMessage release];
+    _flashMessage = [message retain];
+    _flashUntil = CACurrentMediaTime() + 2.5;
+}
+
 - (void)viewDidLoad
 {
     NSString *docs;
     UITapGestureRecognizer *tap;
     UIButton *menuBtn;
     [super viewDidLoad];
+    [[AVAudioSession sharedInstance]
+        setCategory:AVAudioSessionCategoryPlayback error:NULL];
+    [[AVAudioSession sharedInstance] setActive:YES error:NULL];
     [[self view] setBackgroundColor:[UIColor blackColor]];
     _pakData = [[NSMutableArray alloc] init];
     _choiceButtons = [[NSMutableArray alloc] init];
+    _menuButtons = [[NSMutableArray alloc] init];
+    _saveSlotButtons = [[NSMutableArray alloc] init];
+    _loadSlotButtons = [[NSMutableArray alloc] init];
     _rgba = (uint32_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 4);
     _engine = ogs2_engine_new();
-    ogs2_engine_set_audio_cb(_engine, audio_stub, NULL);
 
-    /* bundle 先、Documents 后：后加入的同类包优先，数据目录覆盖内置 */
-    [self loadPaksFromDir:[[[NSBundle mainBundle] resourcePath]
-                              stringByAppendingPathComponent:@"game"]];
     docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                 NSUserDomainMask, YES)
                objectAtIndex:0];
+    _docsDir = [docs retain];
+    _bundleGameDir = [[[[NSBundle mainBundle] resourcePath]
+                          stringByAppendingPathComponent:@"game"] retain];
+    /* bundle 先、Documents 后：后加入的同类包优先，数据目录覆盖内置 */
+    [self loadPaksFromDir:_bundleGameDir];
     [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]];
+    ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     ogs2_engine_start(_engine);
+    ogs2_engine_apply_volume(_engine);
 
     _imageView = [[UIImageView alloc] initWithFrame:[[self view] bounds]];
     [_imageView setContentMode:UIViewContentModeScaleAspectFit];
@@ -140,6 +309,19 @@ static void audio_stub(void *user, int kind, const char *name,
                                         selector:@selector(frame:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
     _lastTime = CACurrentMediaTime();
+    [self startAudio];
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self startAudio];
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+    [self stopAudio];
+    [super viewWillDisappear:animated];
 }
 
 - (CGRect)gameRect
@@ -245,7 +427,10 @@ static void audio_stub(void *user, int kind, const char *name,
         [_nameLabel setHidden:YES];
     }
     [_statusLabel setFrame:CGRectInset(gr, 40, gr.size.height / 3)];
-    if (ogs2_engine_done(_engine) ||
+    if (_flashMessage && CACurrentMediaTime() < _flashUntil) {
+        [_statusLabel setText:_flashMessage];
+        [_statusLabel setHidden:NO];
+    } else if (ogs2_engine_done(_engine) ||
         strcmp(ogs2_engine_status(_engine), "running") != 0) {
         [_statusLabel setText:[NSString stringWithUTF8String:
                                    ogs2_engine_status(_engine)]];
@@ -321,12 +506,25 @@ static void audio_stub(void *user, int kind, const char *name,
     ogs2_engine_tap(_engine, x + w / 2, y + h / 2);
 }
 
-/* 小菜单：编码 / 文字速度 / 缩放 / 音量，点按循环切换 */
+/* 小菜单：编码 / 文字速度 / 缩放 / 音量点按循环切换，
+   存档/读档各一行 4 个槽位按钮（空槽读档按钮标题为「空N」） */
 - (UIButton *)menuButton:(NSString *)title y:(CGFloat)y action:(SEL)action
 {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
     [btn setTitle:title forState:UIControlStateNormal];
-    [btn setFrame:CGRectMake(10, y, 220, 40)];
+    [btn setFrame:CGRectMake(10, y, 220, 36)];
+    [btn addTarget:self action:action
+  forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (UIButton *)slotButtonAtX:(CGFloat)x y:(CGFloat)y
+                     action:(SEL)action slot:(int)slot
+{
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    [btn setFrame:CGRectMake(x, y, 50, 36)];
+    [btn setTag:slot];
+    [[btn titleLabel] setFont:[UIFont systemFontOfSize:14]];
     [btn addTarget:self action:action
   forControlEvents:UIControlEventTouchUpInside];
     return btn;
@@ -345,31 +543,62 @@ static void audio_stub(void *user, int kind, const char *name,
         [NSString stringWithFormat:@"音量: %d", s->volume],
         @"关闭", nil];
     NSUInteger i;
-    for (i = 0; i < [titles count] && i < [[_menuPanel subviews] count]; i++)
-        [[[_menuPanel subviews] objectAtIndex:i]
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (i = 0; i < [titles count] && i < [_menuButtons count]; i++)
+        [[_menuButtons objectAtIndex:i]
             setTitle:[titles objectAtIndex:i]
             forState:UIControlStateNormal];
+    for (i = 0; i < [_saveSlotButtons count]; i++) {
+        BOOL exists = [fm fileExistsAtPath:[self savePathForSlot:(int)i]];
+        [[_saveSlotButtons objectAtIndex:i]
+            setTitle:[NSString stringWithFormat:@"存%lu",
+                          (unsigned long)(i + 1)]
+            forState:UIControlStateNormal];
+        [[_loadSlotButtons objectAtIndex:i]
+            setTitle:[NSString stringWithFormat:exists ? @"读%lu" : @"空%lu",
+                          (unsigned long)(i + 1)]
+            forState:UIControlStateNormal];
+    }
 }
 
 - (void)toggleMenu
 {
-    if (!_menuPanel) {
-        _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(10, 44, 240, 240)];
+    BOOL created = (_menuPanel == nil);
+    if (created) {
+        int i;
+        UIButton *btn;
+        _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 240, 300)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
-        [_menuPanel addSubview:[self menuButton:@"" y:8
-                                         action:@selector(menuEncoding)]];
-        [_menuPanel addSubview:[self menuButton:@"" y:54
-                                         action:@selector(menuSpeed)]];
-        [_menuPanel addSubview:[self menuButton:@"" y:100
-                                         action:@selector(menuScale)]];
-        [_menuPanel addSubview:[self menuButton:@"" y:146
-                                         action:@selector(menuVolume)]];
-        [_menuPanel addSubview:[self menuButton:@"" y:192
-                                         action:@selector(toggleMenu)]];
+        btn = [self menuButton:@"" y:6 action:@selector(menuEncoding)];
+        [_menuPanel addSubview:btn];
+        [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:48 action:@selector(menuSpeed)];
+        [_menuPanel addSubview:btn];
+        [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:90 action:@selector(menuScale)];
+        [_menuPanel addSubview:btn];
+        [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:132 action:@selector(menuVolume)];
+        [_menuPanel addSubview:btn];
+        [_menuButtons addObject:btn];
+        for (i = 0; i < OGS2_IOS_SAVE_SLOTS; i++) {
+            btn = [self slotButtonAtX:10 + i * 55 y:174
+                               action:@selector(onSaveSlot:) slot:i];
+            [_menuPanel addSubview:btn];
+            [_saveSlotButtons addObject:btn];
+            btn = [self slotButtonAtX:10 + i * 55 y:216
+                               action:@selector(onLoadSlot:) slot:i];
+            [_menuPanel addSubview:btn];
+            [_loadSlotButtons addObject:btn];
+        }
+        btn = [self menuButton:@"" y:258 action:@selector(toggleMenu)];
+        [_menuPanel addSubview:btn];
+        [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
     }
-    [_menuPanel setHidden:![_menuPanel isHidden]];
+    /* 首次创建直接显示（新建 view 默认不隐藏，再 toggle 会误藏） */
+    [_menuPanel setHidden:created ? NO : ![_menuPanel isHidden]];
     [self refreshMenuTitles];
 }
 
@@ -400,6 +629,71 @@ static void audio_stub(void *user, int kind, const char *name,
     s->volume = (s->volume + 25) % 125;
     if (s->volume > 100)
         s->volume = 0;
+    ogs2_engine_apply_volume(_engine);
+    [self refreshMenuTitles];
+}
+
+/* 存档：ogs2_engine_save 两段式（先算大小再写），
+   写到 Documents/saves/slotN.sav */
+- (void)onSaveSlot:(UIButton *)btn
+{
+    int slot = (int)[btn tag];
+    size_t need = 0, written = 0;
+    uint8_t *buf;
+    NSData *data;
+    NSString *dir, *path;
+    if (ogs2_engine_save(_engine, NULL, 0, &need) != OGS2_OK || need == 0) {
+        [self flashMessage:[NSString stringWithFormat:
+                                @"存档失败（槽位 %d）", slot + 1]];
+        return;
+    }
+    buf = (uint8_t *)malloc(need);
+    if (!buf ||
+        ogs2_engine_save(_engine, buf, need, &written) != OGS2_OK ||
+        written == 0 || written > need) {
+        free(buf);
+        [self flashMessage:[NSString stringWithFormat:
+                                @"存档失败（槽位 %d）", slot + 1]];
+        return;
+    }
+    data = [NSData dataWithBytes:buf length:written];
+    free(buf);
+    dir = [_docsDir stringByAppendingPathComponent:@"saves"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
+    path = [self savePathForSlot:slot];
+    if ([data writeToFile:path atomically:YES]) {
+        [self flashMessage:[NSString stringWithFormat:
+                                @"已存档到槽位 %d", slot + 1]];
+        [_menuPanel setHidden:YES];
+    } else {
+        [self flashMessage:[NSString stringWithFormat:
+                                @"存档写入失败（槽位 %d）", slot + 1]];
+    }
+    [self refreshMenuTitles];
+}
+
+- (void)onLoadSlot:(UIButton *)btn
+{
+    int slot = (int)[btn tag];
+    NSData *data = [NSData dataWithContentsOfFile:
+                        [self savePathForSlot:slot]];
+    if (!data || [data length] == 0) {
+        [self flashMessage:[NSString stringWithFormat:
+                                @"槽位 %d 为空", slot + 1]];
+        [self refreshMenuTitles];
+        return;
+    }
+    if (ogs2_engine_load(_engine, [data bytes], [data length]) == OGS2_OK) {
+        ogs2_engine_apply_volume(_engine); /* 设置随存档恢复，同步音量 */
+        [self flashMessage:[NSString stringWithFormat:
+                                @"已读取槽位 %d", slot + 1]];
+        [_menuPanel setHidden:YES];
+    } else {
+        [self flashMessage:[NSString stringWithFormat:
+                                @"读档失败（槽位 %d）", slot + 1]];
+    }
     [self refreshMenuTitles];
 }
 
@@ -419,10 +713,17 @@ static void audio_stub(void *user, int kind, const char *name,
 - (void)dealloc
 {
     [_link invalidate];
+    [self stopAudio]; /* 先销毁队列再释放引擎，回调 user 不悬空 */
     ogs2_engine_free(_engine);
     ogs2_atlas_free(&_atlas);
     free(_rgba);
     [_pakData release];
+    [_docsDir release];
+    [_bundleGameDir release];
+    [_flashMessage release];
+    [_menuButtons release];
+    [_saveSlotButtons release];
+    [_loadSlotButtons release];
     [_choiceButtons release];
     [_imageView release];
     [_msgLabel release];
