@@ -1,0 +1,48 @@
+#ifndef OGS2_AUDIO_H
+#define OGS2_AUDIO_H
+
+#include "opengswin2.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 混音器：BGM 1 路循环、SE 8 路、语音 1 路，输出 44100Hz 16-bit 立体声 PCM，
+   平台层拉取（pull）。资源无扩展名，按 magic 判定：OggS=Vorbis（stb_vorbis
+   流式解码），RIFF/WAVE=PCM。淡入淡出按渲染帧步进。 */
+#define OGS2_AUDIO_RATE 44100
+#define OGS2_AUDIO_SE_SLOTS 8
+
+typedef enum ogs2_audio_kind {
+    OGS2_AUDIO_BGM = 0,
+    OGS2_AUDIO_SE,
+    OGS2_AUDIO_VOICE
+} ogs2_audio_kind;
+
+typedef struct ogs2_audio ogs2_audio;
+
+ogs2_audio *ogs2_audio_new(void);
+void ogs2_audio_free(ogs2_audio *audio);
+
+/* 播放一段资源（data 复制持有，调用方随后可释放）。loop 仅 BGM 用；
+   fade_ms>0 淡入。SE 满槽时顶掉最旧一路。格式不对返回 OGS2_ERR_FORMAT。 */
+ogs2_err ogs2_audio_play(ogs2_audio *audio, ogs2_audio_kind kind,
+                         const uint8_t *data, size_t size,
+                         int loop, int fade_ms);
+/* 停止一路（SE 为全部 SE）；fade_ms>0 淡出后停。 */
+void ogs2_audio_stop(ogs2_audio *audio, ogs2_audio_kind kind, int fade_ms);
+void ogs2_audio_stop_all(ogs2_audio *audio);
+/* 是否还有声音在响（SE_WAIT 用；淡出中也算）。 */
+int ogs2_audio_playing(const ogs2_audio *audio, ogs2_audio_kind kind);
+/* 分路音量与主音量 0..100。 */
+void ogs2_audio_set_volume(ogs2_audio *audio, ogs2_audio_kind kind, int vol);
+void ogs2_audio_set_master_volume(ogs2_audio *audio, int vol);
+
+/* 渲染 frames 帧立体声到 out（2*frames 个 int16），无声填 0。 */
+void ogs2_audio_render(ogs2_audio *audio, int16_t *out, size_t frames);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
