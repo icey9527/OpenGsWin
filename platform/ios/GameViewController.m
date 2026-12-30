@@ -345,7 +345,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     return [_docsDir stringByAppendingPathComponent:@"System.sav"];
 }
 
-/* 原版名 data%02d.sav（槽 0..199，快存 102）；写入一律此名 */
+/* 原版名 data%02d.sav（槽 0..199，快存 103）；写入一律此名 */
 - (NSString *)savePathForSlot:(int)slot
 {
     return [[self saveDirPath] stringByAppendingPathComponent:
@@ -395,7 +395,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
 {
     NSData *d;
-    if (!info || slot < 0 || slot >= 200) /* 含快存102 */
+    if (!info || slot < 0 || slot >= 200) /* 含快存103 */
         return 0;
     memset(info, 0, sizeof(*info));
     info->chapter = -1;
@@ -1461,9 +1461,10 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (!CGRectContainsPoint(gr, p) ||
+    if ((_menuPanel && ![_menuPanel isHidden]) ||
+        !CGRectContainsPoint(gr, p) ||
         CGRectContainsPoint([_menuBtn frame], p))
-        return;
+        return; /* 折叠面板打开时触摸不穿透引擎 hover/press */
     ogs2_engine_hover(_engine, (int)((p.x - gr.origin.x) / scale),
                       (int)((p.y - gr.origin.y) / scale));
 }
@@ -1478,7 +1479,8 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     { /* TITLE_B 滑杆拖动起点 */
         CGRect gr = [self gameRect];
         CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-        if (CGRectContainsPoint(gr, _touchStart) &&
+        if (!(_menuPanel && ![_menuPanel isHidden]) &&
+            CGRectContainsPoint(gr, _touchStart) &&
             !CGRectContainsPoint([_menuBtn frame], _touchStart))
             ogs2_engine_press(_engine,
                 (int)((_touchStart.x - gr.origin.x) / scale),
@@ -1499,7 +1501,8 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     if (_launcherActive) return;
     CGPoint p = [[touches anyObject] locationInView:[self view]];
     CGFloat dy = p.y - _touchStart.y;
-    ogs2_engine_hover(_engine, -1, -1); /* 抬手释放 hover/说明文 */
+    ogs2_engine_release(_engine); /* 抬手只结束拖动，保留 hover
+                                     （清 hover 会误触发 BOOK 淡出） */
     if (!_longPressed && _maxTouches < 2 &&
         CACurrentMediaTime() - _touchStartTime < 0.45) {
         if (dy < -40) [self onSwipeUp:nil];
@@ -1525,7 +1528,8 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 }
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
 {
-    ogs2_engine_hover(_engine, -1, -1);
+    ogs2_engine_release(_engine);
+    _longPressed = NO; _maxTouches = 0;
     [super touchesCancelled:touches withEvent:event];
 }
 
@@ -1606,7 +1610,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 240, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 520)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 640)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
         btn = [self menuButton:@"" y:6 action:@selector(menuEncoding)];
@@ -1636,14 +1640,17 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
             NSArray *cmds = [NSArray arrayWithObjects:
                 @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
                 @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
-                @"快进(K)", @"回标题(T)", @"重播logo", @"退出游戏", nil];
-            SEL acts[10] = { @selector(cmdSave), @selector(cmdLoad),
+                @"快进(K)", @"回标题(T)", @"快存(S)", @"快读(L)",
+                @"上一选择肢", @"重播logo", @"退出游戏", nil];
+            SEL acts[13] = { @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
                 @selector(cmdHide), @selector(cmdAuto),
-                @selector(cmdSkip), @selector(cmdTitle), @selector(cmdLogo),
+                @selector(cmdSkip), @selector(cmdTitle),
+                @selector(cmdQuickSave), @selector(cmdQuickLoad),
+                @selector(cmdPrevChoice), @selector(cmdLogo),
                 @selector(cmdExit) };
             int ci;
-            for (ci = 0; ci < 10; ci++) {
+            for (ci = 0; ci < 13; ci++) {
                 UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
@@ -1655,7 +1662,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
             }
             UIButton *hold = [UIButton buttonWithType:UIButtonTypeRoundedRect];
             [hold setTitle:@"按住快进(Ctrl)" forState:UIControlStateNormal];
-            [hold setFrame:CGRectMake(10, 468, 220, 36)];
+            [hold setFrame:CGRectMake(10, 552, 220, 36)];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
             [hold addTarget:self action:@selector(ctrlUp)
@@ -1664,7 +1671,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"" y:510 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"" y:594 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
@@ -1682,6 +1689,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)cmdExit { [self runCommand:11]; } /* SYSG500 退出确认，是后 done */
 - (void)cmdLogo { if (ogs2_engine_command(_engine, 7)) { [_menuPanel setHidden:YES]; [self saveSystem]; } }
 - (void)cmdBacklog { [self runCommand:5]; }
+- (void)cmdQuickSave { [self runCommand:13]; }
+- (void)cmdQuickLoad { [self runCommand:14]; }
+- (void)cmdPrevChoice { [self runCommand:12]; }
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto { if (ogs2_engine_toggle_auto(_engine)) [_menuPanel setHidden:YES]; }
 - (void)cmdSkip { if (ogs2_engine_toggle_skip(_engine)) [_menuPanel setHidden:YES]; }

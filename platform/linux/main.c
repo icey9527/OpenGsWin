@@ -57,6 +57,13 @@ typedef struct {
     ogs2_image covers[OGS_LAUNCHER_MAX_GAMES];
     int launcher_active;
     char launcher_status[256];
+    /* 触摸手势（与 iOS 同映射：点按=确认、长按/双指=取消、
+       上滑=滚轮上回想、下滑=滚轮下推进） */
+    int finger_active;
+    int finger_x, finger_y;       /* 起点逻辑坐标 */
+    int finger_max;               /* 同时触点峰值 */
+    Uint32 finger_start_ms;
+    int fullscreen;
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -117,7 +124,7 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     return buf;
 }
 
-/* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 102）；
+/* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
    旧自定名 slotN.sav（N=槽+1）迁移读取：info/load 先找 data%02d
    再找旧名，写入一律原版名。章节/日期读存档结构体（不用 mtime）。 */
 static void ensure_save_dir(shell *sh)
@@ -701,42 +708,35 @@ static int menu_adjust(shell *sh, int dir)
     return 0;
 }
 
-/* 确认键：菜单开则调整/退出；有选择肢则选当前项；否则点按推进 */
+/* 确认键：折叠菜单开则调整/退出；光标态只确认 hover（原版
+   confirm 只选 hover，无 hover 不误选）；backlog 确认悬停条目/
+   箭头；否则点按推进。 */
 static int action_confirm(shell *sh)
 {
-    uint32_t n = ogs2_engine_choice_count(sh->eng);
-    uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open)
         return menu_adjust(sh, 1);
-    if (ogs2_engine_book_active(sh->eng)) {
-        int x, y, w, h, sel = sh->choice_sel;
-        if (sel < 0 || sel >= 6)
-            sel = 0;
-        ogs2_engine_book_rect(sh->eng, (uint32_t)sel, &x, &y, &w, &h);
-        ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
-        sh->choice_sel = 0;
-    } else if (ogs2_engine_title_active(sh->eng) == 1) {
-        ogs2_engine_tap(sh->eng, 200, 165); /* 槽0/确认框由核心处理 */
-    } else if (ogs2_engine_title_active(sh->eng) == 2) {
-        ogs2_engine_tap(sh->eng, 682, 556); /* 返回/确认 */
-    } else if (mn > 0) {
-        int x, y, w, h;
-        if (sh->choice_sel < 0 || sh->choice_sel >= (int)mn)
-            sh->choice_sel = 0;
-        ogs2_engine_menu_rect(sh->eng, (uint32_t)sh->choice_sel,
-                              &x, &y, &w, &h);
-        ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
-        sh->choice_sel = 0;
-    } else if (n > 0) {
-        ogs2_engine_choice_confirm(sh->eng); /* 确认只选 hover */
-    } else {
-        ogs2_engine_tap(sh->eng, OGS2_LOGICAL_W / 2, OGS2_LOGICAL_H - 40);
+    if (ogs2_engine_cursor_confirm(sh->eng)) {
+        sh->force_draw = 1;
+        return 0;
     }
+    if (ogs2_engine_confirm_active(sh->eng) ||
+        ogs2_engine_title_active(sh->eng) ||
+        ogs2_engine_book_active(sh->eng) ||
+        ogs2_engine_sysg400_active(sh->eng) ||
+        ogs2_engine_menu_count(sh->eng) > 0 ||
+        ogs2_engine_choice_count(sh->eng) > 0 ||
+        ogs2_engine_backlog_active(sh->eng)) {
+        sh->force_draw = 1; /* 光标态无 hover：不推进 */
+        return 0;
+    }
+    ogs2_engine_tap(sh->eng, OGS2_LOGICAL_W / 2, OGS2_LOGICAL_H - 40);
     sh->force_draw = 1;
     return 0;
 }
 
-/* 取消键：系统画面返回，其余退出（返回 1）。 */
+/* 取消键：折叠菜单关闭；其余一律引擎 cancel（右键/Esc 原版
+   bit1：系统画面返回丢暂存、backlog/SYSG400 退出、确认框=否、
+   正文隐藏/恢复、菜单 flags bit0 选 chip0、选择肢无效）。 */
 static int action_cancel(shell *sh)
 {
     if (sh->menu_open) {
@@ -744,46 +744,27 @@ static int action_cancel(shell *sh)
         sh->force_draw = 1;
         return 0;
     }
-    if (ogs2_engine_title_active(sh->eng) == 1) {
-        ogs2_engine_tap(sh->eng, 660, 515);
-        sh->force_draw = 1;
-        return 0;
-    }
-    if (ogs2_engine_title_active(sh->eng) == 2) {
-        ogs2_engine_tap(sh->eng, 682, 556);
-        sh->force_draw = 1;
-        return 0;
-    }
-    ogs2_engine_cancel(sh->eng, 400, 300); /* Esc/右键/B: 隐藏窗口/返回 */
+    ogs2_engine_cancel(sh->eng, 400, 300);
     sh->force_draw = 1;
     return 0;
 }
 
-static void action_move(shell *sh, int dir)
+/* 方向键：原版 prev=Up/Left、next=Down/Right（光标态环绕）；
+   backlog 内 Up/Down 逐条滚动（Left/Right 无效）；正文 Up 进
+   backlog，Down 不推进（Down 位不在 MSG confirm 集内，
+   滚轮下才推进）。vertical=1 为 Up/Down，0 为 Left/Right。 */
+static void action_move(shell *sh, int dir, int vertical)
 {
-    uint32_t n = ogs2_engine_choice_count(sh->eng);
-    uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open) {
-        sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
-    } else if (ogs2_engine_sysg400_active(sh->eng)) {
-        ogs2_engine_sysg400_move(sh->eng, dir);
-    } else if (ogs2_engine_book_active(sh->eng)) {
-        int x, y, w, h;
-        sh->choice_sel = (sh->choice_sel + dir + 6) % 6;
-        ogs2_engine_book_rect(sh->eng, (uint32_t)sh->choice_sel,
-                              &x, &y, &w, &h);
-        ogs2_engine_hover(sh->eng, x + w / 2, y + h / 2);
-    } else if (mn > 0) {
-        sh->choice_sel = (sh->choice_sel + dir + (int)mn) % (int)mn;
-        {
-            int x, y, w, h;
-            ogs2_engine_menu_rect(sh->eng, (uint32_t)sh->choice_sel,
-                                  &x, &y, &w, &h);
-            ogs2_engine_hover(sh->eng, x + w / 2, y + h / 2);
-        }
-    } else if (n > 0) {
-        ogs2_engine_choice_move(sh->eng, dir);
-        sh->choice_sel = ogs2_engine_choice_hover(sh->eng);
+        if (vertical)
+            sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+    } else if (ogs2_engine_cursor_move(sh->eng, dir)) {
+        /* 光标态已处理 */
+    } else if (ogs2_engine_backlog_active(sh->eng)) {
+        if (vertical)
+            ogs2_engine_wheel(sh->eng, dir, 400, 300);
+    } else if (vertical && dir < 0) {
+        ogs2_engine_wheel(sh->eng, -1, 400, 300); /* Up 进 backlog */
     }
     sh->force_draw = 1;
 }
@@ -1137,30 +1118,64 @@ int main(int argc, char **argv)
                 sh.force_draw = 1;
                 break;
             case SDL_KEYDOWN:
-                if (ev.key.repeat)
+                /* 按住重复：原版方向边沿只触发一次，仅 backlog
+                   持 Up/Down 加速滚动；其余忽略 repeat。 */
+                if (ev.key.repeat &&
+                    !(ogs2_engine_backlog_active(sh.eng) &&
+                      (ev.key.keysym.sym == SDLK_UP ||
+                       ev.key.keysym.sym == SDLK_DOWN)))
                     break;
                 switch (ev.key.keysym.sym) {
-                case SDLK_RETURN: case SDLK_SPACE: case SDLK_z:
+                case SDLK_RETURN:
+                    if (ev.key.keysym.mod & KMOD_ALT) {
+                        sh.fullscreen = !sh.fullscreen;
+                        SDL_SetWindowFullscreen(win, sh.fullscreen
+                            ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                        sh.force_draw = 1;
+                        break;
+                    }
+                    if (action_confirm(&sh)) running = 0;
+                    break;
+                case SDLK_SPACE: case SDLK_z:
                     if (action_confirm(&sh)) running = 0;
                     break;
                 case SDLK_ESCAPE: case SDLK_x:
                     if (action_cancel(&sh)) running = 0;
                     break;
-                case SDLK_UP: action_move(&sh, -1); break;
-                case SDLK_DOWN: action_move(&sh, 1); break;
+                case SDLK_UP: action_move(&sh, -1, 1); break;
+                case SDLK_DOWN: action_move(&sh, 1, 1); break;
                 case SDLK_LEFT:
-                    if (sh.menu_open && menu_adjust(&sh, -1)) running = 0;
+                    if (sh.menu_open) {
+                        if (menu_adjust(&sh, -1)) running = 0;
+                    } else action_move(&sh, -1, 0);
                     break;
                 case SDLK_RIGHT:
-                    if (sh.menu_open && menu_adjust(&sh, 1)) running = 0;
+                    if (sh.menu_open) {
+                        if (menu_adjust(&sh, 1)) running = 0;
+                    } else action_move(&sh, 1, 0);
                     break;
                 case SDLK_LCTRL: case SDLK_RCTRL:
                     ogs2_engine_set_ctrl_skip(sh.eng, 1); break;
                 case SDLK_F1: ogs2_engine_command(sh.eng, 1); break;
                 case SDLK_F2: ogs2_engine_command(sh.eng, 2); break;
                 case SDLK_F3: ogs2_engine_command(sh.eng, 3); break;
+                case SDLK_F5:
+                    sh.fullscreen = !sh.fullscreen;
+                    SDL_SetWindowFullscreen(win, sh.fullscreen
+                        ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    sh.force_draw = 1;
+                    break;
                 case SDLK_a: ogs2_engine_toggle_auto(sh.eng); break;
                 case SDLK_k: ogs2_engine_toggle_skip(sh.eng); break;
+                case SDLK_s:
+                    if (!(ev.key.keysym.mod & KMOD_CTRL))
+                        ogs2_engine_command(sh.eng, 13); /* S 快存103 */
+                    break;
+                case SDLK_l: ogs2_engine_command(sh.eng, 14); break;
+                case SDLK_r:
+                    if (ev.key.keysym.mod & KMOD_CTRL)
+                        ogs2_engine_command(sh.eng, 12); /* Ctrl+R */
+                    break;
                 case SDLK_t: ogs2_engine_command(sh.eng, 4); break;
                 case SDLK_F7: ogs2_engine_command(sh.eng, 10); break;
                 case SDLK_m: case SDLK_TAB:
@@ -1195,13 +1210,19 @@ int main(int argc, char **argv)
                 case SDL_CONTROLLER_BUTTON_B:
                     if (action_cancel(&sh)) running = 0;
                     break;
-                case SDL_CONTROLLER_BUTTON_DPAD_UP: action_move(&sh, -1); break;
-                case SDL_CONTROLLER_BUTTON_DPAD_DOWN: action_move(&sh, 1); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_UP:
+                    action_move(&sh, -1, 1); break;
+                case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+                    action_move(&sh, 1, 1); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-                    if (sh.menu_open && menu_adjust(&sh, -1)) running = 0;
+                    if (sh.menu_open) {
+                        if (menu_adjust(&sh, -1)) running = 0;
+                    } else action_move(&sh, -1, 0);
                     break;
                 case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
-                    if (sh.menu_open && menu_adjust(&sh, 1)) running = 0;
+                    if (sh.menu_open) {
+                        if (menu_adjust(&sh, 1)) running = 0;
+                    } else action_move(&sh, 1, 0);
                     break;
                 case SDL_CONTROLLER_BUTTON_START:
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
@@ -1220,30 +1241,85 @@ int main(int argc, char **argv)
                     ogs2_engine_hover(sh.eng, lx, ly); /* 菜单悬停态/说明文 */
                 }
                 break;
-            case SDL_MOUSEBUTTONDOWN:
-            case SDL_FINGERDOWN: {
-                int mx, my, lx, ly;
-                if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                    mx = ev.button.x; my = ev.button.y;
-                } else {
-                    mx = (int)(ev.tfinger.x * win_w);
-                    my = (int)(ev.tfinger.y * win_h);
-                }
-                if (dst_w > 0 && dst_h > 0) {
-                    lx = (mx - dst_x) * OGS2_LOGICAL_W / dst_w;
-                    ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
+            case SDL_MOUSEBUTTONDOWN: {
+                int lx, ly;
+                if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
+                    lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (lx >= 0 && lx < OGS2_LOGICAL_W && ly >= 0 &&
-                        ly < OGS2_LOGICAL_H && !sh.menu_open) {
-                        if (ev.type == SDL_MOUSEBUTTONDOWN &&
-                            ev.button.button == SDL_BUTTON_RIGHT)
+                        ly < OGS2_LOGICAL_H) {
+                        if (ev.button.button == SDL_BUTTON_RIGHT)
                             ogs2_engine_cancel(sh.eng, lx, ly);
-                        else {
+                        else if (ev.button.button == SDL_BUTTON_LEFT ||
+                                 ev.button.button == SDL_BUTTON_MIDDLE) {
                             ogs2_engine_press(sh.eng, lx, ly);
                             ogs2_engine_tap(sh.eng, lx, ly);
                         }
                         sh.force_draw = 1;
                     }
                 }
+                break;
+            }
+            case SDL_MOUSEBUTTONUP:
+                ogs2_engine_release(sh.eng);
+                break;
+            case SDL_FINGERDOWN: {
+                int mx = (int)(ev.tfinger.x * win_w);
+                int my = (int)(ev.tfinger.y * win_h);
+                if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
+                    int lx = (mx - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    if (!sh.finger_active) {
+                        sh.finger_active = 1;
+                        sh.finger_x = lx; sh.finger_y = ly;
+                        sh.finger_max = 1;
+                        sh.finger_start_ms = SDL_GetTicks();
+                        ogs2_engine_hover(sh.eng, lx, ly);
+                        ogs2_engine_press(sh.eng, lx, ly);
+                    } else {
+                        sh.finger_max++;
+                    }
+                }
+                break;
+            }
+            case SDL_FINGERMOTION:
+                if (sh.finger_active && dst_w > 0 && dst_h > 0 &&
+                    !sh.menu_open) {
+                    int mx = (int)(ev.tfinger.x * win_w);
+                    int my = (int)(ev.tfinger.y * win_h);
+                    ogs2_engine_hover(sh.eng,
+                        (mx - dst_x) * OGS2_LOGICAL_W / dst_w,
+                        (my - dst_y) * OGS2_LOGICAL_H / dst_h);
+                    sh.force_draw = 1;
+                }
+                break;
+            case SDL_FINGERUP: {
+                int mx = (int)(ev.tfinger.x * win_w);
+                int my = (int)(ev.tfinger.y * win_h);
+                if (sh.finger_active && dst_w > 0 && dst_h > 0) {
+                    int lx = (mx - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    int dx = lx - sh.finger_x, dy = ly - sh.finger_y;
+                    Uint32 dur = SDL_GetTicks() - sh.finger_start_ms;
+                    ogs2_engine_release(sh.eng);
+                    if (!sh.menu_open &&
+                        lx >= 0 && lx < OGS2_LOGICAL_W &&
+                        ly >= 0 && ly < OGS2_LOGICAL_H) {
+                        if (sh.finger_max >= 2 ||
+                            (dur >= 450 && dx > -40 && dx < 40 &&
+                             dy > -40 && dy < 40))
+                            ogs2_engine_cancel(sh.eng, lx, ly);
+                        else if (dy < -40)
+                            ogs2_engine_wheel(sh.eng, -1, lx, ly);
+                        else if (dy > 40)
+                            ogs2_engine_wheel(sh.eng, 1, lx, ly);
+                        else if (dx > -40 && dx < 40 && dur < 450)
+                            ogs2_engine_tap(sh.eng, lx, ly);
+                    }
+                    sh.force_draw = 1;
+                }
+                sh.finger_active = 0;
+                sh.finger_max = 0;
                 break;
             }
             default: break;
@@ -1299,13 +1375,12 @@ int main(int argc, char **argv)
                           ogs2_rgb565(255, 255, 0), 3);
                 draw_text(sh.fb_copy, 60, 130, sh.status,
                           ogs2_rgb565(255, 255, 255), 2);
-            } else if (ogs2_engine_menu_count(sh.eng) > 0 && !sh.menu_open) {
+            } else if (ogs2_engine_menu_count(sh.eng) > 0 && !sh.menu_open &&
+                       ogs2_engine_menu_hover(sh.eng) >= 0) {
                 int x, y, w, h;
-                uint32_t mn = ogs2_engine_menu_count(sh.eng);
-                if (sh.choice_sel < 0 || sh.choice_sel >= (int)mn)
-                    sh.choice_sel = 0;
-                ogs2_engine_menu_rect(sh.eng, (uint32_t)sh.choice_sel,
-                                      &x, &y, &w, &h);
+                ogs2_engine_menu_rect(sh.eng,
+                    (uint32_t)ogs2_engine_menu_hover(sh.eng),
+                    &x, &y, &w, &h);
                 fill_rect(sh.fb_copy, x, y, w, 3, ogs2_rgb565(255, 255, 0));
                 fill_rect(sh.fb_copy, x, y + h - 3, w, 3,
                           ogs2_rgb565(255, 255, 0));

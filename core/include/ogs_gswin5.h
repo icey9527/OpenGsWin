@@ -32,6 +32,7 @@ typedef struct ogs5_backend_state {
     int done;
     int menu_buttons;       /* 当前菜单按钮数 */
     int sel_items;          /* 当前选择肢数 */
+    int sel_hover;          /* SEL 光标，-1 无 */
     int msg_id;             /* 最近 MSG/MSG_V 的 id，无为 -1 */
     char scene[128];        /* 最近 SCENE 标题 */
     char msg_text[512];     /* 最近 MSG 原文（GBK 字节） */

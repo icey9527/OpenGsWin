@@ -1308,7 +1308,7 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_skip_mode(e) == 0); /* 落穿 msg_confirm 清 skip */
             test_write_count = 0; test_sys_write_count = 0;
             ogs2_engine_tap(e, 370, 568); /* btn6 快存 */
-            CHECK(test_write_count == 1 && test_write_slot == 102);
+            CHECK(test_write_count == 1 && test_write_slot == 103); /* 快存槽103 */
             CHECK(test_sys_write_count == 1); /* 即时写 System */
             ogs2_engine_free(e);
         }
@@ -2095,6 +2095,272 @@ static void test_backlog_read(void)
     free(pak);
 }
 
+/* ---------- 输入全函数对账回归（fix/input-audit） ---------- */
+static void test_input_audit(void)
+{
+    const char *strs[] = {"BGIMG", "ATLAS", "LABEL", "DESC", "HELLO",
+                          "A", "B", "LA", "LB", "M1", "M2", "M3"};
+    uint32_t ops[24];
+    tbuf bodies[24];
+    int n, i, k;
+    uint8_t *scw_menu, *scw_msgs, *scw_choice, *scw_book, *scw_tb;
+    size_t l_menu, l_msgs, l_choice, l_book, l_tb, lbg, latlas, lpak, lsys;
+    uint8_t *bg, *atlas, *pak, *syspak;
+    pak_entry_in entries[10], sys_entries[6];
+
+    /* 三 chip 菜单（矩形命中 flags） */
+    memset(bodies, 0, sizeof(bodies));
+    n = 0;
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x10000000); n++;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 175; tb_arg_str(&bodies[n], 1); n++;
+    for (i = 0; i < 3; i++) {
+        ops[n] = 177; tb_arg_int(&bodies[n], 2);
+        tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100 + i * 50);
+        tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+        tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+        tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 0);
+        tb_arg_str(&bodies[n], 2); tb_arg_str(&bodies[n], 3); n++;
+    }
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw_menu = make_scw(ops, bodies, n, strs, 12, &l_menu);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* BTN_EN + 三条 MSG（backlog/快存/确认框） */
+    n = 0;
+    ops[n] = 83; tb_arg_int(&bodies[n], 1); n++;
+    for (i = 0; i < 3; i++) {
+        ops[n] = 103; tb32(&bodies[n], (uint32_t)(9 + i));
+        tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    }
+    ops[n] = 2; n++;
+    scw_msgs = make_scw(ops, bodies, n, strs, 12, &l_msgs);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* BTN_EN + 选择肢，选后 MSG */
+    n = 0;
+    ops[n] = 83; tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 146; n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 5);
+    tb32(&bodies[n], 1); tb_node(&bodies[n], 32, 7); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 6);
+    tb32(&bodies[n], 1); tb_node(&bodies[n], 32, 8); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 147; n++;
+    ops[n] = 103; tb32(&bodies[n], 4); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    { /* make_scw 无标签表：手工拼带 LA/LB 标签的 SCW（指向 MSG） */
+        tbuf raw = {0, 0, 0};
+        uint32_t offs[16], code_off, str_off, lbl_off;
+        int j;
+        for (j = 0; j < n + 12 + 2; j++) {
+            tb32(&raw, 0); tb32(&raw, 0); tb32(&raw, 0); tb32(&raw, 0);
+        }
+        code_off = (uint32_t)raw.len;
+        for (j = 0; j < n; j++) {
+            offs[j] = (uint32_t)raw.len - code_off;
+            tb32(&raw, ops[j]);
+            tb32(&raw, 24 + (uint32_t)bodies[j].len);
+            tb32(&raw, 0); tb32(&raw, (uint32_t)j);
+            tb32(&raw, 0); tb32(&raw, 0);
+            tb(&raw, bodies[j].d, bodies[j].len);
+        }
+        str_off = (uint32_t)raw.len;
+        for (j = 0; j < 12; j++)
+            tb(&raw, strs[j], strlen(strs[j]) + 1);
+        lbl_off = (uint32_t)raw.len;
+        tb(&raw, "LA", 3); tb(&raw, "LB", 3);
+        for (j = 0; j < n; j++)
+            memcpy(raw.d + j * 16, &offs[j], 4);
+        {
+            uint32_t so = 0;
+            for (j = 0; j < 12; j++) {
+                uint32_t sl = (uint32_t)strlen(strs[j]) + 1;
+                memcpy(raw.d + (n + j) * 16, &so, 4);
+                memcpy(raw.d + (n + j) * 16 + 8, &sl, 4);
+                so += sl;
+            }
+        }
+        for (j = 0; j < 2; j++) {
+            uint32_t no = (uint32_t)(j * 3), io = offs[n - 2];
+            memcpy(raw.d + (n + 12 + j) * 16, &no, 4);
+            memcpy(raw.d + (n + 12 + j) * 16 + 4, &io, 4);
+        }
+        scw_choice = (uint8_t *)calloc(1, 0xC8 + raw.len);
+        memcpy(scw_choice, "SCW for GswSys", 14);
+        {
+            uint32_t v;
+            v = 0x03000003; memcpy(scw_choice + 0x10, &v, 4);
+            v = (uint32_t)raw.len;
+            memcpy(scw_choice + 0x18, &v, 4);
+            memcpy(scw_choice + 0x1C, &v, 4);
+            v = 1; memcpy(scw_choice + 0x24, &v, 4);
+            v = (uint32_t)n; memcpy(scw_choice + 0x28, &v, 4);
+            v = 12; memcpy(scw_choice + 0x2C, &v, 4);
+            v = 2; memcpy(scw_choice + 0x30, &v, 4);
+            v = str_off - code_off; memcpy(scw_choice + 0x34, &v, 4);
+            v = lbl_off - str_off; memcpy(scw_choice + 0x38, &v, 4);
+            v = 6; memcpy(scw_choice + 0x3C, &v, 4);
+        }
+        memcpy(scw_choice + 0xC8, raw.d, raw.len);
+        l_choice = 0xC8 + raw.len;
+        free(raw.d);
+    }
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    n = 0; ops[n] = 212; n++; ops[n] = 2; n++;
+    scw_book = make_scw(ops, bodies, n, strs, 12, &l_book);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; ops[n] = 210; n++; ops[n] = 2; n++;
+    scw_tb = make_scw(ops, bodies, n, strs, 12, &l_tb);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    memset(atlas + 40, 0, 4);
+    entries[0] = (pak_entry_in){"IMENU", scw_menu, l_menu};
+    entries[1] = (pak_entry_in){"IMSGS", scw_msgs, l_msgs};
+    entries[2] = (pak_entry_in){"ICHOICE", scw_choice, l_choice};
+    entries[3] = (pak_entry_in){"IBOOK", scw_book, l_book};
+    entries[4] = (pak_entry_in){"ITB", scw_tb, l_tb};
+    entries[5] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[6] = (pak_entry_in){"ATLAS", atlas, latlas};
+    entries[7] = (pak_entry_in){"SYSG500", atlas, latlas};
+    entries[8] = (pak_entry_in){"SYSG100", bg, lbg};
+    entries[9] = (pak_entry_in){"SYSG101", bg, lbg};
+    pak = make_pak(entries, 10, &lpak);
+    sys_entries[0] = (pak_entry_in){"SYSG300", bg, lbg};
+    sys_entries[1] = (pak_entry_in){"SYSG301", atlas, latlas};
+    sys_entries[2] = (pak_entry_in){"SYSG610", bg, lbg};
+    sys_entries[3] = (pak_entry_in){"SYSG600", atlas, latlas};
+    sys_entries[4] = (pak_entry_in){"SYSG002", atlas, latlas};
+    sys_entries[5] = (pak_entry_in){"SYSG102", atlas, latlas};
+    syspak = make_pak(sys_entries, 6, &lsys);
+
+    /* 菜单滚轮上=prev 不进 backlog；下=next 不选中；确认只选 hover */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "IMENU") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_menu_active(e));
+        CHECK(ogs2_engine_menu_hover(e) == -1);
+        CHECK(ogs2_engine_cursor_confirm(e) == 0); /* 无 hover 不选 */
+        ogs2_engine_wheel(e, -1, 400, 300);        /* 上=prev 环绕末项 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_menu_hover(e) == 2);
+        ogs2_engine_wheel(e, 1, 400, 300);         /* 下=next 环绕首项 */
+        CHECK(ogs2_engine_menu_hover(e) == 0);
+        CHECK(ogs2_engine_menu_active(e));         /* 未选中 */
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+        CHECK(ogs2_engine_menu_hover(e) == 1);
+        ogs2_engine_hover(e, 10, 10);              /* 移出清 hover */
+        CHECK(ogs2_engine_menu_hover(e) == -1);
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1); /* cursor 保留->2 */
+        CHECK(ogs2_engine_menu_hover(e) == 2);
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);
+        CHECK(!ogs2_engine_menu_active(e));
+        ogs2_engine_free(e);
+    }
+    /* 正文滚轮上进 backlog（>=2 条）、滚轮下逐条向新不退出；
+       确认框滚轮切换是/否；快存槽103；Ctrl 按住挡快存命令 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_save_write_cb(e, test_save_write);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "IMSGS") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        ogs2_engine_wheel(e, -1, 400, 300); /* 仅1条不进 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        ogs2_engine_tap(e, 400, 300);
+        ogs2_engine_update(e, 16);
+        ogs2_engine_tap(e, 400, 300);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_backlog_count(e) == 3);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_wheel(e, 1, 400, 300);
+        CHECK(ogs2_engine_backlog_active(e)); /* 最新不退出 */
+        ogs2_engine_cancel(e, 400, 300);
+        CHECK(!ogs2_engine_backlog_active(e));
+        test_write_count = 0; test_write_slot = -1;
+        CHECK(ogs2_engine_command(e, 13) == 1); /* S 快存 */
+        CHECK(test_write_count == 1 && test_write_slot == 103);
+        ogs2_engine_set_ctrl_skip(e, 1);
+        CHECK(ogs2_engine_command(e, 13) == 0); /* Ctrl 挡 flags 谓词 */
+        ogs2_engine_set_ctrl_skip(e, 0);
+        CHECK(ogs2_engine_command(e, 4) == 1);  /* 回标题确认 */
+        CHECK(ogs2_engine_cursor_confirm(e) == 0); /* 无 hover 不选 */
+        ogs2_engine_wheel(e, 1, 400, 300);      /* 光标下->否 */
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);
+        CHECK(ogs2_engine_confirm_active(e) == 0);
+        CHECK(ogs2_engine_msg_active(e));       /* 否保留正文 */
+        ogs2_engine_free(e);
+    }
+    /* 上一选择肢：选中后推进，再 Ctrl+R 回到选择 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, syspak, lsys) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "ICHOICE") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_choice_count(e) == 2);
+        CHECK(ogs2_engine_command(e, 12) == 0); /* 未选中无快照 */
+        for (k = 0; k < 50; k++) ogs2_engine_update(e, 20);
+        ogs2_engine_choice_move(e, 1);
+        CHECK(ogs2_engine_choice_confirm(e) == 1);
+        for (k = 0; k < 100 && ogs2_engine_choice_count(e) > 0; k++)
+            ogs2_engine_update(e, 20);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        CHECK(ogs2_engine_command(e, 12) == 1); /* Ctrl+R */
+        CHECK(ogs2_engine_choice_count(e) == 2);
+        CHECK(ogs2_engine_choice_hover(e) == -1);
+        ogs2_engine_free(e);
+    }
+    /* BOOK 滚轮移光标、release 不清 hover、确认选中 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, syspak, lsys) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "IBOOK") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        for (k = 0; k < 60; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_book_active(e));
+        ogs2_engine_wheel(e, 1, 400, 300);
+        CHECK(ogs2_engine_book_hover(e) == 0);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_book_hover(e) == 5);
+        ogs2_engine_release(e);
+        CHECK(ogs2_engine_book_hover(e) == 5); /* 抬手不清 hover */
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);
+        CHECK(!ogs2_engine_book_active(e));
+        ogs2_engine_free(e);
+    }
+    /* TITLE_B 滚轮移控件光标；隐藏+系统画面时 cancel 先关系统画面 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, syspak, lsys) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "ITB") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_title_active(e) == 2);
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+        CHECK(ogs2_engine_cursor_confirm(e) == 1); /* 首控件开关暂存 */
+        ogs2_engine_cancel(e, 400, 300);           /* 丢弃暂存退出 */
+        CHECK(ogs2_engine_title_active(e) == 0);
+        ogs2_engine_free(e);
+    }
+    free(scw_menu); free(scw_msgs); free(scw_choice);
+    free(scw_book); free(scw_tb);
+    free(bg); free(atlas); free(pak); free(syspak);
+}
+
 int main(int argc, char **argv)
 {
     test_text();
@@ -2103,6 +2369,7 @@ int main(int argc, char **argv)
     test_button_effects();
     test_anim_effect();
     test_backlog_read();
+    test_input_audit();
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "rb");
         long size;
