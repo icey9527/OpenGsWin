@@ -226,9 +226,10 @@ const char *ogs2_engine_image_fail_name(const ogs2_engine *eng);
 const char *ogs2_engine_status(const ogs2_engine *eng);
 void ogs2_engine_debug_state(const ogs2_engine *eng, char *buf, size_t cap);
 
-/* SAVE/MSRF.DAT 已读 bitset 格式层（引擎已读状态接线未做）：
-   头 u32 条目数+u32 保留，条目 24B char16 名+u32 bitset 长+u32 偏移，
-   其后 bitset 拼接。decode 时 entries.bits 指向输入缓冲。 */
+/* SAVE/MSRF.DAT 已读 bitset 格式层（与引擎版同布局，真实档确证）：
+   头 u32 条目数+u32 8，条目 24B char16 名+u32 bitset 长+u32 偏移
+   （相对 bitset 区首），其后 bitset 拼接。decode 时 entries.bits
+   指向输入缓冲。 */
 typedef struct ogs2_msrf_entry {
     char name[17];
     const uint8_t *bits;

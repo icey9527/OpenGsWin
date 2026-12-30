@@ -15,7 +15,8 @@ void ogs2_xor_inplace(uint8_t *buf, size_t len);
 ogs2_err ogs2_lzss_decompress(const uint8_t *src, size_t src_len,
                               uint8_t *dst, size_t dst_cap, size_t *out_len);
 
-/* LZSS 压缩（贪心匹配，与解压严格互逆；原版存档段用）。
+/* LZSS 压缩（奥村二叉树搜索、窗口初值全零，与原版存档段逐字节
+   一致；真实档 7 段验证）。
    dst 为 NULL 时只算大小（*out_len）；缓冲不足返回 OGS2_ERR_RANGE
    且 *out_len 为所需大小。最坏输出 src_len + src_len/8 + 1。 */
 ogs2_err ogs2_lzss_compress(const uint8_t *src, size_t src_len,

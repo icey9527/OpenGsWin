@@ -315,6 +315,11 @@ struct ogs2_engine {
     uint8_t sys_head_tail[0x384 - 0x330];
     uint8_t *sys_extra;
     size_t sys_extra_len;
+    /* 原版 data 结构体模板（0x5AC4）：orig_data_load 读入后保存，
+       orig_data_save 以模板为底覆盖已知字段，未知区（标志/窗口
+       状态/帧 +0x480 文本/音频槽未知 dword/过期 GOSUB 槽等）
+       原样回写，与 sys_config 保留策略一致。回标题/旧档迁移清。 */
+    uint8_t *data_struct;
     int done;
     int frame_dirty;          /* 画面状态变化才重合成，静止帧零成本 */
     uint32_t frame_gen;       /* 每合成一帧 +1，壳层据此跳过贴屏 */
@@ -769,6 +774,7 @@ void ogs2_engine_free(ogs2_engine *eng)
     free(eng->msg_copy);
     free(eng->name_copy);
     free(eng->sys_extra);
+    free(eng->data_struct);
     ogs2_image_free(&eng->bg);
     ogs2_image_free(&eng->chara);
     ogs2_image_free(&eng->overlay);
@@ -1003,6 +1009,7 @@ static void engine_reset_run(ogs2_engine *eng)
     /* 原版回 TITLE 清 backlog（FUN_00414760）；已读分表保留 */
     memset(eng->backlog, 0, sizeof(eng->backlog));
     eng->backlog_count = 0; eng->backlog_next = 0;
+    free(eng->data_struct); eng->data_struct = NULL;
     eng->backlog_page = 0; eng->backlog_hover = -1;
     eng->backlog_dedup_next = 0; eng->msg_text_index = -1;
     ogs2_textbox_clear(&eng->box); /* 台词 */
@@ -1032,7 +1039,10 @@ static void engine_reset_run(ogs2_engine *eng)
     eng->win_btn_cooldown_until = 0; eng->win_btn_hover = 0;
     eng->ctrl_skip = 0; eng->title_confirm_slot = -1;
     eng->title_hover = -1;
-    for (i = 0; i < 8; i++) eng->sprites[i].has = eng->sprites[i].visible = 0;
+    for (i = 0; i < 8; i++) {
+        eng->sprites[i].has = eng->sprites[i].visible = 0;
+        eng->sprites[i].name[0] = 0;
+    }
     for (i = 0; i < 7; i++) eng->win_btn_state[i] = 0;
     eng->box.visible = 0;
     ogs2_fb_clear(&eng->fb, 0);
@@ -1628,6 +1638,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->book_retained = 0;
             { int si; for (si = 0; si < 8; si++) {
                 eng->sprites[si].has = 0; eng->sprites[si].visible = 0;
+                eng->sprites[si].name[0] = 0;
                 ogs2_image_free(&eng->sprites[si].img); } } /* BG清全部sprite防残留 */
             eng->has_overlay = 0;
             eng->overlay_name[0] = 0;
@@ -1761,6 +1772,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         ogs2_image_free(&eng->chara);
         eng->sprites[1].has = 0;
         eng->sprites[1].visible = 0;
+        eng->sprites[1].name[0] = 0;
         ogs2_image_free(&eng->sprites[1].img);
         break;
     case 151: /* WIN_CLR: 清文本，不显示窗口；选择呈现中 no-op */
@@ -6038,7 +6050,8 @@ static ogs2_err orig_decode_segment(const uint8_t *seg, size_t seg_len,
    9 阴影、11 五开关之一、12 已读 skip、16 选择后停 skip（极性与
    switches[0] 相反）、24 BGM 启用、25 语音、26 SE。
    i32：256=180、260 文字速度档、264 自动等待档、268 主音量
-   （偏移形式滑杆-256，未确证）、272/276 混音（未定位，原样保留）、
+   （直值 0..256，真实档 256=满格；settings.volume 为百分比，
+   换算 volume*256/100，非整百分比回写有量化误差）、272/276 混音（未定位，原样保留）、
    280 BGM 偏移（滑杆-256）、284 SE、288 语音、336=2、340=0、344=1、
    348..371 六个 99、404=1、408 TITLE_A 页码；544 64B 字符串；
    608/640/672/704 各 32B 字体名（前两 "Default"）。
@@ -6057,7 +6070,7 @@ static void orig_config_default(uint8_t *cfg)
     orig_wr32(cfg + 256, 180);
     orig_wr32(cfg + 260, 2);
     orig_wr32(cfg + 264, 2);
-    orig_wr32(cfg + 268, (uint32_t)(80 * 256 / 100 - 256));
+    orig_wr32(cfg + 268, (uint32_t)(80 * 256 / 100)); /* 直值 */
     orig_wr32(cfg + 280, (uint32_t)-40);
     orig_wr32(cfg + 284, (uint32_t)-20);
     orig_wr32(cfg + 288, 0);
@@ -6086,8 +6099,8 @@ static void orig_config_to_settings(const uint8_t *cfg, ogs2_engine *eng)
     s->se_enabled = cfg[26] != 0;
     s->text_speed_level = orig_clamp((int32_t)orig_rd32(cfg + 260), 0, 3);
     s->auto_speed_level = orig_clamp((int32_t)orig_rd32(cfg + 264), 1, 3);
-    s->volume = orig_clamp(((int32_t)orig_rd32(cfg + 268) + 256) * 100 / 256,
-                           0, 100);
+    s->volume = orig_clamp((int32_t)orig_rd32(cfg + 268), 0, 256) *
+                100 / 256;
     s->bgm_volume = orig_clamp((int32_t)orig_rd32(cfg + 280) + 256, 0, 256);
     s->se_volume = orig_clamp((int32_t)orig_rd32(cfg + 284) + 256, 0, 256);
     s->voice_volume = orig_clamp((int32_t)orig_rd32(cfg + 288) + 256, 0, 256);
@@ -6109,7 +6122,7 @@ static void orig_settings_to_config(const ogs2_engine *eng, uint8_t *cfg)
     cfg[26] = s->se_enabled ? 1 : 0;
     orig_wr32(cfg + 260, (uint32_t)s->text_speed_level);
     orig_wr32(cfg + 264, (uint32_t)s->auto_speed_level);
-    orig_wr32(cfg + 268, (uint32_t)(s->volume * 256 / 100 - 256));
+    orig_wr32(cfg + 268, (uint32_t)(s->volume * 256 / 100));
     orig_wr32(cfg + 280, (uint32_t)(s->bgm_volume - 256));
     orig_wr32(cfg + 284, (uint32_t)(s->se_volume - 256));
     orig_wr32(cfg + 288, (uint32_t)(s->voice_volume - 256));
@@ -6256,33 +6269,54 @@ ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
 }
 
 /* ----- data%02d.sav -----
-   900B 头（magic "LOCALDATA" 16B 补 0，余清零；0x338 u32 V/S 段长、
-   0x33C u32 backlog 段长，均为明文推断）+ 0x5AC4 明文结构体
-   + V/S 段（LZSS 不 XOR，明文 V[5000] i32 后 S[500]x128，顺序推断）
-   + backlog 段（LZSS+XOR，明文 u32 环索引 + 200x424）。
-   结构体：0x0000 u16x2 标志（0 或 0xFFFF,0xFFFF）；0x0004 u16x6
-   年月日时分秒；0x0010 i32 章节=V50；0x0014 128B 零；0x0094 当前
-   脚本帧 0x4C0；0x0554 GOSUB 栈 16x0x4C0；0x5154 图层槽 6x0xCC；
-   0x561C i32 GOSUB 深度；0x5624 128B 窗口状态；0x56A4 字体名 2x16；
-   0x56C4 64B 零；0x5704 BGM 槽 2x80；0x57A4 SE 5x80；0x5934 语音
-   5x80（槽：+0 char16 名、+0x10 u32 淡变标志、+0x14 loop、+0x18
-   音量、+0x1C 声像、+0x20 loopPoint，余清零）。
-   脚本帧 0x4C0：+0 指令索引、+4 IP 偏移（未知，写指令索引）、
-   +8/+0xC TITLE 返回、+0x10/+0x14 单槽 GOSUB 返回、+0x28 IF 深度、
-   +0x2C IF 栈 128 项（i32 深度，taken 编码未知：写深度、读 taken=1
-   ——未确证）、+0x470 char16 脚本名、+0x480 char64 未知清零。
+   900B 头（magic "LOCALDATA" 16B 补 0，余清零；0x338 u32 恒 0、
+   0x33C u32 V/S 段长、0x340 u32 backlog 段长，均为明文，真实档
+   确证；旧版移植误写 0x338/0x33C 的档读时兼容）+ 0x5AC4 明文
+   结构体 + V/S 段（LZSS 不 XOR，明文 V[5000] i32 后 S[500]x128）
+   + backlog 段（LZSS+XOR，明文 u32 环索引 + 200x424；环索引=
+   最新条槽号，条目按槽号原位存放，真实档确证）。
+   结构体：0x0000 u16x2 标志（0xFFFF,0xFFFF 或 0,0xFFFF，语义
+   未知，模板保留）；0x0004 u16x6 年月日时分秒；0x0010 i32
+   章节=V50；0x0014 128B 零；0x0094 当前脚本帧 0x4C0；0x0554
+   GOSUB 栈 16x0x4C0（深度外过期槽模板保留）；0x5154 图层槽
+   6x0xCC（+0 char16 名、+0x10 i16 模式 BG=0/CHARA=2/overlay=2、
+   +0x20 源 RECT、+0x30 目标 RECT，CHARA 槽 RECT 全零）；
+   0x561C i32 GOSUB 深度；0x5624 128B 窗口状态（模板保留）；
+   0x56A4 字体名 2x16（真实档为空）；0x56C4 64B 零；0x5704 BGM
+   槽 2x80；0x57A4 SE 5x80；0x5934 语音 5x80（槽：+0 char16 名、
+   +0x10 u32 淡变标志、+0x14 loop、+0x18 音量、+0x1C 声像、
+   +0x20 loopPoint，+0x2C/+0x44/+0x4C 等未知 dword 模板保留）。
+   脚本帧 0x4C0：+0 指令索引、+4 IP 字节偏移、+8/+0xC 返回
+   索引/字节偏移、+0x10/+0x14 单槽 GOSUB 返回（推断）、+0x28
+   IF 深度、+0x2C IF 栈 128 项（i32 深度，taken 编码未知：写
+   深度、读 taken=1——未确证）、+0x470 char16 脚本名、+0x480
+   char64 文本（模板保留）。帧未变（名+ip 同模板）时 +4/+8/+0xC/
+   +0x480 原样保留，否则 +4 暂写指令索引（字节偏移未确证）。
    帧栈映射：当前帧入 0x0094，其余帧（调用者）入 GOSUB 栈区，
-   深度字段写调用者帧数。 */
+   深度字段写调用者帧数。读入结构体存为模板，写出覆盖已知
+   字段、未知区原样回写（同 System config 策略）。 */
 
-static void orig_write_frame(uint8_t *dst, const ogs2_vm_frame_state *fr)
+static void orig_write_frame(uint8_t *dst, const uint8_t *tmpl,
+                             const ogs2_vm_frame_state *fr)
 {
     uint32_t j;
-    memset(dst, 0, ORIG_FRAME_SIZE);
+    int keep = 0;
+    if (tmpl && orig_rd32(tmpl) == fr->ip) {
+        char name[64];
+        orig_get_name(tmpl + 0x470, 16, name, sizeof(name));
+        keep = strcmp(name, fr->name) == 0;
+    }
+    if (keep)
+        memcpy(dst, tmpl, ORIG_FRAME_SIZE); /* +4/+8/+0xC/+0x480 保留 */
+    else {
+        memset(dst, 0, ORIG_FRAME_SIZE);
+        orig_wr32(dst + 0x04, fr->ip); /* 字节偏移未知，暂同指令索引 */
+    }
     orig_wr32(dst + 0x00, fr->ip);
-    orig_wr32(dst + 0x04, fr->ip); /* IP 偏移未知，暂同指令索引 */
     orig_wr32(dst + 0x10, fr->gosub_valid ? fr->gosub_ip : 0);
     orig_wr32(dst + 0x14, fr->gosub_valid ? 1 : 0);
     orig_wr32(dst + 0x28, fr->if_count);
+    memset(dst + 0x2C, 0, 128 * 4);
     for (j = 0; j < fr->if_count && j < 128; j++)
         orig_wr32(dst + 0x2C + j * 4, fr->if_depth[j]);
     orig_put_name(dst + 0x470, 16, fr->name);
@@ -6306,27 +6340,39 @@ static void orig_read_frame(const uint8_t *src, ogs2_vm_frame_state *fr)
     orig_get_name(src + 0x470, 16, fr->name, sizeof(fr->name));
 }
 
-static void orig_write_layer(uint8_t *dst, const char *name, int16_t mode,
-                             int x, int y, int w, int h)
+static void orig_write_layer(uint8_t *dst, const uint8_t *tmpl,
+                             const char *name, int16_t mode,
+                             int sx, int sy, int dx, int dy, int w, int h)
 {
-    memset(dst, 0, ORIG_LAYER_SIZE);
+    if (tmpl)
+        memcpy(dst, tmpl, ORIG_LAYER_SIZE); /* 模式/未知区保留 */
+    else {
+        memset(dst, 0, ORIG_LAYER_SIZE);
+        orig_wr16(dst + 0x10, (uint16_t)mode);
+    }
     orig_put_name(dst, 16, name);
-    orig_wr16(dst + 0x10, (uint16_t)mode);
-    /* +0x20/+0x30 RECT（left,top,right,bottom 推断） */
-    orig_wr32(dst + 0x20, (uint32_t)x);
-    orig_wr32(dst + 0x24, (uint32_t)y);
-    orig_wr32(dst + 0x28, (uint32_t)(x + w));
-    orig_wr32(dst + 0x2C, (uint32_t)(y + h));
-    orig_wr32(dst + 0x30, (uint32_t)x);
-    orig_wr32(dst + 0x34, (uint32_t)y);
-    orig_wr32(dst + 0x38, (uint32_t)(x + w));
-    orig_wr32(dst + 0x3C, (uint32_t)(y + h));
+    if (w > 0 && h > 0) {
+        /* +0x20 源 RECT、+0x30 目标 RECT（真实档确证）；
+           尺寸未知（图片未加载）时保留模板 RECT */
+        orig_wr32(dst + 0x20, (uint32_t)sx);
+        orig_wr32(dst + 0x24, (uint32_t)sy);
+        orig_wr32(dst + 0x28, (uint32_t)(sx + w));
+        orig_wr32(dst + 0x2C, (uint32_t)(sy + h));
+        orig_wr32(dst + 0x30, (uint32_t)dx);
+        orig_wr32(dst + 0x34, (uint32_t)dy);
+        orig_wr32(dst + 0x38, (uint32_t)(dx + w));
+        orig_wr32(dst + 0x3C, (uint32_t)(dy + h));
+    }
 }
 
-static void orig_write_audio_slot(uint8_t *dst, const char *name, int loop,
+static void orig_write_audio_slot(uint8_t *dst, const uint8_t *tmpl,
+                                  const char *name, int loop,
                                   int vol, int pan, int32_t loop_point)
 {
-    memset(dst, 0, 80);
+    if (tmpl)
+        memcpy(dst, tmpl, 80); /* +0x10 标志/未知 dword 保留 */
+    else
+        memset(dst, 0, 80);
     orig_put_name(dst, 16, name);
     orig_wr32(dst + 0x14, loop ? 1 : 0);
     orig_wr32(dst + 0x18, (uint32_t)vol);
@@ -6359,9 +6405,13 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                              &frame_count) != OGS2_OK || frame_count == 0)
         goto done;
 
-    /* 结构体头 */
-    orig_wr16(st + 0x0000, 0xFFFF);
-    orig_wr16(st + 0x0002, 0xFFFF);
+    /* 结构体头：模板为底（标志/未知区保留），无模板写默认标志 */
+    if (eng->data_struct)
+        memcpy(st, eng->data_struct, ORIG_STRUCT_SIZE);
+    else {
+        orig_wr16(st + 0x0000, 0xFFFF);
+        orig_wr16(st + 0x0002, 0xFFFF);
+    }
     {
         time_t now = time(NULL);
         struct tm *tp = localtime(&now);
@@ -6375,49 +6425,69 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
         }
     }
     orig_wr32(st + 0x0010, (uint32_t)v[50]); /* 章节=V50 */
-    /* 当前帧 + 调用者帧入 GOSUB 栈区 */
-    orig_write_frame(st + 0x0094, &frames[frame_count - 1]);
+    /* 当前帧 + 调用者帧入 GOSUB 栈区（深度外过期槽模板保留） */
+    orig_write_frame(st + 0x0094,
+                     eng->data_struct ? eng->data_struct + 0x0094 : NULL,
+                     &frames[frame_count - 1]);
     for (i = 0; i + 1 < (int)frame_count && i < ORIG_GOSUB_SLOTS; i++)
-        orig_write_frame(st + 0x0554 + i * ORIG_FRAME_SIZE, &frames[i]);
+        orig_write_frame(st + 0x0554 + i * ORIG_FRAME_SIZE,
+                         eng->data_struct
+                             ? eng->data_struct + 0x0554 +
+                                   i * ORIG_FRAME_SIZE
+                             : NULL,
+                         &frames[i]);
     orig_wr32(st + 0x561C, frame_count - 1); /* GOSUB 深度=调用者数 */
-    /* 图层槽：0 BG / 1 CHARA / 2 sprite0 / 3 overlay / 4 sprite1 / 5 mask
-       （槽序推断；装载模式未知写 0，RECT 写已知位置+图尺寸） */
-    orig_write_layer(st + 0x5154 + 0 * ORIG_LAYER_SIZE,
-                     eng->has_bg ? eng->bg_name : "", 0,
-                     eng->bg_dst_x, eng->bg_dst_y,
-                     eng->has_bg ? eng->bg.width : 0,
-                     eng->has_bg ? eng->bg.height : 0);
-    orig_write_layer(st + 0x5154 + 1 * ORIG_LAYER_SIZE,
-                     eng->has_chara && eng->chara_visible
-                         ? eng->chara_name : "",
-                     0, 0, 0,
-                     eng->has_chara ? eng->chara.width : 0,
-                     eng->has_chara ? eng->chara.height : 0);
-    orig_write_layer(st + 0x5154 + 2 * ORIG_LAYER_SIZE,
-                     eng->sprites[0].has ? eng->sprites[0].name : "", 0,
-                     eng->sprites[0].dst_x, eng->sprites[0].dst_y,
-                     eng->sprites[0].has ? eng->sprites[0].img.width : 0,
-                     eng->sprites[0].has ? eng->sprites[0].img.height : 0);
-    orig_write_layer(st + 0x5154 + 3 * ORIG_LAYER_SIZE,
-                     eng->has_overlay ? eng->overlay_name : "", 0,
-                     eng->overlay_x, eng->overlay_y,
-                     eng->has_overlay ? eng->overlay.width : 0,
-                     eng->has_overlay ? eng->overlay.height : 0);
-    orig_write_layer(st + 0x5154 + 4 * ORIG_LAYER_SIZE,
-                     eng->sprites[1].has ? eng->sprites[1].name : "", 0,
-                     eng->sprites[1].dst_x, eng->sprites[1].dst_y,
-                     eng->sprites[1].has ? eng->sprites[1].img.width : 0,
-                     eng->sprites[1].has ? eng->sprites[1].img.height : 0);
-    orig_write_layer(st + 0x5154 + 5 * ORIG_LAYER_SIZE,
-                     eng->has_mask ? eng->mask_name : "", 0, 0, 0,
-                     eng->has_mask ? eng->mask.width : 0,
-                     eng->has_mask ? eng->mask.height : 0);
-    /* 窗口状态 128B：未知布局，清零（窗口可见性读档按 backlog 恢复） */
-    orig_put_name(st + 0x56A4, 16, "Default");
-    orig_put_name(st + 0x56A4 + 16, 16, "Default");
+    /* 图层槽：0 BG / 1 CHARA / 2 sprite0 / 3 overlay / 4 sprite1 /
+       5 mask（槽序推断；模式 BG=0/CHARA=2/overlay=2 真实档，
+       sprite/mask 未知写 0；名按登记名写，图片加载失败不丢名） */
+    {
+        const uint8_t *tm = eng->data_struct;
+        orig_write_layer(st + 0x5154 + 0 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 0 * ORIG_LAYER_SIZE : NULL,
+                         eng->bg_name, 0,
+                         eng->bg_src_x, eng->bg_src_y,
+                         eng->bg_dst_x, eng->bg_dst_y,
+                         eng->has_bg ? eng->bg.width : 0,
+                         eng->has_bg ? eng->bg.height : 0);
+        orig_write_layer(st + 0x5154 + 1 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 1 * ORIG_LAYER_SIZE : NULL,
+                         eng->chara_name, 2, 0, 0, 0, 0, 0, 0);
+        orig_write_layer(st + 0x5154 + 2 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 2 * ORIG_LAYER_SIZE : NULL,
+                         eng->sprites[0].name,
+                         0, eng->sprites[0].src_x, eng->sprites[0].src_y,
+                         eng->sprites[0].dst_x, eng->sprites[0].dst_y,
+                         eng->sprites[0].has ? eng->sprites[0].img.width
+                                             : 0,
+                         eng->sprites[0].has ? eng->sprites[0].img.height
+                                             : 0);
+        orig_write_layer(st + 0x5154 + 3 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 3 * ORIG_LAYER_SIZE : NULL,
+                         eng->overlay_name, 2, 0, 0,
+                         eng->overlay_x, eng->overlay_y,
+                         eng->has_overlay ? eng->overlay.width : 0,
+                         eng->has_overlay ? eng->overlay.height : 0);
+        orig_write_layer(st + 0x5154 + 4 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 4 * ORIG_LAYER_SIZE : NULL,
+                         eng->sprites[1].name,
+                         0, eng->sprites[1].src_x, eng->sprites[1].src_y,
+                         eng->sprites[1].dst_x, eng->sprites[1].dst_y,
+                         eng->sprites[1].has ? eng->sprites[1].img.width
+                                             : 0,
+                         eng->sprites[1].has ? eng->sprites[1].img.height
+                                             : 0);
+        orig_write_layer(st + 0x5154 + 5 * ORIG_LAYER_SIZE,
+                         tm ? tm + 0x5154 + 5 * ORIG_LAYER_SIZE : NULL,
+                         eng->mask_name, 0, 0, 0, 0, 0, 0, 0);
+    }
+    /* 窗口状态 128B + 字体名 2x16：模板保留；无模板全零
+       （真实档字体名为空，窗口可见性读档按 backlog 恢复） */
     /* 音频槽 */
     for (i = 0; i < 2; i++)
         orig_write_audio_slot(st + 0x5704 + i * 80,
+                              eng->data_struct
+                                  ? eng->data_struct + 0x5704 + i * 80
+                                  : NULL,
                               eng->audio_name[OGS2_AUDIO_BGM][i],
                               eng->audio_loop[OGS2_AUDIO_BGM][i],
                               eng->audio_vol[OGS2_AUDIO_BGM][i],
@@ -6425,6 +6495,9 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                               eng->audio_loop_point[OGS2_AUDIO_BGM][i]);
     for (i = 0; i < 5; i++)
         orig_write_audio_slot(st + 0x57A4 + i * 80,
+                              eng->data_struct
+                                  ? eng->data_struct + 0x57A4 + i * 80
+                                  : NULL,
                               eng->audio_name[OGS2_AUDIO_SE][i],
                               eng->audio_loop[OGS2_AUDIO_SE][i],
                               eng->audio_vol[OGS2_AUDIO_SE][i],
@@ -6432,25 +6505,32 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                               eng->audio_loop_point[OGS2_AUDIO_SE][i]);
     for (i = 0; i < 5; i++)
         orig_write_audio_slot(st + 0x5934 + i * 80,
+                              eng->data_struct
+                                  ? eng->data_struct + 0x5934 + i * 80
+                                  : NULL,
                               eng->audio_name[OGS2_AUDIO_VOICE][i],
                               eng->audio_loop[OGS2_AUDIO_VOICE][i],
                               eng->audio_vol[OGS2_AUDIO_VOICE][i],
                               eng->audio_pan[OGS2_AUDIO_VOICE][i],
                               eng->audio_loop_point[OGS2_AUDIO_VOICE][i]);
 
-    /* V/S 明文：V 前 S 后（推断） */
+    /* V/S 明文：V 前 S 后（真实档往返确证） */
     for (i = 0; i < 5000; i++)
         orig_wr32(vs_plain + i * 4, (uint32_t)v[i]);
     memcpy(vs_plain + 20000, sbuf, 500 * 128);
 
-    /* backlog 明文：环索引 + 200 条（text384+voice32+text_idx+
-       voice_idx）。按环序最旧到最新顺序填槽，环索引=条数%200。 */
-    orig_wr32(bl_plain, (uint32_t)(eng->backlog_count % 200));
+    /* backlog 明文：环索引=最新条槽号 + 200 条原位槽
+       （text384+voice32+text_idx+voice_idx，真实档确证）。
+       空槽清零；无条目环索引写 0（未确证）。 */
+    orig_wr32(bl_plain, eng->backlog_count > 0
+                            ? (uint32_t)((eng->backlog_next + 199) % 200)
+                            : 0);
     for (i = 0; i < eng->backlog_count && i < 200; i++) {
         int src = (eng->backlog_next - eng->backlog_count + i) % 200;
-        uint8_t *e = bl_plain + 4 + i * 424;
+        uint8_t *e;
         if (src < 0)
             src += 200;
+        e = bl_plain + 4 + src * 424;
         memcpy(e, eng->backlog[src].text, 384);
         memcpy(e + 384, eng->backlog[src].voice, 32);
         orig_wr32(e + 416, (uint32_t)eng->backlog[src].text_idx);
@@ -6473,8 +6553,9 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
     }
     memset(buf, 0, ORIG_HEAD_SIZE);
     memcpy(buf, "LOCALDATA", 9);
-    orig_wr32(buf + 0x338, (uint32_t)vs_len);
-    orig_wr32(buf + 0x33C, (uint32_t)bl_len);
+    /* 0x338 恒 0（memset 已清），长度在 0x33C/0x340（真实档） */
+    orig_wr32(buf + 0x33C, (uint32_t)vs_len);
+    orig_wr32(buf + 0x340, (uint32_t)bl_len);
     memcpy(buf + ORIG_HEAD_SIZE, st, ORIG_STRUCT_SIZE);
     memcpy(buf + ORIG_HEAD_SIZE + ORIG_STRUCT_SIZE, vs_seg, vs_len);
     memcpy(buf + ORIG_HEAD_SIZE + ORIG_STRUCT_SIZE + vs_len, bl_seg, bl_len);
@@ -6501,6 +6582,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     ogs2_vm_frame_state *frames = NULL;
     uint32_t frame_count = 0;
     char layer_name[ORIG_LAYER_SLOTS][64];
+    int layer_rect[ORIG_LAYER_SLOTS][4]; /* 源/目标 RECT left,top */
+    uint8_t *tmpl = NULL;
     char audio_name[3][5][64];
     int audio_loop[3][5], audio_vol[3][5], audio_pan[3][5];
     int32_t audio_lp[3][5];
@@ -6509,8 +6592,15 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
 
     if (size < ORIG_HEAD_SIZE + ORIG_STRUCT_SIZE)
         return OGS2_ERR_FORMAT;
-    vs_len = orig_rd32(buf + 0x338);
-    bl_len = orig_rd32(buf + 0x33C);
+    /* 真实档：0x338=0、0x33C=V/S 长、0x340=backlog 长。
+       旧版移植误写 0x338/0x33C（0x340=0），兼容读入。 */
+    if (orig_rd32(buf + 0x338) == 0 || orig_rd32(buf + 0x340) != 0) {
+        vs_len = orig_rd32(buf + 0x33C);
+        bl_len = orig_rd32(buf + 0x340);
+    } else {
+        vs_len = orig_rd32(buf + 0x338);
+        bl_len = orig_rd32(buf + 0x33C);
+    }
     if ((uint64_t)ORIG_HEAD_SIZE + ORIG_STRUCT_SIZE + vs_len + bl_len > size)
         return OGS2_ERR_TRUNCATED;
     st = buf + ORIG_HEAD_SIZE;
@@ -6555,9 +6645,14 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     if (frame_count > OGS2_VM_STATE_FRAMES)
         frame_count = OGS2_VM_STATE_FRAMES;
 
-    for (i = 0; i < ORIG_LAYER_SLOTS; i++)
-        orig_get_name(st + 0x5154 + i * ORIG_LAYER_SIZE, 16,
-                      layer_name[i], sizeof(layer_name[i]));
+    for (i = 0; i < ORIG_LAYER_SLOTS; i++) {
+        const uint8_t *slot = st + 0x5154 + i * ORIG_LAYER_SIZE;
+        orig_get_name(slot, 16, layer_name[i], sizeof(layer_name[i]));
+        layer_rect[i][0] = (int32_t)orig_rd32(slot + 0x20);
+        layer_rect[i][1] = (int32_t)orig_rd32(slot + 0x24);
+        layer_rect[i][2] = (int32_t)orig_rd32(slot + 0x30);
+        layer_rect[i][3] = (int32_t)orig_rd32(slot + 0x34);
+    }
     {
         static const struct { int kind, count; uint32_t off; } groups[3] = {
             {OGS2_AUDIO_BGM, 2, 0x5704},
@@ -6580,6 +6675,13 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             }
     }
 
+    tmpl = (uint8_t *)malloc(ORIG_STRUCT_SIZE);
+    if (!tmpl) {
+        err = OGS2_ERR_NOMEM;
+        goto done;
+    }
+    memcpy(tmpl, st, ORIG_STRUCT_SIZE);
+
     /* VM 原子导入（V/S/帧；G 保持 System 现值） */
     err = ogs2_vm_import_state(eng->vm, v, NULL, vs_plain + 20000,
                                frames, frame_count);
@@ -6587,6 +6689,9 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         goto done;
 
     /* ---- 提交引擎状态 ---- */
+    free(eng->data_struct);
+    eng->data_struct = tmpl;
+    tmpl = NULL;
     eng->waiting_msg = 0;
     eng->waiting_choice = 0;
     eng->waiting_menu = 0;
@@ -6630,7 +6735,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     snprintf(eng->prev_script, sizeof(eng->prev_script), "%s",
              ogs2_vm_script_name(eng->vm));
 
-    /* backlog：环序收集非空条入环形结构，读档首条去重。 */
+    /* backlog：环索引=最新条槽号，条目原位入环（真实档确证），
+       读档首条去重。next=最新+1，追加覆盖最旧。 */
     memset(eng->backlog, 0, sizeof(eng->backlog));
     eng->backlog_count = 0;
     eng->backlog_next = 0;
@@ -6640,31 +6746,41 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         uint32_t ring = orig_rd32(bl_plain) % 200;
         uint32_t k;
         for (k = 0; k < 200; k++) {
-            const uint8_t *e = bl_plain + 4 + ((ring + k) % 200) * 424;
-            int bi;
+            const uint8_t *e = bl_plain + 4 + k * 424;
             if (!e[0])
                 continue;
-            bi = eng->backlog_count++;
-            memcpy(eng->backlog[bi].text, e, 384);
-            eng->backlog[bi].text[383] = '\0';
-            memcpy(eng->backlog[bi].voice, e + 384, 32);
-            eng->backlog[bi].voice[31] = '\0';
-            eng->backlog[bi].text_idx = (int32_t)orig_rd32(e + 416);
-            eng->backlog[bi].voice_idx = (int32_t)orig_rd32(e + 420);
+            eng->backlog_count++;
+            memcpy(eng->backlog[k].text, e, 384);
+            eng->backlog[k].text[383] = '\0';
+            memcpy(eng->backlog[k].voice, e + 384, 32);
+            eng->backlog[k].voice[31] = '\0';
+            eng->backlog[k].text_idx = (int32_t)orig_rd32(e + 416);
+            eng->backlog[k].voice_idx = (int32_t)orig_rd32(e + 420);
         }
-        eng->backlog_next = eng->backlog_count % 200;
+        if (eng->backlog_count > 0)
+            eng->backlog_next = (int)((ring + 1) % 200);
     }
 
     /* 图层恢复（槽序同写出推断） */
     ogs2_audio_stop_all(eng->audio);
     memset(eng->audio_name, 0, sizeof(eng->audio_name));
+    memset(eng->audio_loop, 0, sizeof(eng->audio_loop));
+    memset(eng->audio_vol, 0, sizeof(eng->audio_vol));
+    memset(eng->audio_pan, 0, sizeof(eng->audio_pan));
+    memset(eng->audio_loop_point, 0, sizeof(eng->audio_loop_point));
     memset(eng->deferred_bgm, 0, sizeof(eng->deferred_bgm));
     memset(eng->deferred_se, 0, sizeof(eng->deferred_se));
     eng->bgm_name[0] = eng->se_name[0] = eng->voice_name[0] = 0;
     if (layer_name[0][0]) {
         set_image(eng, &eng->bg, &eng->has_bg, eng->bg_name,
                   (const uint8_t *)layer_name[0], strlen(layer_name[0]));
-        eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
+        if (!eng->has_bg) /* 图片缺失保留登记名供回写 */
+            snprintf(eng->bg_name, sizeof(eng->bg_name), "%s",
+                     layer_name[0]);
+        eng->bg_src_x = layer_rect[0][0];
+        eng->bg_src_y = layer_rect[0][1];
+        eng->bg_dst_x = layer_rect[0][2];
+        eng->bg_dst_y = layer_rect[0][3];
     } else {
         ogs2_image_free(&eng->bg);
         eng->has_bg = 0;
@@ -6673,6 +6789,9 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     if (layer_name[1][0]) {
         set_image(eng, &eng->chara, &eng->has_chara, eng->chara_name,
                   (const uint8_t *)layer_name[1], strlen(layer_name[1]));
+        if (!eng->has_chara)
+            snprintf(eng->chara_name, sizeof(eng->chara_name), "%s",
+                     layer_name[1]);
         eng->chara_visible = eng->has_chara;
     } else {
         ogs2_image_free(&eng->chara);
@@ -6692,16 +6811,24 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         set_image(eng, &eng->sprites[0].img, &eng->sprites[0].has,
                   eng->sprites[0].name, (const uint8_t *)layer_name[2],
                   strlen(layer_name[2]));
+        if (!eng->sprites[0].has)
+            snprintf(eng->sprites[0].name,
+                     sizeof(eng->sprites[0].name), "%s", layer_name[2]);
         eng->sprites[0].visible = eng->sprites[0].has;
         eng->sprites[0].alpha = 255;
-        eng->sprites[0].dst_x = eng->sprites[0].dst_y = 0;
-        eng->sprites[0].src_x = eng->sprites[0].src_y = 0;
+        eng->sprites[0].src_x = layer_rect[2][0];
+        eng->sprites[0].src_y = layer_rect[2][1];
+        eng->sprites[0].dst_x = layer_rect[2][2];
+        eng->sprites[0].dst_y = layer_rect[2][3];
     }
     if (layer_name[3][0]) {
         set_image(eng, &eng->overlay, &eng->has_overlay, eng->overlay_name,
                   (const uint8_t *)layer_name[3], strlen(layer_name[3]));
-        eng->overlay_x = 25;
-        eng->overlay_y = 20;
+        if (!eng->has_overlay)
+            snprintf(eng->overlay_name, sizeof(eng->overlay_name), "%s",
+                     layer_name[3]);
+        eng->overlay_x = layer_rect[3][2];
+        eng->overlay_y = layer_rect[3][3];
     } else {
         ogs2_image_free(&eng->overlay);
         eng->has_overlay = 0;
@@ -6711,15 +6838,23 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         set_image(eng, &eng->sprites[1].img, &eng->sprites[1].has,
                   eng->sprites[1].name, (const uint8_t *)layer_name[4],
                   strlen(layer_name[4]));
+        if (!eng->sprites[1].has)
+            snprintf(eng->sprites[1].name,
+                     sizeof(eng->sprites[1].name), "%s", layer_name[4]);
         eng->sprites[1].visible = eng->sprites[1].has;
         eng->sprites[1].alpha = 255;
-        eng->sprites[1].dst_x = eng->sprites[1].dst_y = 0;
-        eng->sprites[1].src_x = eng->sprites[1].src_y = 0;
+        eng->sprites[1].src_x = layer_rect[4][0];
+        eng->sprites[1].src_y = layer_rect[4][1];
+        eng->sprites[1].dst_x = layer_rect[4][2];
+        eng->sprites[1].dst_y = layer_rect[4][3];
     }
-    if (layer_name[5][0])
+    if (layer_name[5][0]) {
         set_image(eng, &eng->mask, &eng->has_mask, eng->mask_name,
                   (const uint8_t *)layer_name[5], strlen(layer_name[5]));
-    else {
+        if (!eng->has_mask)
+            snprintf(eng->mask_name, sizeof(eng->mask_name), "%s",
+                     layer_name[5]);
+    } else {
         ogs2_image_free(&eng->mask);
         eng->has_mask = 0;
         eng->mask_name[0] = 0;
@@ -6734,8 +6869,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         int kind, ci, counts[3] = {2, 5, 5};
         for (kind = 0; kind < 3; kind++)
             for (ci = 0; ci < counts[kind]; ci++) {
-                if (!audio_name[kind][ci][0])
-                    continue;
+                /* 名空槽的 loop/vol/pan/loopPoint 亦登记供回写
+                   （真实档 BGM0 名空而 loop=1） */
                 snprintf(eng->audio_name[kind][ci],
                          sizeof(eng->audio_name[kind][ci]), "%s",
                          audio_name[kind][ci]);
@@ -6743,7 +6878,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
                 eng->audio_vol[kind][ci] = audio_vol[kind][ci];
                 eng->audio_pan[kind][ci] = audio_pan[kind][ci];
                 eng->audio_loop_point[kind][ci] = audio_lp[kind][ci];
-                if (kind != OGS2_AUDIO_VOICE && audio_loop[kind][ci] &&
+                if (audio_name[kind][ci][0] &&
+                    kind != OGS2_AUDIO_VOICE && audio_loop[kind][ci] &&
                     !(audio_flags[kind][ci] & 0x1000u))
                     play_audio_chan(eng, (ogs2_audio_kind)kind, ci,
                                     (const uint8_t *)audio_name[kind][ci],
@@ -6787,6 +6923,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     eng->frame_dirty = 1;
     err = OGS2_OK;
 done:
+    free(tmpl);
     free(vs_plain);
     free(bl_plain);
     free(v);
@@ -6808,17 +6945,21 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
         return OGS2_ERR_INVAL;
     if (size >= 8 && (memcmp(buf, "OGS2ENG3", 8) == 0 ||
                       memcmp(buf, "OGS2ENG2", 8) == 0 ||
-                      memcmp(buf, "OGS2ENG1", 8) == 0))
-        return engine_load_legacy(eng, buf, size); /* 旧档迁移读取 */
+                      memcmp(buf, "OGS2ENG1", 8) == 0)) {
+        ogs2_err err = engine_load_legacy(eng, buf, size);
+        if (err == OGS2_OK) { /* 迁移回写不带原版结构体模板 */
+            free(eng->data_struct);
+            eng->data_struct = NULL;
+        }
+        return err;
+    }
     return orig_data_load(eng, buf, size);
 }
 
-/* ----- SAVE/MSRF.DAT 已读 bitset（格式层，未接引擎已读状态） -----
-   头 u32 条目数 + u32 保留；条目 24B：char16 脚本名 + u32 bitset 长
-   + u32 偏移（相对文件头推断）；其后各条目 bitset 拼接。
-   本移植已读状态现为全局 text index bitset（System 尾部旧格式），
-   与原版按脚本分条的 MSRF 语义未对齐，本任务只提供格式层编解码，
-   引擎接线未做（见 docs/format-notes.md 未确证清单）。 */
+/* ----- SAVE/MSRF.DAT 已读 bitset（格式层） -----
+   头 u32 条目数 + u32 8；条目 24B：char16 脚本名 + u32 bitset 长
+   + u32 偏移（相对 bitset 区首）；其后各条目 bitset 拼接。
+   真实档确证（261 条，引擎版 ogs2_engine_msrf_* 与格式层同布局）。 */
 
 
 ogs2_err ogs2_msrf_encode(const ogs2_msrf_entry *entries,
@@ -6838,15 +6979,16 @@ ogs2_err ogs2_msrf_encode(const ogs2_msrf_entry *entries,
     if (cap < total)
         return OGS2_ERR_RANGE;
     orig_wr32(buf, count);
-    orig_wr32(buf + 4, 0);
-    off = 8 + (size_t)count * 24;
+    orig_wr32(buf + 4, 8); /* 原版头第二字恒 8 */
+    off = 0; /* 条目偏移相对 bitset 区首 */
     for (i = 0; i < count; i++) {
         uint8_t *e = buf + 8 + i * 24;
         orig_put_name(e, 16, entries[i].name);
         orig_wr32(e + 16, entries[i].bits_len);
         orig_wr32(e + 20, (uint32_t)off);
         if (entries[i].bits_len)
-            memcpy(buf + off, entries[i].bits, entries[i].bits_len);
+            memcpy(buf + 8 + (size_t)count * 24 + off, entries[i].bits,
+                   entries[i].bits_len);
         off += entries[i].bits_len;
     }
     return OGS2_OK;
@@ -6871,10 +7013,11 @@ ogs2_err ogs2_msrf_decode(const uint8_t *buf, size_t size,
         const uint8_t *e = buf + 8 + i * 24;
         uint32_t len = orig_rd32(e + 16);
         uint32_t off = orig_rd32(e + 20);
-        if ((uint64_t)off + len > size)
+        size_t bits_base = 8 + (size_t)count * 24;
+        if ((uint64_t)bits_base + off + len > size)
             return OGS2_ERR_TRUNCATED;
         orig_get_name(e, 16, entries[i].name, sizeof(entries[i].name));
-        entries[i].bits = buf + off;
+        entries[i].bits = buf + bits_base + off;
         entries[i].bits_len = len;
     }
     return OGS2_OK;

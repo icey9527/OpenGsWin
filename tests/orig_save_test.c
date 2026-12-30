@@ -200,6 +200,15 @@ static void test_lzss(void)
     CHECK(ogs2_lzss_compress(aaaa, 4, comp, sizeof(comp), &out) == OGS2_OK);
     CHECK(out == 4 && comp[0] == 0x01 && comp[1] == 'A' &&
           comp[2] == 0xEE && comp[3] == 0xF0);
+    /* 原版编码器指纹：18 零字节首匹配引用 0xFDC（距离18，窗口
+       初值全零+奥村树搜索），标志 00 + DC FF（真实档段首同） */
+    {
+        uint8_t zeros[18] = {0};
+        CHECK(ogs2_lzss_compress(zeros, sizeof(zeros), comp,
+                                 sizeof(comp), &out) == OGS2_OK);
+        CHECK(out == 3 && comp[0] == 0x00 && comp[1] == 0xDC &&
+              comp[2] == 0xFF);
+    }
     /* 空输入 */
     CHECK(ogs2_lzss_compress(aaaa, 0, comp, sizeof(comp), &out) == OGS2_OK);
     CHECK(out == 0);
@@ -223,6 +232,9 @@ static void test_lzss(void)
         for (trial = 0; trial < 12; trial++) {
             size_t n = trial < 4 ? (size_t)(trial * 37)
                                  : 20000 + (size_t)trial * 5000;
+            if (trial == 1) n = 1;
+            if (trial == 2) n = 17;
+            if (trial == 3) n = 19;
             size_t i;
             if (n > sizeof(src)) n = sizeof(src);
             for (i = 0; i < n; i++) {
@@ -264,7 +276,7 @@ static void test_system_write(void)
     s->se_enabled = 0;           /* 字节26 */
     s->text_speed_level = 3;     /* 260 */
     s->auto_speed_level = 1;     /* 264 */
-    s->volume = 75;              /* 268: 75*256/100-256 = -64 */
+    s->volume = 75;              /* 268 直值: 75*256/100 = 192 */
     s->bgm_volume = 200;         /* 280: -56 */
     s->se_volume = 256;          /* 284: 0 */
     s->voice_volume = 100;       /* 288: -156 */
@@ -289,7 +301,7 @@ static void test_system_write(void)
     CHECK((int32_t)rd32(cfg + 256) == 180);
     CHECK((int32_t)rd32(cfg + 260) == 3);
     CHECK((int32_t)rd32(cfg + 264) == 1);
-    CHECK((int32_t)rd32(cfg + 268) == -64);
+    CHECK((int32_t)rd32(cfg + 268) == 192);
     CHECK((int32_t)rd32(cfg + 280) == -56);
     CHECK((int32_t)rd32(cfg + 284) == 0);
     CHECK((int32_t)rd32(cfg + 288) == -156);
@@ -344,7 +356,7 @@ static void test_system_read(void)
     sys[0x10 + 26] = 1;
     wr32(sys + 0x10 + 260, 0);           /* 文字速度档 0 */
     wr32(sys + 0x10 + 264, 3);           /* 自动等待档 3 */
-    wr32(sys + 0x10 + 268, (uint32_t)-64);   /* 主音量 75 */
+    wr32(sys + 0x10 + 268, 192);         /* 主音量直值 75% */
     wr32(sys + 0x10 + 272, 777);         /* 混音未知，原样保留 */
     wr32(sys + 0x10 + 280, (uint32_t)-40);
     wr32(sys + 0x10 + 284, (uint32_t)-20);
@@ -371,10 +383,12 @@ static void test_system_read(void)
     CHECK(s->volume == 75 && s->bgm_volume == 216 &&
           s->se_volume == 236 && s->voice_volume == 256);
 
-    /* 回写：未知字节/头尾/extra/G 全保留，长度字段重算 */
+    /* 回写：未知字节/头尾/extra/G 全保留，且逐字节一致 */
     CHECK(ogs2_engine_system_save(e, NULL, 0, &need) == OGS2_OK);
+    CHECK(need == total);
     sys2 = (uint8_t *)malloc(need);
     CHECK(ogs2_engine_system_save(e, sys2, need, &written) == OGS2_OK);
+    CHECK(written == total && memcmp(sys2, sys, total) == 0);
     CHECK(sys2[0x10 + 40] == 0x5A && sys2[0x10 + 200] == 0xA5);
     CHECK((int32_t)rd32(sys2 + 0x10 + 272) == 777);
     CHECK((int32_t)rd32(sys2 + 0x10 + 408) == 3);
@@ -428,11 +442,12 @@ static void test_data_write(void)
         size_t i;
         int zero = 1;
         for (i = 16; i < 900; i++)
-            if (i < 0x338 || i >= 0x340)
+            if (i < 0x33C || i >= 0x344)
                 if (buf[i] != 0) zero = 0;
-        CHECK(zero); /* 头余清零（长度字段除外） */
+        CHECK(zero); /* 头余清零（长度字段除外，0x338 恒 0） */
     }
-    CHECK(900 + 0x5AC4 + rd32(buf + 0x338) + rd32(buf + 0x33C) == need);
+    CHECK(rd32(buf + 0x338) == 0);
+    CHECK(900 + 0x5AC4 + rd32(buf + 0x33C) + rd32(buf + 0x340) == need);
     st = buf + 900;
     CHECK(rd16(st) == 0xFFFF && rd16(st + 2) == 0xFFFF);
     CHECK(rd16(st + 4) >= 2026 && rd16(st + 6) >= 1 && rd16(st + 6) <= 12);
@@ -440,17 +455,17 @@ static void test_data_write(void)
     CHECK(rd32(st + 0x94) == 1);                /* 当前帧 ip=MSG 后 */
     CHECK(memcmp(st + 0x94 + 0x470, "TMAIN\0", 6) == 0);
     CHECK((int32_t)rd32(st + 0x561C) == 0);     /* GOSUB 深度 */
-    CHECK(memcmp(st + 0x56A4, "Default", 8) == 0);
+    CHECK(st[0x56A4] == 0 && st[0x56A4 + 16] == 0); /* 字体名空（真实档） */
     /* V/S 段只 LZSS 不 XOR */
     vs = (uint8_t *)malloc(84000);
-    dec_seg(buf + 900 + 0x5AC4, rd32(buf + 0x338), 0, vs, 84000);
+    dec_seg(buf + 900 + 0x5AC4, rd32(buf + 0x33C), 0, vs, 84000);
     CHECK(rd32(vs + 50 * 4) == 0);
     free(vs);
-    /* backlog 段 LZSS+XOR：环索引 1，首条 HELLO */
+    /* backlog 段 LZSS+XOR：环索引=最新条槽号 0，槽0 HELLO */
     bl = (uint8_t *)malloc(84804);
-    dec_seg(buf + 900 + 0x5AC4 + rd32(buf + 0x338), rd32(buf + 0x33C), 1,
+    dec_seg(buf + 900 + 0x5AC4 + rd32(buf + 0x33C), rd32(buf + 0x340), 1,
             bl, 84804);
-    CHECK(rd32(bl) == 1);
+    CHECK(rd32(bl) == 0);
     CHECK(memcmp(bl + 4, "HELLO", 6) == 0);
     free(bl);
     /* info 解析 */
@@ -486,8 +501,22 @@ static uint8_t *build_data_file(size_t *out_len)
     wr32(st + 0x94 + 0x2C, 42);
     memcpy(st + 0x94 + 0x470, "TMAIN", 5);
     wr32(st + 0x561C, 1);                        /* GOSUB 深度 */
-    /* 图层槽0 BG 名（无 GRP 包，加载失败不崩） */
+    /* 未知区哨兵：帧 +4 字节偏移/+0x480 文本、窗口状态、过期
+       GOSUB 槽、字体名——模板保留回写断言 */
+    wr32(st + 0x94 + 4, 1096);
+    wr32(st + 0x94 + 8, 14);
+    wr32(st + 0x94 + 0xC, 1016);
+    memcpy(st + 0x94 + 0x480, "FRAMETEXT", 10);
+    memcpy(st + 0x554 + 0x480, "CALLERTEXT", 11);
+    memcpy(st + 0x554 + 0x4C0 + 0x470, "STALE", 6); /* 深度外过期槽 */
+    memcpy(st + 0x5624, "WINSTATE", 9);
+    memcpy(st + 0x56A4, "FONTX", 6);
+    /* 图层槽0 BG 名（无 GRP 包，加载失败保留登记名）+ 模式/RECT */
     memcpy(st + 0x5154, "BGIMG", 5);
+    wr32(st + 0x5154 + 0x28, 800);
+    wr32(st + 0x5154 + 0x2C, 600);
+    wr32(st + 0x5154 + 0x38, 800);
+    wr32(st + 0x5154 + 0x3C, 600);
     /* 音频槽：BGM0 loop 恢复；SE0 loop 但 flags 0x1000 不恢复；
        VOICE0 不恢复（登记供回写断言） */
     memcpy(st + 0x5704, "BGMX", 4);
@@ -500,12 +529,15 @@ static uint8_t *build_data_file(size_t *out_len)
     wr32(st + 0x57A4 + 0x14, 1);
     memcpy(st + 0x5934, "VOX", 3);
     wr32(st + 0x5934 + 0x14, 1);
+    wr32(st + 0x5704 + 0x2C, 13422);             /* 音频未知 dword */
+    wr32(st + 0x5704 + 0x44, 5000);
+    wr32(st + 0x5704 + 0x4C, 8608695);
     /* V/S */
     wr32(vs + 50 * 4, 7);
     wr32(vs + 123 * 4, (uint32_t)-999);
     memcpy(vs + 20000 + 3 * 128, "STRVAL", 7);
-    /* backlog：2 条，环索引 2 */
-    wr32(bl, 2);
+    /* backlog：2 条原位槽0/1，环索引=最新槽号 1 */
+    wr32(bl, 1);
     memcpy(bl + 4, "FIRST", 6);
     memcpy(bl + 4 + 384, "NAME1", 6);
     memcpy(bl + 4 + 424, "SECOND", 7);
@@ -513,8 +545,8 @@ static uint8_t *build_data_file(size_t *out_len)
     bl_seg = enc_seg(bl, 84804, 1, &bl_len);
     file = (uint8_t *)calloc(1, 900 + 0x5AC4 + vs_len + bl_len);
     memcpy(file, "LOCALDATA", 9);
-    wr32(file + 0x338, (uint32_t)vs_len);
-    wr32(file + 0x33C, (uint32_t)bl_len);
+    wr32(file + 0x33C, (uint32_t)vs_len);       /* 0x338 恒 0 */
+    wr32(file + 0x340, (uint32_t)bl_len);
     memcpy(file + 900, st, 0x5AC4);
     memcpy(file + 900 + 0x5AC4, vs_seg, vs_len);
     memcpy(file + 900 + 0x5AC4 + vs_len, bl_seg, bl_len);
@@ -576,15 +608,25 @@ static void test_data_read(void)
     CHECK((int32_t)rd32(st + 0x5704 + 0x20) == 44100);
     CHECK(memcmp(st + 0x57A4, "SEX", 4) == 0);
     CHECK(memcmp(st + 0x5934, "VOX", 4) == 0);
+    CHECK(rd32(buf + 0x338) == 0);
+    CHECK(need == len); /* 回写同长 */
+    /* 逐字节一致（日期 12B 除外：回写为当前时间） */
+    CHECK(memcmp(buf, file, 900 + 4) == 0);
+    CHECK(memcmp(buf + 900 + 16, file + 900 + 16, len - 900 - 16) == 0);
+    CHECK(rd32(st + 0x94 + 4) == 1096);          /* 帧字节偏移保留 */
+    CHECK(memcmp(st + 0x94 + 0x480, "FRAMETEXT", 10) == 0);
+    CHECK(memcmp(st + 0x5624, "WINSTATE", 9) == 0);
+    CHECK(memcmp(st + 0x5154, "BGIMG", 6) == 0); /* 加载失败不丢名 */
+    CHECK(rd32(st + 0x5704 + 0x2C) == 13422);
     vs = (uint8_t *)malloc(84000);
-    dec_seg(buf + 900 + 0x5AC4, rd32(buf + 0x338), 0, vs, 84000);
+    dec_seg(buf + 900 + 0x5AC4, rd32(buf + 0x33C), 0, vs, 84000);
     CHECK((int32_t)rd32(vs + 123 * 4) == -999);
     CHECK(memcmp(vs + 20000 + 3 * 128, "STRVAL", 7) == 0);
     free(vs);
     bl = (uint8_t *)malloc(84804);
-    dec_seg(buf + 900 + 0x5AC4 + rd32(buf + 0x338), rd32(buf + 0x33C), 1,
+    dec_seg(buf + 900 + 0x5AC4 + rd32(buf + 0x33C), rd32(buf + 0x340), 1,
             bl, 84804);
-    CHECK(rd32(bl) == 2);
+    CHECK(rd32(bl) == 1);                        /* 环=最新槽号 */
     CHECK(memcmp(bl + 4, "FIRST", 6) == 0);
     CHECK(memcmp(bl + 4 + 384, "NAME1", 6) == 0); /* voice32 原样 */
     CHECK(memcmp(bl + 4 + 424, "SECOND", 7) == 0);
@@ -605,6 +647,16 @@ static void test_data_read(void)
         CHECK(ogs2_engine_load(e, junk, sizeof(junk)) == OGS2_ERR_FORMAT);
     }
     CHECK(strcmp(ogs2_engine_script_name(e), "TMAIN") == 0);
+    /* 旧版移植误写头偏移（0x338/0x33C）兼容读入 */
+    {
+        uint32_t vs_len = rd32(file + 0x33C), bl_len = rd32(file + 0x340);
+        wr32(file + 0x338, vs_len);
+        wr32(file + 0x33C, bl_len);
+        wr32(file + 0x340, 0);
+        CHECK(ogs2_engine_load(e, file, len) == OGS2_OK);
+        CHECK(strcmp(ogs2_engine_script_name(e), "TMAIN") == 0);
+        CHECK(ogs2_engine_msg_active(e));
+    }
     free(file);
     ogs2_engine_free(e);
     printf("orig_save: data read ok\n");
@@ -742,10 +794,11 @@ static void test_msrf(void)
     CHECK(need == 8 + 48 + 4);
     buf = (uint8_t *)malloc(need);
     CHECK(ogs2_msrf_encode(in, 2, buf, need, &written) == OGS2_OK);
-    CHECK(rd32(buf) == 2 && rd32(buf + 4) == 0);
+    CHECK(rd32(buf) == 2 && rd32(buf + 4) == 8); /* 头第二字恒 8 */
     CHECK(memcmp(buf + 8, "TMAIN", 6) == 0);
-    CHECK(rd32(buf + 8 + 16) == 3 && rd32(buf + 8 + 20) == 56);
-    CHECK(rd32(buf + 8 + 24 + 16) == 1 && rd32(buf + 8 + 24 + 20) == 59);
+    /* 偏移相对 bitset 区首（真实档确证） */
+    CHECK(rd32(buf + 8 + 16) == 3 && rd32(buf + 8 + 20) == 0);
+    CHECK(rd32(buf + 8 + 24 + 16) == 1 && rd32(buf + 8 + 24 + 20) == 3);
     CHECK(memcmp(buf + 56, bits1, 3) == 0 && buf[59] == 0x55);
     memset(out, 0, sizeof(out));
     CHECK(ogs2_msrf_decode(buf, need, out, 2, &count) == OGS2_OK);

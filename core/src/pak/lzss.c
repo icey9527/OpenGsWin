@@ -68,18 +68,26 @@ ogs2_err ogs2_lzss_decompress(const uint8_t *src, size_t src_len,
     return OGS2_OK;
 }
 
-/* ---------- 编码器（贪心，Okumura LZSS，与上面解码严格互逆） ----------
-   虚拟流 V[t]=0（t<0，窗口初值全零）、src[t]（t>=0）。输出位置 i 的
-   窗口槽为 (0xFEE+i)&0xFFF；引用绝对位置 p 等价于距离
-   dist=((0xFEE+i-p)&0xFFF)，dist=0 等价 4096。匹配源字节为
-   V[i+k-dist]（重叠时即本匹配先前产出的字节，与解码逐字节一致）。
-   三字节哈希链找最近候选，链长上限防退化；无结束标记（原版同）。 */
+/* ---------- 编码器（奥村 LZSS 二叉树搜索，与原版逐字节一致） ----------
+   真实存档段验证（System G / data V/S / backlog 共 7 段）：原版即
+   经典 Okumura LZSS.C 形态（N=4096、F=18、THRESHOLD=2、r=N-F、
+   标志 LSB 先行），但窗口初值全零（原作空格填充）；开头零串首个
+   匹配引用 r-F=0xFDC（距离 18）即此形态指纹。贪心哈希链编码虽
+   与解码互逆，匹配选择与原版不同（段长 +2..+174），故按原版
+   InsertNode/DeleteNode 树搜索复刻，输出与原版逐字节相同。 */
 
-#define LZSS_HASH_BITS 15
-#define LZSS_HASH_SIZE (1u << LZSS_HASH_BITS)
-#define LZSS_CHAIN_MAX 64
-/* 预置的负位置个数：足够覆盖开头零串的 18 字节匹配 */
-#define LZSS_SEED_POS 18
+#define LZSS_F 18u
+#define LZSS_THRESHOLD 2u
+#define LZSS_NIL OGS2_LZSS_WINDOW /* 4096，树空节点 */
+
+typedef struct lzss_enc {
+    uint8_t text[OGS2_LZSS_WINDOW + LZSS_F - 1];
+    int32_t lson[OGS2_LZSS_WINDOW + 1];
+    int32_t rson[OGS2_LZSS_WINDOW + 257];
+    int32_t dad[OGS2_LZSS_WINDOW + 1];
+    int32_t match_pos;
+    uint32_t match_len;
+} lzss_enc;
 
 typedef struct lzss_writer {
     uint8_t *dst;
@@ -99,30 +107,98 @@ static void lzss_put(lzss_writer *w, uint8_t b)
     w->pos++;
 }
 
-static uint8_t lzss_vbyte(const uint8_t *src, long t)
+static void lzss_insert_node(lzss_enc *e, int32_t r)
 {
-    return t < 0 ? 0 : src[t];
+    int cmp = 1;
+    int32_t p = (int32_t)OGS2_LZSS_WINDOW + 1 + e->text[r];
+    e->rson[r] = e->lson[r] = LZSS_NIL;
+    e->match_len = 0;
+    for (;;) {
+        if (cmp >= 0) {
+            if (e->rson[p] != LZSS_NIL)
+                p = e->rson[p];
+            else {
+                e->rson[p] = r;
+                e->dad[r] = p;
+                return;
+            }
+        } else {
+            if (e->lson[p] != LZSS_NIL)
+                p = e->lson[p];
+            else {
+                e->lson[p] = r;
+                e->dad[r] = p;
+                return;
+            }
+        }
+        {
+            uint32_t i;
+            for (i = 1; i < LZSS_F; i++) {
+                cmp = (int)e->text[r + (int32_t)i] -
+                      (int)e->text[p + (int32_t)i];
+                if (cmp != 0)
+                    break;
+            }
+            if (i > e->match_len) {
+                e->match_pos = p;
+                e->match_len = i;
+                if (i >= LZSS_F)
+                    break;
+            }
+        }
+    }
+    e->dad[r] = e->dad[p];
+    e->lson[r] = e->lson[p];
+    e->rson[r] = e->rson[p];
+    e->dad[e->lson[p]] = r;
+    e->dad[e->rson[p]] = r;
+    if (e->rson[e->dad[p]] == p)
+        e->rson[e->dad[p]] = r;
+    else
+        e->lson[e->dad[p]] = r;
+    e->dad[p] = LZSS_NIL; /* p 被 r 顶替出树 */
 }
 
-static uint32_t lzss_hash(const uint8_t *src, long t)
+static void lzss_delete_node(lzss_enc *e, int32_t p)
 {
-    uint32_t v = ((uint32_t)lzss_vbyte(src, t) << 16) |
-                 ((uint32_t)lzss_vbyte(src, t + 1) << 8) |
-                 (uint32_t)lzss_vbyte(src, t + 2);
-    return (v * 2654435761u) >> (32 - LZSS_HASH_BITS);
+    int32_t q;
+    if (e->dad[p] == LZSS_NIL)
+        return; /* 不在树中 */
+    if (e->rson[p] == LZSS_NIL)
+        q = e->lson[p];
+    else if (e->lson[p] == LZSS_NIL)
+        q = e->rson[p];
+    else {
+        q = e->lson[p];
+        if (e->rson[q] != LZSS_NIL) {
+            do {
+                q = e->rson[q];
+            } while (e->rson[q] != LZSS_NIL);
+            e->rson[e->dad[q]] = e->lson[q];
+            e->dad[e->lson[q]] = e->dad[q];
+            e->lson[q] = e->lson[p];
+            e->dad[e->lson[p]] = q;
+        }
+        e->rson[q] = e->rson[p];
+        e->dad[e->rson[p]] = q;
+    }
+    e->dad[q] = e->dad[p];
+    if (e->rson[e->dad[p]] == p)
+        e->rson[e->dad[p]] = q;
+    else
+        e->lson[e->dad[p]] = q;
+    e->dad[p] = LZSS_NIL;
 }
 
 ogs2_err ogs2_lzss_compress(const uint8_t *src, size_t src_len,
                             uint8_t *dst, size_t dst_cap, size_t *out_len)
 {
     lzss_writer w;
-    int32_t *head = NULL; /* 哈希 -> 最近位置（虚拟流下标） */
-    int32_t *prev = NULL; /* 位置+LZSS_SEED_POS -> 前一同哈希位置 */
-    size_t i = 0;
-    /* 一组 8 项先攒后写：标志字节在前（LSB 先行） */
-    uint8_t group[1 + 8 * 2];
-    int group_items = 0;
-    size_t group_len = 1;
+    lzss_enc *e;
+    uint8_t code[1 + 8 * 2];
+    int32_t s = 0, r = (int32_t)(OGS2_LZSS_WINDOW - LZSS_F);
+    size_t len, pos, i;
+    int code_ptr = 1, mask = 1;
 
     if (!out_len || (!src && src_len > 0))
         return OGS2_ERR_INVAL;
@@ -133,99 +209,75 @@ ogs2_err ogs2_lzss_compress(const uint8_t *src, size_t src_len,
     w.overflow = 0;
     if (src_len == 0)
         return OGS2_OK;
-
-    head = (int32_t *)malloc(LZSS_HASH_SIZE * sizeof(int32_t));
-    prev = (int32_t *)malloc((src_len + LZSS_SEED_POS) * sizeof(int32_t));
-    if (!head || !prev) {
-        free(head);
-        free(prev);
+    e = (lzss_enc *)calloc(1, sizeof(*e)); /* 窗口初值全零（原版） */
+    if (!e)
         return OGS2_ERR_NOMEM;
-    }
-    {
-        uint32_t h;
-        long t;
-        for (h = 0; h < LZSS_HASH_SIZE; h++)
-            head[h] = -LZSS_SEED_POS - 1; /* 空链哨兵（距离必超窗） */
-        for (t = -LZSS_SEED_POS; t < 0; t++) {
-            uint32_t hh = lzss_hash(src, t);
-            prev[t + LZSS_SEED_POS] = head[hh];
-            head[hh] = (int32_t)t;
-        }
-    }
-
-    group[0] = 0;
-    while (i < src_len) {
-        size_t best_len = 0;
-        long best_dist = 0;
-        size_t remain = src_len - i;
-        size_t advance, k;
-
-        if (remain >= OGS2_LZSS_MIN_MATCH) {
-            uint32_t hh = lzss_hash(src, (long)i);
-            long cand = head[hh];
-            int chain = 0;
-            size_t max_len = remain < OGS2_LZSS_MAX_MATCH
-                                 ? remain : OGS2_LZSS_MAX_MATCH;
-            while (cand >= -LZSS_SEED_POS &&
-                   cand >= (long)i - (long)OGS2_LZSS_WINDOW &&
-                   chain < LZSS_CHAIN_MAX) {
-                long dist = (long)i - cand;
-                size_t len = 0;
-                if (dist >= 1) {
-                    while (len < max_len &&
-                           src[i + len] ==
-                               lzss_vbyte(src, (long)(i + len) - dist))
-                        len++;
-                    if (len > best_len) {
-                        best_len = len;
-                        best_dist = dist;
-                        if (len >= max_len)
-                            break;
-                    }
-                }
-                cand = prev[cand + LZSS_SEED_POS];
-                chain++;
-            }
-        }
-
-        if (best_len >= OGS2_LZSS_MIN_MATCH) {
-            uint32_t p = (OGS2_LZSS_INIT_POS + (uint32_t)i -
-                          (uint32_t)best_dist) & OGS2_LZSS_MASK;
-            group[group_len++] = (uint8_t)(p & 0xFFu);
-            group[group_len++] = (uint8_t)(((p >> 4) & 0xF0u) |
-                                           (best_len - OGS2_LZSS_MIN_MATCH));
-            advance = best_len;
-        } else {
-            group[0] |= (uint8_t)(1u << group_items);
-            group[group_len++] = src[i];
-            advance = 1;
-        }
-        group_items++;
-        if (group_items == 8) {
-            for (k = 0; k < group_len; k++)
-                lzss_put(&w, group[k]);
-            group[0] = 0;
-            group_items = 0;
-            group_len = 1;
-        }
-        /* 推进位置全部入链（解码窗口逐字节填充，匹配内位置同样可引） */
-        for (k = 0; k < advance; k++) {
-            long t = (long)(i + k);
-            if (t + 2 < (long)src_len) {
-                uint32_t hh = lzss_hash(src, t);
-                prev[t + LZSS_SEED_POS] = head[hh];
-                head[hh] = (int32_t)t;
-            }
-        }
-        i += advance;
-    }
-    if (group_items > 0) {
+    for (i = OGS2_LZSS_WINDOW + 1; i < OGS2_LZSS_WINDOW + 257; i++)
+        e->rson[i] = LZSS_NIL;
+    for (i = 0; i < OGS2_LZSS_WINDOW; i++)
+        e->dad[i] = LZSS_NIL;
+    code[0] = 0;
+    len = src_len < LZSS_F ? src_len : LZSS_F;
+    memcpy(e->text + r, src, len);
+    pos = len;
+    for (i = 1; i <= LZSS_F; i++)
+        lzss_insert_node(e, r - (int32_t)i);
+    lzss_insert_node(e, r);
+    for (;;) {
+        uint32_t ml = e->match_len;
+        uint32_t last;
         size_t k;
-        for (k = 0; k < group_len; k++)
-            lzss_put(&w, group[k]);
+        if (ml > len)
+            ml = (uint32_t)len;
+        if (ml <= LZSS_THRESHOLD) {
+            ml = 1;
+            code[0] |= (uint8_t)mask;
+            code[code_ptr++] = e->text[r];
+        } else {
+            code[code_ptr++] = (uint8_t)(e->match_pos & 0xFF);
+            code[code_ptr++] =
+                (uint8_t)(((e->match_pos >> 4) & 0xF0) |
+                          (ml - (LZSS_THRESHOLD + 1)));
+        }
+        mask <<= 1;
+        if (mask == 0x100) {
+            for (k = 0; k < (size_t)code_ptr; k++)
+                lzss_put(&w, code[k]);
+            code[0] = 0;
+            code_ptr = 1;
+            mask = 1;
+        }
+        last = ml;
+        for (k = 0; k < last; k++) {
+            uint8_t c;
+            if (pos >= src_len)
+                break;
+            c = src[pos++];
+            lzss_delete_node(e, s);
+            e->text[s] = c;
+            if (s < (int32_t)LZSS_F - 1)
+                e->text[s + (int32_t)OGS2_LZSS_WINDOW] = c;
+            s = (s + 1) & (int32_t)OGS2_LZSS_MASK;
+            r = (r + 1) & (int32_t)OGS2_LZSS_MASK;
+            lzss_insert_node(e, r);
+        }
+        while (k < last) {
+            lzss_delete_node(e, s);
+            s = (s + 1) & (int32_t)OGS2_LZSS_MASK;
+            r = (r + 1) & (int32_t)OGS2_LZSS_MASK;
+            if (--len)
+                lzss_insert_node(e, r);
+            k++;
+        }
+        if (len == 0)
+            break;
     }
-    free(head);
-    free(prev);
+    if (code_ptr > 1) {
+        size_t k;
+        for (k = 0; k < (size_t)code_ptr; k++)
+            lzss_put(&w, code[k]);
+    }
+    free(e);
     *out_len = w.pos;
     return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
 }
