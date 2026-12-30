@@ -391,7 +391,7 @@ static int save_write_cb(void *user, int slot,
     ogs2_engine_apply_volume(_engine);
 
     _imageView = [[UIImageView alloc] initWithFrame:[[self view] bounds]];
-    [_imageView setContentMode:UIViewContentModeScaleAspectFit];
+    [_imageView setContentMode:UIViewContentModeScaleToFill];
     [_imageView setBackgroundColor:[UIColor blackColor]];
     [[self view] addSubview:_imageView];
 
@@ -1105,13 +1105,13 @@ static int save_write_cb(void *user, int slot,
             NSArray *cmds = [NSArray arrayWithObjects:
                 @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
                 @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
-                @"快进(K)", @"回标题(T)", nil];
-            SEL acts[8] = { @selector(cmdSave), @selector(cmdLoad),
+                @"快进(K)", @"回标题(T)", @"重播logo", nil];
+            SEL acts[9] = { @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
                 @selector(cmdHide), @selector(cmdAuto),
-                @selector(cmdSkip), @selector(cmdTitle) };
+                @selector(cmdSkip), @selector(cmdTitle), @selector(cmdLogo) };
             int ci;
-            for (ci = 0; ci < 8; ci++) {
+            for (ci = 0; ci < 9; ci++) {
                 UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
@@ -1123,7 +1123,7 @@ static int save_write_cb(void *user, int slot,
             }
             UIButton *hold = [UIButton buttonWithType:UIButtonTypeRoundedRect];
             [hold setTitle:@"按住快进(Ctrl)" forState:UIControlStateNormal];
-            [hold setFrame:CGRectMake(10, 426, 220, 36)];
+            [hold setFrame:CGRectMake(10, 468, 220, 36)];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
             [hold addTarget:self action:@selector(ctrlUp)
@@ -1132,7 +1132,7 @@ static int save_write_cb(void *user, int slot,
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"" y:468 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"" y:510 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
@@ -1147,6 +1147,7 @@ static int save_write_cb(void *user, int slot,
 - (void)cmdLoad { [self runCommand:2]; }
 - (void)cmdConfig { [self runCommand:3]; }
 - (void)cmdTitle { [self runCommand:4]; }
+- (void)cmdLogo { [self runCommand:7]; [self saveSystem]; }
 - (void)cmdBacklog { [self runCommand:5]; }
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto { ogs2_engine_toggle_auto(_engine); [_menuPanel setHidden:YES]; }
