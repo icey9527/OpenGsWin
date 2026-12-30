@@ -133,7 +133,7 @@ static int save_load_cb(void *user, int slot,
 {
     shell *sh = (shell *)user;
     char path[PATH_MAX];
-    if (slot < 0 || slot >= 100 || !data || !size)
+    if (slot < 0 || slot >= 200 || !data || !size)
         return 0;
     snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
     free(sh->load_buf);
@@ -178,6 +178,24 @@ static void system_save(shell *sh)
         }
     }
     free(buf);
+}
+
+static int save_write_cb(void *user, int slot,
+                         const uint8_t *data, size_t size)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    FILE *f;
+    if (slot < 0 || slot >= 200)
+        return 0;
+    mkdir(sh->save_dir, 0777);
+    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
+    f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    fwrite(data, 1, size, f);
+    fclose(f);
+    return 1;
 }
 
 static void load_dir(shell *sh, const char *dir)
@@ -491,6 +509,7 @@ int main(int argc, char **argv)
     exe_dir(dir, sizeof(dir));
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/saves", dir);
     ogs2_engine_set_save_cb(sh.eng, save_info_cb, save_load_cb, &sh);
+    ogs2_engine_set_save_write_cb(sh.eng, save_write_cb);
     snprintf(path, sizeof(path), "%s/game", dir);
     load_dir(&sh, path);
     if (game_dir_arg)

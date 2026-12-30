@@ -68,6 +68,10 @@ typedef int (*ogs2_engine_save_info_cb)(void *user, int slot,
                                         ogs2_save_info *info);
 typedef int (*ogs2_engine_save_load_cb)(void *user, int slot,
                                         const uint8_t **data, size_t *size);
+typedef int (*ogs2_engine_save_write_cb)(void *user, int slot,
+                                         const uint8_t *data, size_t size);
+void ogs2_engine_set_save_write_cb(ogs2_engine *eng,
+                                   ogs2_engine_save_write_cb write_cb);
 void ogs2_engine_set_save_cb(ogs2_engine *eng,
                              ogs2_engine_save_info_cb info_cb,
                              ogs2_engine_save_load_cb load_cb, void *user);

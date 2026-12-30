@@ -121,6 +121,7 @@ struct ogs2_engine {
     int has_title_strip;
     ogs2_engine_save_info_cb save_info_cb;
     ogs2_engine_save_load_cb save_load_cb;
+    ogs2_engine_save_write_cb save_write_cb;
     void *save_user;
     int window_visible;     /* 消息窗口框显示（WIN_CLR 不关、WIN_HIDE 不关） */
     int book_chips;
@@ -176,6 +177,14 @@ struct ogs2_engine {
     int choice_glow_alpha;
     int choice_glow_dir;
     int choice_progress;
+    int win_btn_hover;
+    int win_btn_state[7];
+    int sysg400_active;
+    ogs2_image sysg400;
+    int has_sysg400;
+    uint8_t *backlog[200];
+    size_t backlog_len[200];
+    int backlog_count;
     int64_t onkey_start_ms;
     int64_t onkey_idle_ms;
     int movie_active;
@@ -320,6 +329,8 @@ void ogs2_engine_free(ogs2_engine *eng)
     ogs2_image_free(&eng->book_atlas);
     ogs2_image_free(&eng->choice_bg);
     ogs2_image_free(&eng->choice_glow);
+    ogs2_image_free(&eng->sysg400);
+    for (i = 0; i < 200; i++) free(eng->backlog[i]);
     ogs2_image_free(&eng->title_atlas);
     ogs2_image_free(&eng->title_strip);
     ogs2_image_free(&eng->win_img);
@@ -381,6 +392,13 @@ void ogs2_engine_set_save_cb(ogs2_engine *eng,
     eng->save_info_cb = info_cb;
     eng->save_load_cb = load_cb;
     eng->save_user = user;
+}
+
+void ogs2_engine_set_save_write_cb(ogs2_engine *eng,
+                                   ogs2_engine_save_write_cb write_cb)
+{
+    if (eng)
+        eng->save_write_cb = write_cb;
 }
 
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas)
@@ -1415,6 +1433,14 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                                  eng->settings.encoding);
                 eng->window_visible = 1;
                 eng->last_shown = 0;
+                if (ev.text && eng->backlog_count < 200) {
+                    int bi = eng->backlog_count++;
+                    eng->backlog[bi] = (uint8_t *)malloc(ev.text_len + 1);
+                    if (eng->backlog[bi]) {
+                        memcpy(eng->backlog[bi], ev.text, ev.text_len);
+                        eng->backlog_len[bi] = ev.text_len;
+                    }
+                }
                 eng->msg_has_voice = ev.aux != NULL;
                 eng->msg_auto_ms = 0;
                 if (eng->skip_mode == 2)
@@ -1708,6 +1734,84 @@ static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
     return 1;
 }
 
+/* 窗口按钮表 0x45f910/948/980：dst 框图内，src=(srcX,25+17*state) */
+static const int win_btn_dst[7][4] = {
+    {0,0,0,0},{750,98,17,17},{750,125,17,17},{750,152,17,17},
+    {731,173,17,17},{408,170,36,17},{352,170,36,17}
+};
+static const int win_btn_srcx[7] = {0,0,17,34,51,68,104};
+static int win_btn_hit(ogs2_engine *eng, int x, int y)
+{
+    int i;
+    if (!eng->window_visible || x <= 0 || x >= 800 || y <= 390 || y >= 600)
+        return 0;
+    for (i = 1; i <= 6; i++) {
+        const int *r = win_btn_dst[i];
+        if (x >= r[0] && x < r[0] + r[2] &&
+            y >= r[1] + 390 && y < r[1] + 390 + r[3])
+            return i;
+    }
+    return 0;
+}
+
+static int win_btn_tap(ogs2_engine *eng, int x, int y)
+{
+    int btn = win_btn_hit(eng, x, y);
+    if (!btn)
+        return 0;
+    if ((btn == 4 || btn == 6) && !eng->btn_enabled)
+        return 1; /* BTN_EN gate：无反应 */
+    eng->win_btn_state[btn] = 2;
+    play_audio(eng, OGS2_AUDIO_SE, (const uint8_t *)"SSE003", 6, 0);
+    switch (btn) {
+    case 1:
+        eng->auto_mode = !eng->auto_mode;
+        eng->win_btn_state[1] = eng->auto_mode ? 2 : 0;
+        break;
+    case 2:
+        eng->skip_mode = eng->skip_mode ? 0 : 1;
+        ogs2_vm_set_var(eng->vm, 8, 50, eng->skip_mode != 0);
+        eng->win_btn_state[2] = eng->skip_mode ? 2 : 0;
+        if (!eng->skip_mode)
+            replay_deferred(eng);
+        break;
+    case 3:
+        set_status(eng, "backlog"); /* 历史已记录，呈现未逆完 */
+        break;
+    case 4:
+        if (!eng->has_sysg400 &&
+            load_image(eng, &eng->sysg400,
+                       (const uint8_t *)"SYSG400", 7, NULL))
+            eng->has_sysg400 = 1;
+        eng->sysg400_active = 1;
+        break;
+    case 5: {
+        const uint8_t *data = NULL;
+        size_t size = 0;
+        if (eng->save_load_cb &&
+            eng->save_load_cb(eng->save_user, 102, &data, &size) &&
+            data && size > 0)
+            ogs2_engine_load(eng, data, size);
+        break;
+    }
+    case 6: {
+        size_t size = 0;
+        if (eng->save_write_cb &&
+            ogs2_engine_save(eng, NULL, 0, &size) == OGS2_OK) {
+            uint8_t *buf = (uint8_t *)malloc(size);
+            if (buf) {
+                if (ogs2_engine_save(eng, buf, size, &size) == OGS2_OK)
+                    eng->save_write_cb(eng->save_user, 102, buf, size);
+                free(buf);
+            }
+        }
+        break;
+    }
+    }
+    eng->frame_dirty = 1;
+    return 1;
+}
+
 void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
 if (!eng || eng->done)
@@ -1807,6 +1911,13 @@ return;
 }
 return;
 }
+if (eng->sysg400_active) {
+eng->sysg400_active = 0;
+eng->win_btn_state[4] = 0;
+return;
+}
+if (eng->waiting_msg && win_btn_tap(eng, x, y))
+return;
 if (eng->waiting_msg) {
 if (eng->skip_mode || eng->auto_mode) {
 eng->skip_mode = 0;
@@ -2254,6 +2365,30 @@ ogs2_fb_blit_rect(&eng->fb, &eng->cursor_img, 690, 540,
 eng->frame_dirty = 1; /* 光标动画需持续重绘 */
 }
 }
+if (eng->window_visible && !eng->waiting_title && !eng->waiting_book) {
+if (eng->cursor_state == 0) {
+ogs2_pak_entry entry;
+eng->cursor_state = 2;
+if (find_entry(eng, OGS2_PAK_GRP, "SYSG013", &entry) == OGS2_OK &&
+ogs2_grp_decode(entry.data, entry.size, &eng->cursor_img) == OGS2_OK)
+eng->cursor_state = 1;
+}
+if (eng->cursor_state == 1) {
+int bi;
+for (bi = 1; bi <= 6; bi++) {
+int state = eng->win_btn_state[bi];
+if (bi == 1) state = eng->auto_mode ? 2 : (bi == eng->win_btn_hover ? 1 : 0);
+else if (bi == 2) state = eng->skip_mode ? 2 : (bi == eng->win_btn_hover ? 1 : 0);
+else if (bi == eng->win_btn_hover && state == 0) state = 1;
+ogs2_fb_blit_rect(&eng->fb, &eng->cursor_img,
+win_btn_dst[bi][0], win_btn_dst[bi][1] + 390,
+win_btn_srcx[bi], 25 + 17 * state,
+win_btn_dst[bi][2], win_btn_dst[bi][3], 1);
+}
+}
+}
+if (eng->sysg400_active && eng->has_sysg400)
+ogs2_fb_blit_alpha(&eng->fb, &eng->sysg400, 0, 0, 255);
 if (eng->waiting_choice) {
 uint32_t ci, count = ogs2_engine_choice_count(eng);
 if (eng->choice_bg_state == 0) {
@@ -3052,6 +3187,13 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
     if (!eng)
         return;
     eng->onkey_idle_ms = eng->elapsed_ms;
+    {
+        int btn = win_btn_hit(eng, x, y);
+        if (btn != eng->win_btn_hover) {
+            eng->win_btn_hover = btn;
+            eng->frame_dirty = 1;
+        }
+    }
     if (eng->waiting_choice) {
         uint32_t ci, count = ogs2_engine_choice_count(eng);
         for (ci = 0; ci < count; ci++) {

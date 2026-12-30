@@ -54,6 +54,8 @@
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info;
 - (int)saveLoadForSlot:(int)slot data:(const uint8_t **)data
                   size:(size_t *)size;
+- (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
+                   size:(size_t)size;
 - (void)flashMessage:(NSString *)message;
 @end
 
@@ -92,6 +94,13 @@ static int save_load_cb(void *user, int slot,
 {
     return [(GameViewController *)user saveLoadForSlot:slot
                                                   data:data size:size];
+}
+
+static int save_write_cb(void *user, int slot,
+                         const uint8_t *data, size_t size)
+{
+    return [(GameViewController *)user saveWriteForSlot:slot
+                                                   data:data size:size];
 }
 
 @implementation GameViewController
@@ -251,6 +260,17 @@ static int save_load_cb(void *user, int slot,
         [NSString stringWithFormat:@"saves/slot%d.sav", slot + 1]];
 }
 
+- (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
+                   size:(size_t)size
+{
+    NSString *dir = [_docsDir stringByAppendingPathComponent:@"saves"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
+    NSData *d = [NSData dataWithBytes:data length:size];
+    return [d writeToFile:[self savePathForSlot:slot] atomically:YES];
+}
+
 /* TITLE_A 存档槽：100 槽与壳层小菜单前 4 槽共用同一批文件。
    章节未知（自定存档未存章节），日期取文件修改时间。 */
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
@@ -288,7 +308,7 @@ static int save_load_cb(void *user, int slot,
 - (int)saveLoadForSlot:(int)slot data:(const uint8_t **)data
                   size:(size_t *)size
 {
-    if (slot < 0 || slot >= 100 || !data || !size)
+    if (slot < 0 || slot >= 200 || !data || !size)
         return 0;
     [_loadData release];
     _loadData = [[NSData dataWithContentsOfFile:
@@ -337,6 +357,7 @@ static int save_load_cb(void *user, int slot,
     [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]];
     ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
     ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
+    ogs2_engine_set_save_write_cb(_engine, save_write_cb);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     {
