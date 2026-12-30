@@ -418,6 +418,7 @@ static void test_layers(void)
     bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);     /* 绿BG */
     maskimg = make_grp_solid(800, 600, 8, 255, 255, 255, 255, &lmask);
     atlasimg = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    memset(atlasimg + 40, 0, 4); /* (0,0) 透明黑=色键 */
     stripimg = make_grp_solid(232, 364, 32, 0, 255, 255, 255, &lstrip);
     entries[0] = (pak_entry_in){"T1", scw1, l1};
     entries[1] = (pak_entry_in){"T2", scw2, l2};
@@ -742,6 +743,7 @@ static void test_ghidra(void)
 
         bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
         atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+        memset(atlas + 40, 0, 4);
         strip = make_grp_solid(232, 364, 32, 0, 255, 255, 255, &lstrip);
         entries[0] = (pak_entry_in){"GMENU", scw_menu, lm};
         entries[1] = (pak_entry_in){"GTB", scw_title_b, ltb};
@@ -1034,6 +1036,7 @@ static void test_button_effects(void)
     bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
     bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
     atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+        memset(atlas + 40, 0, 4);
     entries[0] = (pak_entry_in){"EFF0", scw_eff[0], l_eff[0]};
     entries[1] = (pak_entry_in){"EFF1", scw_eff[1], l_eff[1]};
     entries[2] = (pak_entry_in){"EFF2", scw_eff[2], l_eff[2]};

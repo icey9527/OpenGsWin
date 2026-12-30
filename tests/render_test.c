@@ -53,7 +53,7 @@ static void test_grp_32(void)
     CHECK(img.px[1] == 0x07E0 && img.alpha[1] == 128);
     ogs2_image_free(&img);
 
-    /* alpha 全零 = 不透明 */
+    /* alpha 全零 = 无 alpha 信息（透明由贴图模式决定） */
     {
         static const uint8_t pix0[4] = {30, 20, 10, 0};
         n = make_grp(buf, 1, 1, 32, pix0, sizeof(pix0), 0, sizeof(pix0));
@@ -92,7 +92,7 @@ static void test_grp_24_8(void)
         ogs2_image_free(&img);
     }
 
-    /* 8bpp 调色板 BGRA + 索引，含真实 alpha */
+    /* 8bpp 调色板 BGRA + 索引：原版丢弃调色板 alpha，保留索引平面 */
     {
         uint8_t payload[1024 + 2];
         memset(payload, 0, sizeof(payload));
@@ -105,9 +105,11 @@ static void test_grp_24_8(void)
         n = make_grp(buf, 2, 1, 8, payload, sizeof(payload), 0,
                      sizeof(payload));
         CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
-        CHECK(img.has_alpha == 1);
-        CHECK(img.px[0] == ogs2_rgb565(30, 20, 10) && img.alpha[0] == 0);
-        CHECK(img.px[1] == ogs2_rgb565(60, 50, 40) && img.alpha[1] == 128);
+        CHECK(img.has_alpha == 0 && img.alpha == NULL);
+        CHECK(img.px[0] == ogs2_rgb565(30, 20, 10));
+        CHECK(img.px[1] == ogs2_rgb565(60, 50, 40));
+        CHECK(img.index[0] == 1 && img.index[1] == 2);
+        CHECK(img.colorkey == img.px[0] && img.src_bpp == 8);
         ogs2_image_free(&img);
     }
 }
@@ -149,6 +151,9 @@ static ogs2_image solid_image(int w, int h, uint8_t r, uint8_t g, uint8_t b,
     img.has_alpha = a != 255;
     img.px = (uint16_t *)malloc((size_t)w * h * 2 + (a != 255 ? (size_t)w * h : 0));
     img.alpha = a != 255 ? (uint8_t *)(img.px + (size_t)w * h) : NULL;
+    img.colorkey = ogs2_rgb565(r, g, b);
+    img.src_bpp = 0;
+    img.index = NULL;
     for (i = 0; i < w * h; i++) {
         img.px[i] = ogs2_rgb565(r, g, b);
         if (img.alpha) img.alpha[i] = a;
@@ -232,6 +237,34 @@ static void test_fade(void)
     ogs2_fb_free(&dst);
 }
 
+
+static void test_key_add(void)
+{
+    /* 24bpp 图标：左上黑=色键，右红。色键贴图黑区透出下层蓝。 */
+    static const uint8_t pix[6] = {0,0,0, 0,0,255};
+    uint8_t buf[128];
+    size_t n = make_grp(buf, 2, 1, 24, pix, sizeof(pix), 0, sizeof(pix));
+    ogs2_image img;
+    ogs2_fb fb;
+    CHECK(ogs2_grp_decode(buf, n, &img) == OGS2_OK);
+    CHECK(img.colorkey == 0 && img.src_bpp == 24 && !img.alpha);
+    CHECK(ogs2_fb_init(&fb, 2, 1) == OGS2_OK);
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_key(&fb, &img, 0, 0);
+    CHECK(fb.px[0] == 0x001F); /* 透明区透出下层，不变黑 */
+    CHECK(fb.px[1] == 0xF800);
+    /* 加算：黑底 glow 加到蓝上，黑像素不改变下层 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_add(&fb, &img, 0, 0, 0, 0, 2, 1, 255);
+    CHECK(fb.px[0] == 0x001F);
+    CHECK(fb.px[1] == (0xF800 | 0x001F));
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_scaled_add(&fb, &img, 0, 0, 2, 1, 255);
+    CHECK(fb.px[0] == 0x001F && fb.px[1] == (0xF800 | 0x001F));
+    ogs2_fb_free(&fb);
+    ogs2_image_free(&img);
+}
+
 int main(void)
 {
     test_grp_32();
@@ -239,6 +272,7 @@ int main(void)
     test_grp_negative();
     test_blit();
     test_fade();
+    test_key_add();
     printf("render tests: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

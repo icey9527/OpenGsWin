@@ -92,35 +92,33 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
         raw = payload; /* 未压缩：零拷贝直读，省一次整图复制 */
     }
 
-    /* 先扫 alpha 决定是否需要 alpha 平面，再单次分配 px(+alpha)。 */
-    if (bpp == 8) {
-        for (i = 3; i < 1024; i += 4)
-            if (raw[i] != 0) { has_alpha = 1; break; }
-    } else if (bpp == 32) {
+    /* 原版：8bpp 调色板 alpha 丢弃（FUN_0042bd60），24bpp alpha=0，
+       只有 32bpp 保留 alpha；全零=无 alpha 信息而非不透明标记。 */
+    if (bpp == 32) {
         for (i = 3; i < pixels * 4; i += 4)
             if (raw[i] != 0) { has_alpha = 1; break; }
     }
-    px = (uint16_t *)malloc(pixels * 2 + (has_alpha ? pixels : 0));
+    px = (uint16_t *)malloc(pixels * 2 + (has_alpha ? pixels : 0) +
+                            (bpp == 8 ? pixels : 0));
     if (!px) {
         free(raw_owned);
         return OGS2_ERR_NOMEM;
     }
     if (has_alpha)
         alpha = (uint8_t *)(px + pixels);
+    if (bpp == 8)
+        img->index = (uint8_t *)(px + pixels) + (has_alpha ? pixels : 0);
 
     if (bpp == 8) {
         uint16_t pal565[256];
-        uint8_t pal_a[256];
         const uint8_t *idx = raw + 1024;
         for (i = 0; i < 256; i++) {
             const uint8_t *p = raw + i * 4;
             pal565[i] = ogs2_rgb565(p[2], p[1], p[0]);
-            pal_a[i] = p[3];
         }
         for (i = 0; i < pixels; i++) {
             px[i] = pal565[idx[i]];
-            if (alpha)
-                alpha[i] = pal_a[idx[i]];
+            img->index[i] = idx[i]; /* SYSG001M/402 像素编号命中 */
         }
     } else if (bpp == 24) {
         for (i = 0; i < pixels; i++)
@@ -139,6 +137,8 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
     img->has_alpha = has_alpha;
     img->px = px;
     img->alpha = alpha;
+    img->colorkey = px[0]; /* 原版色键=左上角像素 (0,0) */
+    img->src_bpp = (int)bpp;
     return OGS2_OK;
 }
 
@@ -375,6 +375,115 @@ void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                 a == 255 ? src
                          : blend565(fb->px[(size_t)ty * fb->width + tx],
                                     src, a);
+        }
+    }
+}
+
+
+static uint16_t add565(uint16_t dst, uint16_t src, int a)
+{
+    int r = ((dst >> 11) & 31) + div255(((src >> 11) & 31) * a);
+    int g = ((dst >> 5) & 63) + div255(((src >> 5) & 63) * a);
+    int b = (dst & 31) + div255((src & 31) * a);
+    if (r > 31) r = 31;
+    if (g > 63) g = 63;
+    if (b > 31) b = 31;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy, int w, int h)
+{
+    int xx, yy, cw, ch;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0)
+        return;
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    cw = img->width - sx; if (w > cw) w = cw;
+    if (w > fb->width - dx) w = fb->width - dx;
+    ch = img->height - sy; if (h > ch) h = ch;
+    if (h > fb->height - dy) h = fb->height - dy;
+    if (w <= 0 || h <= 0)
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++)
+            if (src[xx] != img->colorkey)
+                dst[xx] = src[xx];
+    }
+}
+
+void ogs2_fb_blit_key(ogs2_fb *fb, const ogs2_image *img, int x, int y)
+{
+    if (!img)
+        return;
+    ogs2_fb_blit_rect_key(fb, img, x, y, 0, 0, img->width, img->height);
+}
+
+void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy, int w, int h,
+                           int global_alpha)
+{
+    int xx, yy, cw, ch;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    cw = img->width - sx; if (w > cw) w = cw;
+    if (w > fb->width - dx) w = fb->width - dx;
+    ch = img->height - sy; if (h > ch) h = ch;
+    if (h > fb->height - dy) h = fb->height - dy;
+    if (w <= 0 || h <= 0)
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa = img->alpha
+            ? img->alpha + (size_t)(sy + yy) * img->width + sx : NULL;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++) {
+            int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
+            if (a)
+                dst[xx] = add565(dst[xx], src[xx], a);
+        }
+    }
+}
+
+void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
+                             int dx, int dy, int dw, int dh,
+                             int global_alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || dw <= 0 || dh <= 0 ||
+        global_alpha <= 0 || img->width <= 0 || img->height <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    for (yy = 0; yy < dh; yy++) {
+        int ty = dy + yy, sy;
+        if (ty < 0 || ty >= fb->height)
+            continue;
+        sy = yy * img->height / dh;
+        for (xx = 0; xx < dw; xx++) {
+            int tx = dx + xx, sx, a;
+            size_t si;
+            if (tx < 0 || tx >= fb->width)
+                continue;
+            sx = xx * img->width / dw;
+            si = (size_t)sy * img->width + sx;
+            a = img->alpha ? div255(img->alpha[si] * global_alpha)
+                           : global_alpha;
+            if (a)
+                fb->px[(size_t)ty * fb->width + tx] =
+                    add565(fb->px[(size_t)ty * fb->width + tx],
+                           img->px[si], a);
         }
     }
 }

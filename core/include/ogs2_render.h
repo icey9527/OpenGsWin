@@ -9,15 +9,20 @@ extern "C" {
 
 /* 解码后的图像：RGB565 像素 + 可选 alpha 平面，行优先，左上为原点。
    直接存帧缓冲格式：不透明图 2B/px 且贴图可整行 memcpy，带 alpha 图
-   3B/px（旧 RGBA8888 为 4B/px）。px 与 alpha 同一块分配，alpha 指向
-   px 之后，无 alpha 时为 NULL。GRP alpha 约定：8/32bpp 若 alpha 字节
-   全为 0 视为不透明（has_alpha=0）；有非零 alpha 按真实 alpha 用。 */
+   3B/px（旧 RGBA8888 为 4B/px）。px 与 alpha/index 同一块分配。
+   原版约定（伪C FUN_0042b329/42b970）：8bpp 调色板第4字节丢弃、
+   24bpp alpha=0、32bpp alpha 原样；alpha 全零只是无 alpha 信息，
+   透明与否由贴图模式决定（不透明/色键/逐像素 alpha/加算）。
+   colorkey = 左上角像素 RGB565（色键比较忽略 alpha）。 */
 typedef struct ogs2_image {
     int width;
     int height;
     int has_alpha;
     uint16_t *px;   /* width*height，ogs2_image_free 释放 */
-    uint8_t *alpha; /* width*height 或 NULL（不透明） */
+    uint8_t *alpha; /* width*height 或 NULL（无 alpha 信息） */
+    uint16_t colorkey; /* 左上角像素，色键贴图/命中用 */
+    int src_bpp;       /* 源 GRP 位深 8/24/32，0=合成图 */
+    uint8_t *index;    /* 8bpp 原始索引平面（SYSG001M/402 像素命中），或 NULL */
 } ogs2_image;
 
 /* GRP 解码（8/24/32bpp，载荷可 LZSS 压缩）。坏数据返回错误码，不崩溃。
@@ -58,6 +63,19 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
 /* 源矩形贴图并乘全局 alpha 0..255（BOOK_SEL 悬停交叉淡化、ANIM）。 */
 void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
                              int dx, int dy, int sx, int sy, int w, int h,
+                             int global_alpha);
+/* 色键贴图：像素==colorkey 跳过（原版模式 0x10000000，窗口按钮/
+   等待光标/标题图集/菜单 chip 色键分支）。 */
+void ogs2_fb_blit_key(ogs2_fb *fb, const ogs2_image *img, int x, int y);
+void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy, int w, int h);
+/* 加算贴图：dst=saturate(dst+src*global/255)（原版模式2，如选择
+   glow SYSG003 0x122、书本光晕、SYSG400 脉冲、ANIM 闪烁）。 */
+void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy, int w, int h,
+                           int global_alpha);
+void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
+                             int dx, int dy, int dw, int dh,
                              int global_alpha);
 /* 整图缩放贴图（最近邻）并乘全局 alpha：选择肢入场/退出居中缩放。 */
 void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
