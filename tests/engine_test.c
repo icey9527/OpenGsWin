@@ -776,6 +776,17 @@ int main(int argc, char **argv)
                     ogs2_engine_toggle_auto(e1);
                     CHECK(ogs2_engine_auto_mode(e1));
                     ogs2_engine_toggle_auto(e1);
+                    /* deep-audit: F1存档画面取消后F2读档不得残留save_mode；
+                       回标题清瞬时状态 */
+                    ogs2_engine_command(e1, 1);
+                    CHECK(ogs2_engine_title_active(e1) == 1);
+                    ogs2_engine_cancel(e1, 400, 300);
+                    ogs2_engine_command(e1, 2);
+                    CHECK(ogs2_engine_title_active(e1) == 1);
+                    ogs2_engine_cancel(e1, 400, 300);
+                    ogs2_engine_command(e1, 4);
+                    CHECK(!ogs2_engine_done(e1));
+                    CHECK(strcmp(ogs2_engine_script_name(e1), "TITLE") == 0);
                 }
             }
             ogs2_engine_free(e1);

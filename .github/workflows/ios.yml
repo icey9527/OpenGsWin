@@ -35,11 +35,18 @@ jobs:
       - name: Core tests
         run: make ASAN=1 test
       - name: Build IPA
-        run: ./platform/ios/build_ipa.sh && ccache -s || true
+        run: ./platform/ios/build_ipa.sh
+      - name: Verify IPA
+        run: |
+          unzip -l build/OpenGsWin.ipa
+          unzip -p build/OpenGsWin.ipa Payload/OpenGsWin.app/Info.plist > /tmp/Info.plist
+          plutil -lint /tmp/Info.plist
+          ccache -s || true
       - uses: actions/upload-artifact@v4
         with:
           name: OpenGsWin-ipa
           path: build/OpenGsWin.ipa
+          if-no-files-found: error
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4

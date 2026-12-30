@@ -30,6 +30,8 @@
     UILabel *_nameLabel;
     UILabel *_descLabel;
     NSData *_loadData;
+    NSMutableArray *_looseData; /* 散文件字节持有（音频流借指针） */
+    BOOL _ctrlHeld;
     UILabel *_statusLabel;
     NSString *_flashMessage;    /* 存/读档等一次性提示，盖过状态行数秒 */
     CFTimeInterval _flashUntil;
@@ -124,17 +126,23 @@ static int save_write_cb(void *user, int slot,
     return OGS2_PAK_OTHER;
 }
 
-- (void)loadPaksFromDir:(NSString *)dir
+- (void)loadPaksFromDir:(NSString *)dir depth:(int)depth
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:NULL]
+        sortedArrayUsingSelector:@selector(compare:)];
     NSString *file;
     for (file in files) {
         NSString *path = [dir stringByAppendingPathComponent:file];
         NSData *data;
         BOOL isDir = NO;
-        if (![fm fileExistsAtPath:path isDirectory:&isDir] || isDir)
+        if (![fm fileExistsAtPath:path isDirectory:&isDir])
             continue;
+        if (isDir) {
+            if (depth > 0)
+                [self loadPaksFromDir:path depth:depth - 1];
+            continue;
+        }
         if ([[file lowercaseString] isEqualToString:@"font.atlas"]) {
             data = [NSData dataWithContentsOfFile:path];
             if (data) {
@@ -147,15 +155,17 @@ static int save_write_cb(void *user, int slot,
             }
             continue;
         }
-        data = [NSData dataWithContentsOfFile:path];
+        data = [NSData dataWithContentsOfMappedFile:path];
         if (!data || [data length] < 0x1C)
             continue;
         if (memcmp([data bytes], "GswSys PACK 2.0", 15) != 0 &&
             memcmp([data bytes], "OGS2 PACK 1.0", 13) != 0)
             continue; /* 只认 PAK，散文件/存档跳过 */
-        [_pakData addObject:data];
-        ogs2_engine_add_pak(_engine, [self kindForName:file],
-                            [data bytes], [data length]);
+        if (ogs2_engine_add_pak(_engine, [self kindForName:file],
+                                [data bytes], [data length]) == OGS2_OK)
+            [_pakData addObject:data];
+        else
+            NSLog(@"pak 加载失败: %@", file);
     }
 }
 
@@ -199,8 +209,9 @@ static int save_write_cb(void *user, int slot,
             NSString *path = [[dir stringByAppendingPathComponent:fileName]
                                  stringByAppendingString:
                                      [exts objectAtIndex:e]];
-            NSData *fileData = [NSData dataWithContentsOfFile:path];
+            NSData *fileData = [NSData dataWithContentsOfMappedFile:path];
             if (fileData && [fileData length] > 0) {
+                [_looseData addObject:fileData];
                 *data = [fileData bytes];
                 *size = [fileData length];
                 return 1;
@@ -351,6 +362,7 @@ static int save_write_cb(void *user, int slot,
     [[AVAudioSession sharedInstance] setActive:YES error:NULL];
     [[self view] setBackgroundColor:[UIColor blackColor]];
     _pakData = [[NSMutableArray alloc] init];
+    _looseData = [[NSMutableArray alloc] init];
     _choiceButtons = [[NSMutableArray alloc] init];
     _choiceLabels = [[NSMutableArray alloc] init];
     _backlogLabels = [[NSMutableArray alloc] init];
@@ -367,8 +379,13 @@ static int save_write_cb(void *user, int slot,
     _bundleGameDir = [[[[NSBundle mainBundle] resourcePath]
                           stringByAppendingPathComponent:@"game"] retain];
     /* bundle 先、Documents 后：后加入的同类包优先，数据目录覆盖内置 */
-    [self loadPaksFromDir:_bundleGameDir];
-    [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]];
+    [[NSFileManager defaultManager]
+        createDirectoryAtPath:[docs stringByAppendingPathComponent:@"game"]
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+    [self loadPaksFromDir:_bundleGameDir depth:1];
+    [self loadPaksFromDir:docs depth:0]; /* pak 放 Documents 根也认 */
+    [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]
+                    depth:1]; /* game/子目录套一层也认 */
     ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
     ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
     ogs2_engine_set_save_write_cb(_engine, save_write_cb);
@@ -450,24 +467,32 @@ static int save_write_cb(void *user, int slot,
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(onCancel:)];
     [lp setMinimumPressDuration:0.45];
+    [lp setCancelsTouchesInView:NO];
+    [tap requireGestureRecognizerToFail:lp]; /* 长按取消后松手不补点按推进 */
     [[self view] addGestureRecognizer:lp];
     [lp release];
     UITapGestureRecognizer *twoTap =
         [[UITapGestureRecognizer alloc] initWithTarget:self
                                                 action:@selector(onCancel:)];
     [twoTap setNumberOfTouchesRequired:2];
+    [twoTap setCancelsTouchesInView:NO];
+    [tap requireGestureRecognizerToFail:twoTap];
     [[self view] addGestureRecognizer:twoTap];
     [twoTap release];
     UISwipeGestureRecognizer *swUp =
         [[UISwipeGestureRecognizer alloc] initWithTarget:self
                                                   action:@selector(onSwipeUp:)];
     [swUp setDirection:UISwipeGestureRecognizerDirectionUp];
+    [swUp setCancelsTouchesInView:NO];
+    [tap requireGestureRecognizerToFail:swUp];
     [[self view] addGestureRecognizer:swUp];
     [swUp release];
     UISwipeGestureRecognizer *swDown =
         [[UISwipeGestureRecognizer alloc] initWithTarget:self
                                                   action:@selector(onSwipeDown:)];
     [swDown setDirection:UISwipeGestureRecognizerDirectionDown];
+    [swDown setCancelsTouchesInView:NO];
+    [tap requireGestureRecognizerToFail:swDown];
     [[self view] addGestureRecognizer:swDown];
     [swDown release];
 
@@ -483,6 +508,12 @@ static int save_write_cb(void *user, int slot,
     [[NSNotificationCenter defaultCenter]
         addObserver:self selector:@selector(saveSystem)
                name:UIApplicationWillTerminateNotification object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(audioInterrupted:)
+               name:AVAudioSessionInterruptionNotification object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(restartAudio)
+               name:UIApplicationDidBecomeActiveNotification object:nil];
     [[_imageView layer] setMagnificationFilter:kCAFilterNearest];
     _link = [CADisplayLink displayLinkWithTarget:self
                                         selector:@selector(frame:)];
@@ -491,6 +522,23 @@ static int save_write_cb(void *user, int slot,
     [self startAudio];
 }
 
+- (void)restartAudio
+{
+    [[AVAudioSession sharedInstance] setActive:YES error:NULL];
+    [self stopAudio];
+    [self startAudio];
+}
+- (void)audioInterrupted:(NSNotification *)note
+{
+    NSNumber *type = [[note userInfo]
+        objectForKey:AVAudioSessionInterruptionTypeKey];
+    if ([type unsignedIntegerValue] ==
+        AVAudioSessionInterruptionTypeEnded) {
+        [[AVAudioSession sharedInstance] setActive:YES error:NULL];
+        [self stopAudio];
+        [self startAudio];
+    }
+}
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
@@ -631,6 +679,7 @@ static int save_write_cb(void *user, int slot,
     CGSize bounds = [[self view] bounds].size;
     if (_flashMessage && CACurrentMediaTime() >= _flashUntil) {
         [_flashMessage release]; _flashMessage = nil;
+        [_statusLabel setHidden:YES]; /* 过期立即藏，防静止帧早退永盖屏 */
     }
     if (gen == _lastGen && gen != 0 &&
         CGSizeEqualToSize(bounds, _lastBounds) && !_flashMessage &&
@@ -859,8 +908,8 @@ static int save_write_cb(void *user, int slot,
     _lastTime = now;
     if (dt > 100)
         dt = 100;
-    if (!_menuPanel || [_menuPanel isHidden])
-        ogs2_engine_update(_engine, dt); /* 折叠菜单打开时暂停引擎 */
+    if (!_menuPanel || [_menuPanel isHidden] || _ctrlHeld)
+        ogs2_engine_update(_engine, dt); /* 菜单暂停；按住快进时照常推进 */
     _frameCount++;
     if (_frameCount == 120 || _frameCount % 600 == 0)
         [self saveSystem]; /* 首运行 G[70]/G[100] 尽早落盘，防杀进程重演 logo */
@@ -872,9 +921,12 @@ static int save_write_cb(void *user, int slot,
     CGPoint p = [tap locationInView:[self view]];
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (_menuPanel && ![_menuPanel isHidden] &&
-        CGRectContainsPoint([_menuPanel frame], p))
+    if (_menuPanel && ![_menuPanel isHidden]) {
+        if (!CGRectContainsPoint([_menuPanel frame], p) &&
+            !CGRectContainsPoint([_menuBtn frame], p))
+            [_menuPanel setHidden:YES]; /* 点面板外关菜单，不进引擎 */
         return;
+    }
     if (CGRectContainsPoint([_menuBtn frame], p))
         return; /* 壳菜单按钮区（实际 frame，不写死排除区） */
     if (!CGRectContainsPoint(gr, p))
@@ -886,6 +938,7 @@ static int save_write_cb(void *user, int slot,
 
 - (void)onCancel:(UIGestureRecognizer *)g
 {
+    if (_menuPanel && ![_menuPanel isHidden]) return;
     if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
         [g state] != UIGestureRecognizerStateBegan)
         return;
@@ -897,19 +950,23 @@ static int save_write_cb(void *user, int slot,
     ogs2_engine_cancel(_engine, (int)((p.x - gr.origin.x) / scale),
                        (int)((p.y - gr.origin.y) / scale));
 }
-- (void)onSwipeUp:(UISwipeGestureRecognizer *)g
+- (void)onSwipeUp:(UIGestureRecognizer *)g
 {
+    if (_menuPanel && ![_menuPanel isHidden]) return;
     CGPoint p = [g locationInView:[self view]];
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    if (!CGRectContainsPoint(gr, p)) return;
     ogs2_engine_wheel(_engine, -1, (int)((p.x - gr.origin.x) / scale),
                       (int)((p.y - gr.origin.y) / scale));
 }
-- (void)onSwipeDown:(UISwipeGestureRecognizer *)g
+- (void)onSwipeDown:(UIGestureRecognizer *)g
 {
+    if (_menuPanel && ![_menuPanel isHidden]) return;
     CGPoint p = [g locationInView:[self view]];
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    if (!CGRectContainsPoint(gr, p)) return;
     ogs2_engine_wheel(_engine, 1, (int)((p.x - gr.origin.x) / scale),
                       (int)((p.y - gr.origin.y) / scale));
 }
@@ -1013,7 +1070,12 @@ static int save_write_cb(void *user, int slot,
     if (created) {
         int i;
         UIButton *btn;
-        _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 240, 560)];
+        CGFloat panelH = [[self view] bounds].size.height - 50;
+        if (panelH > 520) panelH = 520;
+        if (panelH < 200) panelH = 200;
+        _menuPanel = [[UIScrollView alloc]
+            initWithFrame:CGRectMake(10, 40, 240, panelH)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 520)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
         btn = [self menuButton:@"" y:6 action:@selector(menuEncoding)];
@@ -1089,8 +1151,8 @@ static int save_write_cb(void *user, int slot,
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto { ogs2_engine_toggle_auto(_engine); [_menuPanel setHidden:YES]; }
 - (void)cmdSkip { ogs2_engine_toggle_skip(_engine); [_menuPanel setHidden:YES]; }
-- (void)ctrlDown { ogs2_engine_set_ctrl_skip(_engine, 1); }
-- (void)ctrlUp { ogs2_engine_set_ctrl_skip(_engine, 0); }
+- (void)ctrlDown { _ctrlHeld = YES; ogs2_engine_set_ctrl_skip(_engine, 1); }
+- (void)ctrlUp { _ctrlHeld = NO; ogs2_engine_set_ctrl_skip(_engine, 0); }
 - (void)menuEncoding
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
@@ -1209,6 +1271,7 @@ static int save_write_cb(void *user, int slot,
     ogs2_atlas_free(&_atlas);
     free(_rgba);
     [_pakData release];
+    [_looseData release];
     [_docsDir release];
     [_bundleGameDir release];
     [_flashMessage release];

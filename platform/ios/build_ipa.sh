@@ -8,6 +8,7 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 MIN=${MIN_IOS:-7.0}
 APP=build/ios/Payload/OpenGsWin.app
 rm -rf build/ios
+rm -f build/OpenGsWin.ipa
 mkdir -p "$APP"
 # stb_vorbis.c 由 audio.c 直接 include，不要单独编（会重复符号）
 ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
@@ -24,12 +25,15 @@ ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
 cp platform/ios/Info.plist "$APP/Info.plist"
 # 版本号注入 commit，真机可核对装的是哪一版
 REV=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $REV" "$APP/Info.plist" 2>/dev/null || true
+BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :OGSBuildHash string $REV" "$APP/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :OGSBuildHash $REV" "$APP/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :MinimumOSVersion $MIN" "$APP/Info.plist"
 if [ -n "${BUNDLE_GAME_DIR:-}" ]; then
   mkdir -p "$APP/game"
   cp -R "$BUNDLE_GAME_DIR"/. "$APP/game/"
   echo "bundled game data from $BUNDLE_GAME_DIR (local build only)"
 fi
-codesign -f -s - "$APP" || true
+codesign -f -s - "$APP"
 (cd build/ios && zip -qr ../OpenGsWin.ipa Payload)
 echo "build/OpenGsWin.ipa"
