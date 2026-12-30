@@ -2362,12 +2362,12 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
     }
     for (i = 0; i < 5; i++) { /* 五开关按侧设值：点左=1 点右=0 */
         if (in_rect(x, y, 392, switch_y[i], 50, 20)) {
-            s->switches[i] = 1;
+            s->switches[i] = i == 0 ? 0 : 1;
             play_ui_se(eng, "SSE003");
             return;
         }
         if (in_rect(x, y, 515, switch_y[i], 50, 20)) {
-            s->switches[i] = 0;
+            s->switches[i] = i == 0 ? 1 : 0;
             play_ui_se(eng, "SSE003");
             return;
         }
@@ -3075,7 +3075,7 @@ static void draw_title_a(ogs2_engine *eng)
         memset(&info, 0, sizeof(info));
         info.chapter = -1;
         /* 槽号十位恒画：01-09 补零，100 三位 */
-        draw_title_number(eng, col ? 420 : 107, 159 + 34 * row,
+        draw_title_number(eng, col ? 412 : 99, 159 + 34 * row,
                           slot + 1, slot + 1 >= 100 ? 3 : 2,
                           30, 13, 20, 13);
         if (!eng->save_info_cb ||
@@ -3083,11 +3083,11 @@ static void draw_title_a(ogs2_engine *eng)
             continue;
         if (eng->has_title_strip && info.chapter >= 0 && info.chapter < 28)
             ogs2_fb_blit_rect(&eng->fb, &eng->title_strip,
-                              col ? 464 : 151, 158 + 34 * row,
+                              col ? 456 : 143, 158 + 34 * row,
                               chapter_xy[info.chapter][0],
                               chapter_xy[info.chapter][1], 116, 26, 1);
         {
-            int bx = col ? 588 : 272, by = 160 + 34 * row;
+            int bx = col ? 580 : 264, by = 160 + 34 * row;
             int fields[5];
             static const int offs[5] = {0, 25, 50, 74, 99};
             int f;
@@ -3137,7 +3137,7 @@ static void draw_title_a(ogs2_engine *eng)
                           600, 0, 368, 196, 1);
         /* 确认文字条：存档源y219，读档源y222 */
         ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 316, 214,
-                          600, eng->title_save_mode ? 219 : 222, 185, 23, 1);
+                          600, eng->title_save_mode ? 196 : 222, 185, 23, 1);
         ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 316, 290,
                           600, eng->title_hover == 101 ? 330 : 306,
                           60, 27, 1);
@@ -3220,14 +3220,12 @@ static void draw_title_b(ogs2_engine *eng)
         索引1-4:       值1 左选中100/右普通150悬停200；值0 右选中250/左普通0悬停50 */
         int y = switch_y[i], sy = switch_src_y[i];
         int sel_left, sel_right, norm_left, hov_left, norm_right, hov_right;
-        if (i == 0) {
-            sel_left = 250; norm_right = 0;   hov_right = 50;
-            sel_right = 100; norm_left = 150; hov_left = 200;
+        if (0) {
         } else {
             sel_left = 100; norm_right = 150; hov_right = 200;
             sel_right = 250; norm_left = 0;   hov_left = 50;
         }
-        if (s->switches[i]) {
+        if (s->switches[i] ^ (i == 0)) { /* 索引0字节16极性相反 */
             ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 392, y,
                               sel_left, sy, 50, 20, 1);
             ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 515, y,
