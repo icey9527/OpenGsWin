@@ -652,6 +652,85 @@ int main(int argc, char **argv)
         ogs_backend_free(be4);
     }
 
+
+    { /* 二次路径：attach 二次全复位、vm_start 清 sel/scene/entry/
+         steps、TITLE_OPT 严格、WIN_CLR 清消息、读空档不推进 */
+        static uint8_t scw4[8192], pak4[16384];
+        size_t scw4_len, pak4_len;
+        scw_builder b;
+        ogs_backend *be5;
+        ogs5_backend_state st;
+        memset(&b, 0, sizeof(b));
+        sb_begin(&b, 0x022A, 0); sb_int(&b, 99); sb_end(&b); /* TITLE_OPT 严格 */
+        sb_begin(&b, 0x01F2, 0); sb_int(&b, 64); sb_int(&b, 20); sb_end(&b);
+        sb_begin(&b, 0x01F5, 0); sb_int(&b, 0); sb_int(&b, 1);
+        sb_lblarg(&b, "OK"); sb_end(&b);
+        sb_begin(&b, 0x01F9, 0);
+        sb_int(&b, 0); sb_int(&b, 100); sb_int(&b, 100); sb_int(&b, 120);
+        sb_int(&b, 40); sb_int(&b, 0); sb_int(&b, 0); sb_int(&b, 120);
+        sb_int(&b, 0); sb_end(&b);
+        sb_begin(&b, 0x0202, 0);
+        sb_int(&b, 1); sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
+        sb_label(&b, "OK");
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 7);
+        sb_strarg(&b, "after-menu"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01AF, 0); sb_end(&b); /* WIN_CLR */
+        sb_begin(&b, 0x00D8, 0); sb_int(&b, 9); sb_end(&b); /* 空档 */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 8);
+        sb_strarg(&b, "fin5"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x0009, 0); sb_end(&b);
+        scw4_len = sb_build(&b, scw4);
+        pak4_len = build_pak(pak4, scw4, scw4_len);
+        be5 = ogs_backend_new(&ogs_gswin5_ops);
+        CHECK(be5 != NULL);
+        ogs5_backend_get_state(be5->impl, &st);
+        CHECK(st.sel_hover == -1);
+        CHECK(ogs5_backend_attach(be5->impl, pak4, pak4_len, "entry") ==
+              OGS2_OK);
+        be5->ops->update(be5->impl, 16);
+        ogs5_backend_get_state(be5->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MENU && st.menu_buttons == 1);
+        /* 二次 attach：菜单/事件/消息全清，重新进入 */
+        CHECK(ogs5_backend_attach(be5->impl, pak4, pak4_len, "entry") ==
+              OGS2_OK);
+        ogs5_backend_get_state(be5->impl, &st);
+        CHECK(st.menu_buttons == 0 && st.events == 0 &&
+              st.sel_hover == -1 && st.msg_id == -1 &&
+              st.last_save_slot == -1);
+        be5->ops->update(be5->impl, 16);
+        ogs5_backend_get_state(be5->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MENU && st.menu_buttons == 1);
+        be5->ops->tap(be5->impl, 160, 120);
+        be5->ops->update(be5->impl, 16);
+        ogs5_backend_get_state(be5->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 7);
+        be5->ops->tap(be5->impl, 400, 300);
+        be5->ops->tap(be5->impl, 400, 300);
+        be5->ops->update(be5->impl, 16);
+        ogs5_backend_get_state(be5->impl, &st);
+        /* WIN_CLR 后空档读失败不推进到别处，正常到 fin5 */
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 8);
+        CHECK(strcmp(st.msg_text, "fin5") == 0);
+        ogs_backend_free(be5);
+    }
+    { /* vm_start 清 sel/scene/entry/steps（二次启动） */
+        ogs5_pak pak5;
+        ogs5_vm vm5;
+        CHECK(ogs5_pak_open(pakbuf, pak_len, &pak5) == OGS2_OK);
+        CHECK(ogs5_vm_init(&vm5, &pak5) == OGS2_OK);
+        CHECK(ogs5_vm_start(&vm5, "entry") == OGS2_OK);
+        vm5.sel_active = 1; vm5.sel_count = 3; vm5.sel_waiting = 1;
+        strcpy(vm5.scene, "OldScene");
+        strcpy(vm5.entry, "OldEntry");
+        vm5.steps = 12345;
+        CHECK(ogs5_vm_start(&vm5, "entry") == OGS2_OK);
+        CHECK(vm5.sel_active == 0 && vm5.sel_count == 0 &&
+              vm5.sel_waiting == 0 && vm5.scene[0] == 0 &&
+              vm5.entry[0] == 0 && vm5.steps == 0);
+        ogs5_vm_free(&vm5);
+        ogs5_pak_close(&pak5);
+    }
+
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
         FILE *f = fopen(argv[1], "rb");
         uint8_t *data;

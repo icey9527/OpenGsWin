@@ -1254,11 +1254,31 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             break;
         }
         if (instr.opcode == 137) {
+            /* 跳 TITLE 清帧栈/GOSUB：嵌套 CALL 帧全部折叠为单帧，
+               RET 不得回到旧脚本。 */
+            if (name_len == 5 && memcmp(name, "TITLE", 5) == 0 &&
+                vm->frame_count > 1) {
+                vm->frame_count = 1;
+                frame = &vm->frames[0];
+            }
             frame->scw = target;
             frame->ip = 0;
             frame_set_name(frame, name, name_len);
             frame->if_count = 0;
             frame->gosub_valid = 0;
+            frame->gosub_ip = 0;
+            clear_choices(vm);
+            vm->collecting = 0;
+        } else if (name_len == 5 && memcmp(name, "TITLE", 5) == 0) {
+            /* CALL_SCR TITLE 同样不保留调用者帧 */
+            vm->frame_count = 1;
+            frame = &vm->frames[0];
+            frame->scw = target;
+            frame->ip = 0;
+            frame_set_name(frame, name, name_len);
+            frame->if_count = 0;
+            frame->gosub_valid = 0;
+            frame->gosub_ip = 0;
             clear_choices(vm);
             vm->collecting = 0;
         } else {

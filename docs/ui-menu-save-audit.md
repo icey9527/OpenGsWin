@@ -124,3 +124,29 @@
   @(685,40) 且无深蓝底。
 - tests/gswin5_test.c：SysEnv 默认关键值/往返/项数不符默认/截断；
   SysMsgFlag 多记录/bitset 拼接/空 bitset/截断/坏 magic。
+
+## 漏清零整合修复（2026-12-31，refactor/arch-common）
+
+已修（二次路径断言在 tests/engine_test.c test_secondary_paths）：
+- A1 读 System 后 G51-55 写本地时间（月/日/时/分/星期，周日=0）；
+  A2 无 System 文件冷启动 G60=1，有文件取文件值。
+- B1/C2 回标题/读档 cfg 字节13/15=0；G50 条件镜像清：冷启动
+  （skip 未开）不误清 bits0-3/12-15，skip 开时清该组，高速
+  （mode2）另清 bits4-7。
+- B3/C3 btn_enabled 回标题确认路径/读档清 0；B4 跳 TITLE
+  （JUMP_SCR/CALL_SCR）折叠帧栈并清 GOSUB/IF/选择；B5
+  timer_base 随 reset_run/读档重置；C1 读档 G500=0；C4 TITLE
+  帧存档读档清 backlog；D1 switches[0] 默认 0（cfg 字节16
+  默认 1、极性相反）。
+- 系统画面互切：open_title_a/b/confirm 互清 slider_drag/
+  title_confirm_slot/stay/staged；确认「否」重新进入上一画面
+  重置暂存；SYSG400 入口清脚本 chip，BOOK_SEL 不清 chip_count；
+  MENU_FREE 清 cursor/hover/prev，MENU_INIT/选中保留 hover；
+  backlog 进出清 drag；载图失败不写 has 标志/thumb（临时图
+  提交）；reset_run/clear_blocking 清 drag/sysg/book/choice/
+  menu_flags/exit_requested/waiting_voice。
+- 对话框透明（fix/winframe-transparent 93d20db）：SYSG001 无
+  alpha 平面色键透出，像素回归 test_window_frame。
+
+未确证、未动（不乱改）：A3、A4、A5、C5、C6 五项漏清零嫌疑
+尚无汇编/伪 C 或真包证据确证语义，待确证后再修。

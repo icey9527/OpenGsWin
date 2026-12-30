@@ -70,7 +70,7 @@ SE 通道 31 为 UI、SND_FADE 目标衰减量、SYS_SET/CFG_VAL 的
 config<->var4 搬运、TITLE_OPT/SAVE_DRAW/LOAD_UI 压栈系统脚本。
 图层 0..1023、800x600 RGB565、脏帧跳过渲染；菜单/选择肢/消息窗
 tap 命中，hover 悬停源矩形+TITLE_SE，cancel 走 MENU_CANCEL 标签。
-存读：进程内快照（调用栈脚本+ip、var2/var4、场景、BG 名）保证
+存读：进程内快照（调用栈脚本+ip、var4/str40/if/sel/entry、场景、BG 名；var2 不回滚）保证
 无壳层回调也可存/读，回调 ogs5_save_cb 供壳层落盘。
 回归：合成脚本（IF/ELIF/ELSE、菜单禁用按钮、选择肢、存读重放）
 + 真实 SCR 包自动游玩 SysEntry->logo->SysTitle(5 按钮) START->
@@ -221,3 +221,23 @@ SE_WAIT_ALL 等待范围、STAFF 滚动（脚本 BG+WAIT 驱动，本身只等�
 - 140 个未用 opcode 未命名未实现；渲染/音频/菜单类 opcode 由
   后端事件接线（见上表），非 VM 内部实现。
 - 未验：原版 PC 实测、真机、除零复合赋值细节、随机赋值 0x00CA。
+
+## 二次路径复位整合（2026-12-31，refactor/arch-common）
+
+已修（断言在 tests/gswin5_test.c 二次路径段）：
+- sel_hover/wait_chan 初值 -1；vm_start 清 sel/scene/entry/steps。
+- attach 二次全复位：先校验新包与入口（失败不毁旧状态），保留
+  var2/str20/config/res 包/atlas/encoding/save_cb，清 layers/
+  btns/audio/snaps/wait/menu/msg/ui/root/cfg_opt 等。
+- ENTRY_SCR/RET_RESET/回标题（SysTitle 边沿）后端 reset_all
+  对应 FUN_00418c67：var4 仅清下标 90/93/107/108/109，不清
+  var2/str20/config。
+- 读档快照补 str40/if 栈/sel/entry，读档清图层/菜单/音频，
+  var2 不回滚，校验失败不推进不改状态；cfg_opt 为脚本守卫
+  变量，读档不清（reset_all 才清）。
+- TITLE_OPT arg 严格（1=SysLoadMode、2=SysConfigMode、其余
+  无动作）；WIN_CLR 清消息与对话框层，RESET_CLR/LOAD_CLR
+  清全部图层/按钮/菜单/消息，WARP_CLR 隐藏 588-590 并清消息。
+
+未做（不冒充）：系统画面独立脚本上下文、CFG_SET 临时档
+（临时配置档与正式档分离）等大项尚未实现，待后续轮次。

@@ -389,8 +389,12 @@ static void test_system_read(void)
     CHECK(ogs2_engine_system_save(e, NULL, 0, &need) == OGS2_OK);
     sys2 = (uint8_t *)malloc(need);
     CHECK(ogs2_engine_system_save(e, sys2, need, &written) == OGS2_OK);
-    CHECK(written == need &&
-          memcmp(sys2, sys, 900 + sizeof(extra)) == 0);
+    CHECK(written == need);
+    /* 头+extra 一致，唯 0x338 G 段长随读入清 G70..79 与
+       写 G51-55 本地时间后的压缩长度变化（下另行断言）。 */
+    CHECK(memcmp(sys2, sys, 0x338) == 0);
+    CHECK(memcmp(sys2 + 0x33C, sys + 0x33C,
+                 900 + sizeof(extra) - 0x33C) == 0);
     CHECK(sys2[0x10 + 40] == 0x5A && sys2[0x10 + 200] == 0xA5);
     CHECK((int32_t)rd32(sys2 + 0x10 + 272) == 777);
     CHECK((int32_t)rd32(sys2 + 0x10 + 408) == 3);

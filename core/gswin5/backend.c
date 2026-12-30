@@ -53,8 +53,15 @@ typedef struct {
     int depth;
     char script[OGS5_CALL_MAX][65];
     uint32_t ip[OGS5_CALL_MAX];
-    int32_t *var2, *var4;
+    int32_t *var4;          /* var2 不回滚（系统标志保留现值） */
+    char *str40;            /* kind0x40 字符串 500x512 */
+    int if_stack[32];
+    int if_depth;
+    int sel_active, sel_count, sel_waiting;
+    char sel_text[OGS5_SEL_MAX][128];
+    char sel_label[OGS5_SEL_MAX][128];
     char scene[128];
+    char entry[65];
     char bg_name[65];
 } snap5;
 
@@ -102,6 +109,7 @@ typedef struct {
     ogs5_save_cb save_cb;
     void *save_user;
     char bg_name[65];
+    int in_sys_title;       /* 回标题 reset_all 边沿检测 */
 } impl5;
 
 
@@ -247,6 +255,59 @@ static btn5 *btn_get(impl5 *im, int id, int create)
     return NULL;
 }
 
+/* FUN_00418c67 reset_all 对应：清 layers/btns/audio/wait/menu/msg/
+   ui/root/cfg_opt/staff，var4 只清指定下标 90/93/107/108/109，
+   不清 var2/str20/config/res 包。clear_snaps 时连快照一并清
+   （attach 二次全复位）；读档/回标题保留快照。 */
+static void reset_var4_418c67(impl5 *im)
+{
+    static const int idx[] = {90, 93, 107, 108, 109};
+    size_t i;
+    if (!im->vm_ready && !im->vm.str20)
+        return;
+    for (i = 0; i < sizeof(idx) / sizeof(idx[0]); i++)
+        im->vm.var4[idx[i]] = 0;
+}
+static void reset_backend_state(impl5 *im, int clear_snaps)
+{
+    int i;
+    for (i = 0; i < LAYER_MAX; i++) {
+        if (im->layers[i].has_img)
+            ogs2_image_free(&im->layers[i].img);
+        memset(&im->layers[i], 0, sizeof(layer5));
+        im->layers[i].alpha = 256;
+        im->layers[i].solid = -1;
+        im->layers[i].param[11] = 32768;
+    }
+    memset(im->btns, 0, sizeof(im->btns));
+    if (im->audio)
+        ogs2_audio_stop_all(im->audio);
+    if (clear_snaps) {
+        for (i = 0; i < SNAP_MAX; i++) {
+            free(im->snaps[i].var4);
+            free(im->snaps[i].str40);
+            memset(&im->snaps[i], 0, sizeof(snap5));
+        }
+    }
+    im->menu_chip_layer = -1;
+    im->menu_base = 0; im->menu_z = 0;
+    im->menu_hover = -1; im->sel_hover = -1;
+    im->menu_scroll = 0; im->menu_visible = 0;
+    im->menu_cancel[0] = 0; im->title_se[0] = 0;
+    im->wait_kind = OGS5_WAIT_NONE;
+    im->wait_ms = 0; im->wait_chan = -1;
+    ogs2_textbox_clear(&im->box);
+    im->msg_buf[0] = 0; im->msg_id = -1;
+    im->win_visible = 1; im->ui_hidden = 0;
+    im->cfg_opt[0] = im->cfg_opt[1] = 0;
+    im->root_flag = 0;
+    im->staff_exit[0] = im->staff_exit[1] = 0;
+    im->staff_label[0] = 0;
+    im->bg_name[0] = 0;
+    im->in_sys_title = 0;
+    im->dirty = 1;
+}
+
 static void snapshot_save(impl5 *im, int slot)
 {
     snap5 *sn;
@@ -254,21 +315,30 @@ static void snapshot_save(impl5 *im, int slot)
     if (slot < 0 || slot >= SNAP_MAX || !im->vm_ready)
         return;
     sn = &im->snaps[slot];
-    if (!sn->var2)
-        sn->var2 = (int32_t *)malloc(sizeof(im->vm.var2));
     if (!sn->var4)
         sn->var4 = (int32_t *)malloc(sizeof(im->vm.var4));
-    if (!sn->var2 || !sn->var4)
+    if (!sn->str40)
+        sn->str40 = (char *)malloc((size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    if (!sn->var4 || !sn->str40)
         return;
-    memcpy(sn->var2, im->vm.var2, sizeof(im->vm.var2));
     memcpy(sn->var4, im->vm.var4, sizeof(im->vm.var4));
+    memcpy(sn->str40, im->vm.str40,
+           (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
     sn->depth = im->vm.depth;
     for (i = 0; i < im->vm.depth && i < OGS5_CALL_MAX; i++) {
         strncpy(sn->script[i], im->vm.frames[i].script, 64);
         sn->script[i][64] = 0;
         sn->ip[i] = im->vm.frames[i].ip;
     }
+    memcpy(sn->if_stack, im->vm.if_stack, sizeof(sn->if_stack));
+    sn->if_depth = im->vm.if_depth;
+    sn->sel_active = im->vm.sel_active;
+    sn->sel_count = im->vm.sel_count;
+    sn->sel_waiting = im->vm.sel_waiting;
+    memcpy(sn->sel_text, im->vm.sel_text, sizeof(sn->sel_text));
+    memcpy(sn->sel_label, im->vm.sel_label, sizeof(sn->sel_label));
     memcpy(sn->scene, im->vm.scene, sizeof(sn->scene));
+    memcpy(sn->entry, im->vm.entry, sizeof(sn->entry));
     memcpy(sn->bg_name, im->bg_name, sizeof(sn->bg_name));
     sn->used = 1;
 }
@@ -280,19 +350,46 @@ static int snapshot_load(impl5 *im, int slot)
     if (slot < 0 || slot >= SNAP_MAX)
         return 0;
     sn = &im->snaps[slot];
-    if (!sn->used || sn->depth == 0)
+    if (!sn->used || sn->depth == 0 || sn->depth > OGS5_CALL_MAX ||
+        !sn->var4 || !sn->str40)
         return 0;
+    /* 先全校验脚本存在，失败不推进、不改当前状态 */
+    for (i = 0; i < sn->depth; i++) {
+        ogs5_pak_entry entry;
+        if (!sn->script[i][0] ||
+            ogs5_pak_find(&im->pak, sn->script[i], &entry) != OGS2_OK)
+            return 0;
+    }
+    /* 图层/菜单/音频清理（保留快照本身），var2 不回滚；
+       cfg_opt 是脚本守卫变量，读档不清（reset_all 才清）。 */
+    {
+        int keep_cfg_opt[2] = {im->cfg_opt[0], im->cfg_opt[1]};
+        reset_backend_state(im, 0);
+        im->cfg_opt[0] = keep_cfg_opt[0];
+        im->cfg_opt[1] = keep_cfg_opt[1];
+    }
     if (ogs5_vm_start(&im->vm, sn->script[0]) != OGS2_OK)
         return 0;
     for (i = 1; i < sn->depth; i++)
         if (ogs5_vm_push_script(&im->vm, sn->script[i]) != OGS2_OK)
-            break;
+            return 0;
     for (i = 0; i < im->vm.depth && i < sn->depth; i++)
         im->vm.frames[i].ip =
             sn->ip[i] < im->vm.frames[i].scw.inst_count ? sn->ip[i] : 0;
-    memcpy(im->vm.var2, sn->var2, sizeof(im->vm.var2));
     memcpy(im->vm.var4, sn->var4, sizeof(im->vm.var4));
+    memcpy(im->vm.str40, sn->str40,
+           (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    memcpy(im->vm.if_stack, sn->if_stack, sizeof(im->vm.if_stack));
+    im->vm.if_depth = sn->if_depth;
+    im->vm.sel_active = sn->sel_active;
+    im->vm.sel_count = sn->sel_count;
+    im->vm.sel_waiting = sn->sel_waiting;
+    memcpy(im->vm.sel_text, sn->sel_text, sizeof(im->vm.sel_text));
+    memcpy(im->vm.sel_label, sn->sel_label, sizeof(im->vm.sel_label));
     strncpy(im->vm.scene, sn->scene, sizeof(im->vm.scene) - 1);
+    im->vm.scene[sizeof(im->vm.scene) - 1] = 0;
+    strncpy(im->vm.entry, sn->entry, sizeof(im->vm.entry) - 1);
+    im->vm.entry[sizeof(im->vm.entry) - 1] = 0;
     if (sn->bg_name[0]) {
         layer5 *bg = layer_get(im, 591);
         layer_load_image(im, bg, sn->bg_name);
@@ -300,8 +397,11 @@ static int snapshot_load(impl5 *im, int slot)
         bg->param[11] = 90000;
         strncpy(im->bg_name, sn->bg_name, sizeof(im->bg_name) - 1);
     }
-    im->wait_kind = OGS5_WAIT_NONE;
+    im->wait_kind = sn->sel_waiting ? OGS5_WAIT_SEL : OGS5_WAIT_NONE;
+    im->sel_hover = -1;
+    im->wait_chan = -1;
     im->box.visible = 0;
+    im->dirty = 1;
     return 1;
 }
 
@@ -386,9 +486,11 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         if (a1 >= 0 && a1 < OGS5_VAR_COUNT)
             im->vm.var4[a1] = im->cfg_opt[clampi(a0, 0, 1)];
         break;
-    case 0x022A: /* TITLE_OPT 1=读档 2=配置：压栈系统脚本 */
-        ogs5_vm_push_script(&im->vm, a0 == 1 ? "SysLoadMode" :
-                                     a0 == 2 ? "SysConfigMode" : "SysTitle");
+    case 0x022A: /* TITLE_OPT arg 严格：1=读档 2=配置，其余无动作 */
+        if (a0 == 1)
+            ogs5_vm_push_script(&im->vm, "SysLoadMode");
+        else if (a0 == 2)
+            ogs5_vm_push_script(&im->vm, "SysConfigMode");
         break;
 
     /* ---- 精灵/图层 ---- */
@@ -618,9 +720,13 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             play_sound(im, OGS2_AUDIO_VOICE, 0, arg_s(ev, 2), 0, 0, 0);
         im->wait_kind = OGS5_WAIT_MSG;
         return 1;
-    case 0x01AF: /* WIN_CLR */
-        im->box.visible = 0;
+    case 0x01AF: /* WIN_CLR：清消息 + 对话框层 */
+        ogs2_textbox_clear(&im->box);
         im->msg_buf[0] = 0;
+        im->msg_id = -1;
+        l = layer_get(im, 624);
+        if (l)
+            l->visible = 0;
         break;
     case 0x01B0: /* WIN_MODE 0,show */
         im->win_visible = a1 != 0;
@@ -628,20 +734,27 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             im->box.visible = 0;
         break;
     case 0x01B2: /* RESET_CLR */
-    case 0x01B3: /* LOAD_CLR */
-    case 0x01B5: /* WARP_CLR：清 UI/转场层 */
+    case 0x01B3: /* LOAD_CLR：清全部图层/菜单/消息 */
+    case 0x01B5: /* WARP_CLR：清转场层+消息 */
         {
             int i;
-            for (i = 588; i <= 591; i++) {
-                l = layer_get(im, i);
-                if (l && ev->opcode != 0x01B5)
-                    l->visible = 0;
-            }
             if (ev->opcode == 0x01B5) {
-                l = layer_get(im, 590);
-                if (l) l->visible = 0;
+                for (i = 588; i <= 590; i++) {
+                    l = layer_get(im, i);
+                    if (l) l->visible = 0;
+                }
+            } else {
+                for (i = 0; i < LAYER_MAX; i++)
+                    im->layers[i].visible = 0;
+                memset(im->btns, 0, sizeof(im->btns));
+                im->menu_visible = 0;
+                im->menu_hover = -1;
+                im->sel_hover = -1;
+                im->bg_name[0] = 0;
             }
-            im->box.visible = 0;
+            ogs2_textbox_clear(&im->box);
+            im->msg_buf[0] = 0;
+            im->msg_id = -1;
         }
         break;
 
@@ -985,6 +1098,8 @@ static void *create(void)
     im->msg_id = -1;
     im->last_save_slot = -1;
     im->menu_hover = -1;
+    im->sel_hover = -1;
+    im->wait_chan = -1;
     im->menu_chip_layer = -1;
     im->win_visible = 1;
     im->dirty = 1;
@@ -1012,8 +1127,8 @@ static void destroy(void *p)
         if (im->layers[i].has_img)
             ogs2_image_free(&im->layers[i].img);
     for (i = 0; i < SNAP_MAX; i++) {
-        free(im->snaps[i].var2);
         free(im->snaps[i].var4);
+        free(im->snaps[i].str40);
     }
     ogs2_audio_free(im->audio);
     free(im->layers);
@@ -1091,8 +1206,19 @@ static void update(void *p, uint32_t dt_ms)
     if (im->wait_kind == OGS5_WAIT_NONE && !im->vm.done) {
         for (i = 0; i < 512 && !im->vm.done; i++) {
             ogs5_event ev;
+            int to_title;
             if (ogs5_vm_step(&im->vm, &ev) != OGS2_OK || ev.opcode == 0)
                 break;
+            /* ENTRY/RET_RESET/回标题(SysTitle 边沿)：reset_all
+               (418c67) 后再处理本事件，新画面不带旧层/菜单/音频 */
+            to_title = strcmp(ev.script, "SysTitle") == 0 &&
+                       !im->in_sys_title;
+            if (im->vm.reset_pending || to_title) {
+                im->vm.reset_pending = 0;
+                reset_backend_state(im, 0);
+                reset_var4_418c67(im);
+            }
+            im->in_sys_title = strcmp(ev.script, "SysTitle") == 0;
             if (handle_event(im, &ev))
                 break;
         }
@@ -1307,10 +1433,34 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
                              size_t pak_size, const char *entry_script)
 {
     impl5 *im = (impl5 *)impl;
+    ogs5_pak new_pak;
+    ogs5_pak_entry entry;
     ogs2_err err;
+    int32_t *keep_var2 = NULL;
+    char *keep_str20 = NULL;
     if (!im || !pak_data || !entry_script)
         return OGS2_ERR_INVAL;
+    /* 先校验新包+入口，失败不毁旧状态、不推进 */
+    memset(&new_pak, 0, sizeof(new_pak));
+    err = ogs5_pak_open(pak_data, pak_size, &new_pak);
+    if (err != OGS2_OK)
+        return err;
+    if (ogs5_pak_find(&new_pak, entry_script, &entry) != OGS2_OK) {
+        ogs5_pak_close(&new_pak);
+        return OGS2_ERR_RANGE;
+    }
+    /* 二次 attach 全复位，保留 var2/str20/config/res 包/atlas/
+       encoding/save_cb；layers/btns/audio/snaps/wait/menu/msg/
+       ui/root/cfg_opt 等全清（reset_backend_state+clear_snaps）。 */
     if (im->vm_ready) {
+        keep_var2 = (int32_t *)malloc(sizeof(im->vm.var2));
+        keep_str20 = (char *)malloc((size_t)OGS5_STR_COUNT *
+                                     OGS5_STR_SIZE);
+        if (keep_var2)
+            memcpy(keep_var2, im->vm.var2, sizeof(im->vm.var2));
+        if (keep_str20 && im->vm.str20)
+            memcpy(keep_str20, im->vm.str20,
+                   (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
         ogs5_vm_free(&im->vm);
         im->vm_ready = 0;
     }
@@ -1318,18 +1468,31 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
         ogs5_pak_close(&im->pak);
         im->pak_open = 0;
     }
-    err = ogs5_pak_open(pak_data, pak_size, &im->pak);
-    if (err != OGS2_OK)
-        return err;
+    im->pak = new_pak;
     im->pak_open = 1;
     err = ogs5_vm_init(&im->vm, &im->pak);
-    if (err != OGS2_OK)
+    if (err != OGS2_OK) {
+        free(keep_var2);
+        free(keep_str20);
         return err;
+    }
+    if (keep_var2)
+        memcpy(im->vm.var2, keep_var2, sizeof(im->vm.var2));
+    if (keep_str20 && im->vm.str20)
+        memcpy(im->vm.str20, keep_str20,
+               (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    free(keep_var2);
+    free(keep_str20);
+    reset_backend_state(im, 1);
+    im->events = 0; im->missing_res = 0; im->unknown_ops = 0;
+    im->last_save_slot = -1;
     err = ogs5_vm_start(&im->vm, entry_script);
     if (err != OGS2_OK)
         return err;
     im->vm_ready = 1;
     im->wait_kind = OGS5_WAIT_NONE;
+    im->sel_hover = -1;
+    im->wait_chan = -1;
     render(im);
     return OGS2_OK;
 }

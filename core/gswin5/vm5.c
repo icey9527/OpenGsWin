@@ -345,6 +345,11 @@ ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script)
     vm->depth = 0;
     vm->done = 0;
     vm->sel_waiting = 0;
+    vm->sel_active = 0;
+    vm->sel_count = 0;
+    vm->scene[0] = 0;
+    vm->entry[0] = 0;
+    vm->steps = 0;
     vm->if_depth = 0;
     err = load_frame(vm, 0, entry_script);
     if (err == OGS2_OK)
@@ -519,6 +524,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
             vm->sel_active = 0;
             vm->sel_waiting = 0;
             vm->sel_count = 0;
+            vm->reset_pending = 1; /* 后端 reset_all (418c67) */
         }
         err = load_frame(vm, 0, ev->args[0].s);
         if (err != OGS2_OK)
@@ -536,7 +542,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         return ogs5_vm_step(vm, ev);
     case 0x01C7: /* RET_MAIN：回根帧继续（真包 Main->SysReset->RET_MAIN
                      回 Main 下一条确证；伪 C 清深度后由根上下文恢复） */
-    case 0x01C8: /* RET_RESET：系统复位近似同上（细节未确证） */
+    case 0x01C8: /* RET_RESET：清栈 + 后端 reset_all (418c67) */
         if (vm->depth > 1) {
             int i;
             for (i = 1; i < vm->depth; i++)
@@ -545,6 +551,10 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         }
         vm->if_depth = 0;
         vm->sel_waiting = 0;
+        vm->sel_active = 0;
+        vm->sel_count = 0;
+        if (inst.opcode == 0x01C8)
+            vm->reset_pending = 1;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
     case 0x01CC: /* SEL_START */

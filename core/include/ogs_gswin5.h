@@ -317,6 +317,7 @@ typedef struct ogs5_vm {
     int if_stack[32];          /* IF 分支已执行标志栈（原版上限31） */
     int if_depth;
     uint64_t missing_scripts;  /* GOTO_LBL/CALL_SCR 目标缺失次数（容忍跳过） */
+    int reset_pending;         /* ENTRY/RET_RESET 后后端 reset_all 待执行 */
 } ogs5_vm;
 
 ogs2_err ogs5_vm_init(ogs5_vm *vm, const ogs5_pak *pak);

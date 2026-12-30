@@ -36,7 +36,7 @@ void ogs2_settings_default(ogs2_settings *settings)
     settings->text_speed_level = 2; /* 组B 文字速度 tick=1 => 40ms/字 */
     settings->text_shadow = 1;      /* config 字节9 */
     settings->fullscreen = 1;
-    settings->switches[0] = 1;
+    settings->switches[0] = 0; /* config 字节16 默认1、极性相反 */
     settings->switches[1] = 1;
     settings->switches[2] = 1;
     settings->switches[3] = 1;
