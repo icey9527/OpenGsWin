@@ -2532,9 +2532,13 @@ static void book_glow_gen(ogs2_engine *eng)
     eng->book_glow.width = 400;
     eng->book_glow.height = 400;
     eng->book_glow.has_alpha = 1;
-    eng->book_glow.px = (uint16_t *)calloc(400u * 400u, sizeof(uint16_t));
-    eng->book_glow.alpha = (uint8_t *)calloc(400u * 400u, 1);
-    if (!eng->book_glow.px || !eng->book_glow.alpha) {
+    /* px+alpha 单块分配，ogs2_image_free 只释放 px */
+    eng->book_glow.px = (uint16_t *)calloc(400u * 400u,
+                                           sizeof(uint16_t) + 1);
+    if (eng->book_glow.px)
+        eng->book_glow.alpha =
+            (uint8_t *)(eng->book_glow.px + 400u * 400u);
+    if (!eng->book_glow.px) {
         ogs2_image_free(&eng->book_glow);
         return;
     }
