@@ -24,7 +24,8 @@ CORE_SRCS = core/src/version.c \
             core/gswin5/scw5.c \
             core/gswin5/img5.c \
             core/gswin5/opcodes.c \
-            core/gswin5/vm5.c
+            core/gswin5/vm5.c \
+            core/gswin5/save5.c
 CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
 
 all: libopengswin2.a

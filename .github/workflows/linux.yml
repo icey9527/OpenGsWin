@@ -38,7 +38,7 @@ jobs:
           set -eu
           CORE="core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c core/src/pak/inflate.c \
                 core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \
-                core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c core/common/backend.c core/common/launcher.c core/gswin2/backend.c core/gswin5/backend.c core/gswin5/pak5.c core/gswin5/scw5.c core/gswin5/img5.c core/gswin5/opcodes.c core/gswin5/vm5.c"
+                core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c core/common/backend.c core/common/launcher.c core/gswin2/backend.c core/gswin5/backend.c core/gswin5/pak5.c core/gswin5/scw5.c core/gswin5/img5.c core/gswin5/opcodes.c core/gswin5/vm5.c core/gswin5/save5.c"
           mkdir -p build/pm/SDL2
           cp /usr/include/x86_64-linux-gnu/SDL2/_real_SDL_config.h build/pm/SDL2/
           sed -i '/SDL_CPU_X86\|SDL_MMX\|SDL_SSE\|SDL_3DNOW\|INTRIN/d' build/pm/SDL2/_real_SDL_config.h

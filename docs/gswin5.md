@@ -37,8 +37,21 @@ RET_SCR/RET_MAIN/RET_RESET/SEL_START/SEL_ITEM/SEL_END。
 其余 opcode 以事件抛给壳层，wait 标记 MSG/MSG_V/WAIT/选择/菜单等。
 后端 attach 脚本包+入口脚本后 update 推进、tap 推进等待。
 
+## 存档（core/gswin5/save5.c）
+
+载荷与包/脚本同一经典 LZSS（CGsLZSS FUN_00430bb0/00430e50），
+之后多一层加密 FUN_00430940：`buf[i] ^= (i & 0xFF) & key`，
+key=rand()&0xFF 存头 0x28；读档先同式解密再解压。
+data%03d.sav 头 0x40+段数*4+0x1C0（magic/段数/key/原始长/
+压缩长/段表/标志/时间/GBK 标题），8 段：脚本状态 17412、
+10080、图层 808120、kind4 变量 40000、kind0x40 字符串
+256000、150532、调用栈（可变）、2176。SysFlag.dat 头 0x40
+同式加密压缩；SysEnv.dat/SysMsgFlag.dat 无压缩。
+真实 PC 档验证：8 个 data*.sav + SysFlag.dat 解密解压恰好
+消费全部载荷、输出恰为原始大小，同 key 重压回写与原文件
+逐字节一致。
+
 ## 未做
 
-渲染/音频/菜单事件接线、GsWin5 存档格式（SysEnv/SysFlag/
-SysMsgFlag/data%03d.sav 逆向中）、140 个未用 opcode、
-字符串拼接/比较表达式（本包未用，降级不崩）。
+渲染/音频/菜单事件接线、存档段内容与 VM 状态互转接线、
+140 个未用 opcode、字符串拼接/比较表达式（本包未用，降级不崩）。

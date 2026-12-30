@@ -124,6 +124,45 @@ int ogs5_img_is(const uint8_t *data, size_t size);
 ogs2_err ogs5_img_decode(const uint8_t *data, size_t size, ogs2_image *img);
 
 
+/* ---- 存档（data%03d.sav / SysFlag.dat）----
+   载荷 = 经典 LZSS（同包/脚本）后加密：buf[i] ^= (i&0xFF) & key，
+   key=rand()&0xFF 存头 0x28（FUN_00430940；写 FUN_0040d63c、
+   读 FUN_0040dc11，SysFlag 写 FUN_0040d4e6/读 FUN_0040d380）。
+   data 头 0x40+段数*4+0x1C0：magic "LILITH LocalData"@0、
+   段数@0x20、key@0x28、原始长@0x2C、压缩长@0x30、段大小表@0x40、
+   其后标志/时间/标题（GBK）原样保留回写。段序（FUN_00424719）：
+   脚本状态 17412 / 10080 / 图层 808120 / kind4 变量 40000 /
+   kind0x40 字符串 256000 / 150532 / 调用栈（可变）/ 2176。
+   SysFlag 头 0x40：magic "LILITH SysData"、key@0x28、原始长@0x2C、
+   压缩长@0x30、头长@0x34。SysEnv.dat/SysMsgFlag.dat 无压缩。 */
+#define OGS5_SAVE_MAX_SEG 16
+typedef struct ogs5_save {
+    uint32_t seg_count;
+    uint32_t seg_sizes[OGS5_SAVE_MAX_SEG];
+    uint8_t key;
+    uint8_t *header;     /* 持有，含标题/时间，回写原样保留 */
+    size_t header_len;
+    uint8_t *plain;      /* 解密解压后全部段拼接，持有 */
+    size_t plain_len;
+} ogs5_save;
+
+void ogs5_save_crypt(uint8_t *buf, size_t len, uint8_t key);
+ogs2_err ogs5_save_parse(const uint8_t *data, size_t size, ogs5_save *save);
+const uint8_t *ogs5_save_segment(const ogs5_save *save, uint32_t index,
+                                 size_t *out_len);
+/* 以给定 key 重压加密写回（同 key 与原文件逐字节一致）；
+   out_data 由调用方 free。 */
+ogs2_err ogs5_save_build(const ogs5_save *save, uint8_t key,
+                         uint8_t **out_data, size_t *out_size);
+void ogs5_save_free(ogs5_save *save);
+ogs2_err ogs5_sysflag_parse(const uint8_t *data, size_t size,
+                            uint8_t **out_plain, size_t *out_len,
+                            uint8_t header_out[0x40]);
+ogs2_err ogs5_sysflag_build(const uint8_t header[0x40],
+                            const uint8_t *plain, size_t plain_len,
+                            uint8_t key, uint8_t **out_data,
+                            size_t *out_size);
+
 /* ---- VM ----
    变量（CScVariantAnalyzer 0x44FEE0/0x450150/0x4501A0/0x450200）：
    kind2 / kind4 各 int[10000]，kind0x20 / kind0x40 各字符串[500][512]。

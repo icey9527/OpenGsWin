@@ -112,6 +112,69 @@ int main(int argc, char **argv)
         ogs_backend_free(be);
     }
 
+    { /* 存档：LZSS + XOR 掩码 key，往返逐字节 */
+        ogs5_save sv, sv2;
+        uint8_t *built = NULL, *built2 = NULL;
+        size_t built_len = 0, built2_len = 0, seg_len = 0;
+        const uint8_t *seg;
+        int i;
+        memset(&sv, 0, sizeof(sv));
+        sv.seg_count = 2;
+        sv.seg_sizes[0] = 5000;
+        sv.seg_sizes[1] = 300;
+        sv.plain_len = 5300;
+        sv.plain = (uint8_t *)calloc(1, sv.plain_len);
+        memcpy(sv.plain, "MainRoot", 9);
+        for (i = 0; i < 300; i++)
+            sv.plain[5000 + i] = (uint8_t)(i * 7);
+        sv.header_len = 0x40 + 2 * 4 + 0x1C0;
+        sv.header = (uint8_t *)calloc(1, sv.header_len);
+        memcpy(sv.header, "LILITH LocalData", 17);
+        put32(sv.header + 0x20, 2);
+        put32(sv.header + 0x40, 5000);
+        put32(sv.header + 0x44, 300);
+        CHECK(ogs5_save_build(&sv, 0xA5, &built, &built_len) == OGS2_OK);
+        CHECK(built[0x28] == 0xA5);
+        CHECK(ogs5_save_parse(built, built_len, &sv2) == OGS2_OK);
+        CHECK(sv2.key == 0xA5 && sv2.plain_len == sv.plain_len);
+        CHECK(memcmp(sv2.plain, sv.plain, sv.plain_len) == 0);
+        seg = ogs5_save_segment(&sv2, 1, &seg_len);
+        CHECK(seg && seg_len == 300 && seg[1] == 7);
+        CHECK(ogs5_save_build(&sv2, 0xA5, &built2, &built2_len) == OGS2_OK);
+        CHECK(built2_len == built_len &&
+              memcmp(built2, built, built_len) == 0);
+        built[built_len - 1] ^= 0xFF; /* 篡改载荷应报错或内容不同 */
+        {
+            ogs5_save sv3;
+            if (ogs5_save_parse(built, built_len, &sv3) == OGS2_OK) {
+                CHECK(memcmp(sv3.plain, sv.plain, sv.plain_len) != 0);
+                ogs5_save_free(&sv3);
+            }
+        }
+        free(built);
+        free(built2);
+        ogs5_save_free(&sv);
+        ogs5_save_free(&sv2);
+    }
+    { /* SysFlag 往返 */
+        uint8_t hdr[0x40], hdr2[0x40];
+        uint8_t plain[4000], *built = NULL, *back = NULL;
+        size_t built_len = 0, back_len = 0;
+        int i;
+        memset(hdr, 0, sizeof(hdr));
+        memcpy(hdr, "LILITH SysData", 15);
+        for (i = 0; i < 4000; i++)
+            plain[i] = (uint8_t)(i >> 4);
+        CHECK(ogs5_sysflag_build(hdr, plain, sizeof(plain), 50,
+                                 &built, &built_len) == OGS2_OK);
+        CHECK(ogs5_sysflag_parse(built, built_len, &back, &back_len,
+                                 hdr2) == OGS2_OK);
+        CHECK(back_len == sizeof(plain) &&
+              memcmp(back, plain, sizeof(plain)) == 0);
+        free(built);
+        free(back);
+    }
+
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
         FILE *f = fopen(argv[1], "rb");
         uint8_t *data;
