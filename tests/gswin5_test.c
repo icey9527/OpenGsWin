@@ -78,6 +78,156 @@ static size_t build_pak(uint8_t *out, const uint8_t *scw, size_t scw_len)
     return 0x48 + comp_len + scw_len;
 }
 
+/* ---- 合成脚本构建器（后端接线回归） ---- */
+typedef struct {
+    uint8_t opc[16384];
+    size_t opc_len;
+    uint32_t inst_off[64], inst_sz[64];
+    int inst_count;
+    char strs[64][160];
+    int str_count;
+    char labels[16][32];
+    int label_inst[16];
+    int label_count;
+    size_t cur_off;
+} scw_builder;
+
+static int sb_str(scw_builder *b, const char *s)
+{
+    int i;
+    for (i = 0; i < b->str_count; i++)
+        if (strcmp(b->strs[i], s) == 0)
+            return i;
+    strcpy(b->strs[b->str_count], s);
+    return b->str_count++;
+}
+static void sb_label(scw_builder *b, const char *name)
+{
+    strcpy(b->labels[b->label_count], name);
+    b->label_inst[b->label_count] = b->inst_count;
+    b->label_count++;
+}
+static void sb_begin(scw_builder *b, uint16_t op, int ctrl_next)
+{
+    b->cur_off = b->opc_len;
+    b->inst_off[b->inst_count] = (uint32_t)b->opc_len;
+    memset(b->opc + b->opc_len, 0, 40);
+    b->opc[b->opc_len] = op & 0xFF;
+    b->opc[b->opc_len + 1] = op >> 8;
+    if (op == 0x01BF || op == 0x01C0 || op == 0x01C1) {
+        put32(b->opc + b->opc_len + 24, (uint32_t)b->inst_count);
+        put32(b->opc + b->opc_len + 32, (uint32_t)ctrl_next);
+        b->opc_len += 40;
+    } else {
+        b->opc_len += 24;
+    }
+}
+static void sb_arg_toks(scw_builder *b, const uint32_t *kinds,
+                        const int32_t *vals, int n)
+{
+    int i;
+    b->opc[b->opc_len] = 0x00; b->opc[b->opc_len + 1] = 0xFF;
+    b->opc[b->opc_len + 2] = n & 0xFF; b->opc[b->opc_len + 3] = n >> 8;
+    b->opc_len += 4;
+    for (i = 0; i < n; i++) {
+        put32(b->opc + b->opc_len, kinds[i]);
+        put32(b->opc + b->opc_len + 4, (uint32_t)vals[i]);
+        b->opc_len += 8;
+    }
+}
+static void sb_int(scw_builder *b, int v)
+{
+    uint32_t k = 1; int32_t val = v;
+    sb_arg_toks(b, &k, &val, 1);
+}
+static void sb_strarg(scw_builder *b, const char *s)
+{
+    uint32_t k = 0x10; int32_t val = sb_str(b, s);
+    sb_arg_toks(b, &k, &val, 1);
+}
+static void sb_lblarg(scw_builder *b, const char *s)
+{
+    uint32_t k = 0x100; int32_t val = sb_str(b, s);
+    sb_arg_toks(b, &k, &val, 1);
+}
+static void sb_omit(scw_builder *b)
+{
+    b->opc[b->opc_len] = 0xF0; b->opc[b->opc_len + 1] = 0xFF;
+    b->opc[b->opc_len + 2] = 0; b->opc[b->opc_len + 3] = 0;
+    b->opc_len += 4;
+}
+/* 表达式 var4[idx]==val */
+static void sb_expr_eq(scw_builder *b, int idx, int val)
+{
+    uint32_t k[4] = {1, 4, 1, 0x1000};
+    int32_t v[4] = {idx, 0, val, 50};
+    sb_arg_toks(b, k, v, 4);
+}
+static void sb_end(scw_builder *b)
+{
+    size_t sz = b->opc_len - b->cur_off;
+    b->opc[b->cur_off + 2] = sz & 0xFF;
+    b->opc[b->cur_off + 3] = sz >> 8;
+    b->opc[b->cur_off + 6] = b->inst_count & 0xFF;
+    b->inst_sz[b->inst_count] = (uint32_t)sz;
+    b->inst_count++;
+}
+static size_t sb_build(scw_builder *b, uint8_t *out)
+{
+    static uint8_t raw[32768], comp[40000];
+    size_t p = 0, s1_len = 0, s2_len = 0, comp_len, i;
+    uint32_t str_off[64], lbl_off[16];
+    for (i = 0; i < (size_t)b->str_count; i++) {
+        str_off[i] = (uint32_t)s1_len;
+        s1_len += strlen(b->strs[i]) + 1;
+    }
+    for (i = 0; i < (size_t)b->label_count; i++) {
+        lbl_off[i] = (uint32_t)s2_len;
+        s2_len += strlen(b->labels[i]) + 1;
+    }
+    for (i = 0; i < (size_t)b->inst_count; i++) {
+        put32(raw + p, b->inst_off[i]);
+        put32(raw + p + 4, b->inst_sz[i]);
+        p += 8;
+    }
+    for (i = 0; i < (size_t)b->str_count; i++) {
+        put32(raw + p, str_off[i]);
+        put32(raw + p + 4, (uint32_t)strlen(b->strs[i]) + 1);
+        p += 8;
+    }
+    for (i = 0; i < (size_t)b->label_count; i++) {
+        put32(raw + p, lbl_off[i]);
+        put32(raw + p + 4, b->inst_off[b->label_inst[i]]);
+        p += 8;
+    }
+    memcpy(raw + p, b->opc, b->opc_len);
+    p += b->opc_len;
+    for (i = 0; i < (size_t)b->str_count; i++) {
+        memcpy(raw + p, b->strs[i], strlen(b->strs[i]) + 1);
+        p += strlen(b->strs[i]) + 1;
+    }
+    for (i = 0; i < (size_t)b->label_count; i++) {
+        memcpy(raw + p, b->labels[i], strlen(b->labels[i]) + 1);
+        p += strlen(b->labels[i]) + 1;
+    }
+    comp_len = lzss_literal(raw, p, comp);
+    for (i = 0; i < comp_len; i++)
+        comp[i] ^= (uint8_t)(i & 0xFF);
+    memset(out, 0, 0x1C8);
+    memcpy(out, "Scw5.x", 6);
+    put32(out + 0x14, 0xFFFFFFFFu);
+    put32(out + 0x18, (uint32_t)p);
+    put32(out + 0x1C, (uint32_t)comp_len);
+    put32(out + 0x24, (uint32_t)b->inst_count);
+    put32(out + 0x28, (uint32_t)b->str_count);
+    put32(out + 0x2C, (uint32_t)b->label_count);
+    put32(out + 0x30, (uint32_t)b->opc_len);
+    put32(out + 0x34, (uint32_t)s1_len);
+    put32(out + 0x38, (uint32_t)s2_len);
+    memcpy(out + 0x1C8, comp, comp_len);
+    return 0x1C8 + comp_len;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t scw[512], pakbuf[1024];
@@ -230,6 +380,138 @@ int main(int argc, char **argv)
         CHECK(ogs5_msgflag_parse(buf, n, out, 3, &count) == OGS2_ERR_FORMAT);
     }
 
+    { /* opcode 元信息表：99 个、分类/阻塞标记 */
+        size_t n = 0, i;
+        const ogs5_op_info *tab = ogs5_opcode_table(&n);
+        CHECK(n == 99);
+        for (i = 0; i < n; i++) {
+            CHECK(tab[i].name != NULL);
+            CHECK(ogs5_opcode_info(tab[i].opcode) == &tab[i]);
+        }
+        CHECK(ogs5_opcode_info(0x01A8)->wait == 1); /* MSG */
+        CHECK(ogs5_opcode_info(0x0202)->category == OGS5_CAT_MENU);
+        CHECK(ogs5_opcode_info(0x1234) == NULL);
+    }
+    { /* 合成脚本：IF/ELIF/ELSE 栈、菜单、选择肢、存读快照 */
+        static scw_builder b;
+        static uint8_t scw2[40000], pak2[44000];
+        size_t scw2_len, pak2_len;
+        ogs_backend *be2;
+        ogs5_backend_state st;
+        int seen_msg[16], seen_n = 0, step;
+        int saw_menu = 0, saw_sel = 0;
+        memset(&b, 0, sizeof(b));
+        sb_begin(&b, 0x01C9, 0); sb_strarg(&b, "TestScene"); sb_end(&b);
+        sb_begin(&b, 0x00C9, 0); /* FLAG_FILL 1,0,10,7 */
+        sb_int(&b, 1); sb_int(&b, 0); sb_int(&b, 10); sb_int(&b, 7);
+        sb_end(&b);
+        sb_begin(&b, 0x01BF, 4); sb_expr_eq(&b, 0, 7); sb_end(&b); /* IF */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 0);
+        sb_strarg(&b, "IF-branch"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01C0, 6); sb_expr_eq(&b, 0, 7); sb_end(&b); /* ELIF */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 1);
+        sb_strarg(&b, "ELIF-branch"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01C1, 8); sb_end(&b); /* ELSE */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 2);
+        sb_strarg(&b, "ELSE-branch"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01C2, 0); sb_end(&b); /* ENDIF */
+        sb_begin(&b, 0x01F2, 0); sb_int(&b, 64); sb_int(&b, 20); sb_end(&b);
+        sb_begin(&b, 0x01F5, 0); sb_int(&b, 0); sb_int(&b, 1);
+        sb_lblarg(&b, "OK"); sb_end(&b);
+        sb_begin(&b, 0x01F9, 0);
+        sb_int(&b, 0); sb_int(&b, 100); sb_int(&b, 100); sb_int(&b, 120);
+        sb_int(&b, 40); sb_int(&b, 0); sb_int(&b, 0); sb_int(&b, 120);
+        sb_int(&b, 0); sb_end(&b);
+        sb_begin(&b, 0x01F5, 0); sb_int(&b, 1); sb_int(&b, 0);
+        sb_lblarg(&b, "OK"); sb_end(&b);
+        sb_begin(&b, 0x01F9, 0);
+        sb_int(&b, 1); sb_int(&b, 100); sb_int(&b, 160); sb_int(&b, 120);
+        sb_int(&b, 40); sb_int(&b, 0); sb_int(&b, 40); sb_int(&b, 120);
+        sb_int(&b, 40); sb_end(&b);
+        sb_begin(&b, 0x01F6, 0); sb_end(&b); /* MENU_END */
+        sb_begin(&b, 0x0206, 0); sb_lblarg(&b, "OK"); sb_end(&b);
+        sb_begin(&b, 0x0202, 0); /* MENU_SEL */
+        sb_int(&b, 1); sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
+        sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
+        sb_label(&b, "OK");
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 3);
+        sb_strarg(&b, "menu-ok"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CC, 0); sb_end(&b); /* SEL_START */
+        sb_begin(&b, 0x01CE, 0); sb_strarg(&b, "first");
+        sb_lblarg(&b, "S1"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CE, 0); sb_strarg(&b, "second");
+        sb_lblarg(&b, "S2"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CD, 0); sb_end(&b); /* SEL_END */
+        sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
+        sb_label(&b, "S1");
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 4);
+        sb_strarg(&b, "sel-first"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
+        sb_label(&b, "S2");
+        sb_begin(&b, 0x00D5, 0); sb_int(&b, 3); sb_end(&b); /* SAVE_SLOT 3 */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 5);
+        sb_strarg(&b, "sel-second-saved"); sb_omit(&b); sb_end(&b);
+        sb_label(&b, "FIN");
+        /* 守卫放 cfg_opt（不在存档快照内）：CFG_VAL 载入 var4[100]，
+           IF==0 { CFG_OPT 0,1; LOAD_SLOT 3 } 只读档一次 */
+        sb_begin(&b, 0x0225, 0); sb_int(&b, 0); sb_int(&b, 100); sb_end(&b);
+        sb_begin(&b, 0x01BF, b.inst_count + 3);
+        sb_expr_eq(&b, 100, 0); sb_end(&b);
+        sb_begin(&b, 0x0224, 0); sb_int(&b, 0); sb_int(&b, 1); sb_end(&b);
+        sb_begin(&b, 0x00D8, 0); sb_int(&b, 3); sb_end(&b); /* LOAD_SLOT */
+        sb_begin(&b, 0x01C2, 0); sb_end(&b); /* ENDIF */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 6);
+        sb_strarg(&b, "fin"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x0009, 0); sb_end(&b); /* END */
+
+        scw2_len = sb_build(&b, scw2);
+        pak2_len = build_pak(pak2, scw2, scw2_len);
+        be2 = ogs_backend_new(&ogs_gswin5_ops);
+        CHECK(be2 != NULL);
+        CHECK(ogs5_backend_attach(be2->impl, pak2, pak2_len, "entry") ==
+              OGS2_OK);
+        for (step = 0; step < 200; step++) {
+            be2->ops->update(be2->impl, 100);
+            ogs5_backend_get_state(be2->impl, &st);
+            if (st.wait_kind == OGS5_WAIT_MSG) {
+                if (seen_n < 16)
+                    seen_msg[seen_n++] = st.msg_id;
+            }
+            if (st.done)
+                break;
+            if (st.wait_kind == OGS5_WAIT_MENU) {
+                saw_menu = st.menu_buttons;
+                be2->ops->tap(be2->impl, 160, 180); /* 禁用按钮：无动作 */
+                ogs5_backend_get_state(be2->impl, &st);
+                CHECK(st.wait_kind == OGS5_WAIT_MENU);
+                be2->ops->tap(be2->impl, 160, 120); /* OK 按钮 */
+            } else if (st.wait_kind == OGS5_WAIT_SEL) {
+                saw_sel = st.sel_items;
+                be2->ops->tap(be2->impl, 400, 318); /* 第二项 */
+            } else if (st.wait_kind != OGS5_WAIT_NONE) {
+                be2->ops->tap(be2->impl, 400, 300);
+                be2->ops->tap(be2->impl, 400, 300);
+            }
+        }
+        ogs5_backend_get_state(be2->impl, &st);
+        printf("synthetic: done=%d seen_n=%d msgs=%d,%d,%d,%d,%d wait=%d ev=%llu\n", st.done, seen_n, seen_msg[0],seen_msg[1],seen_msg[2],seen_msg[3],seen_msg[4], st.wait_kind, (unsigned long long)st.events);
+        CHECK(st.done == 1);
+        CHECK(strcmp(st.scene, "TestScene") == 0);
+        CHECK(saw_menu == 2);
+        CHECK(saw_sel == 2);
+        CHECK(st.unknown_ops == 0);
+        CHECK(st.last_save_slot == 3);
+        /* IF 分支 -> 菜单 -> 选择第二项存档 -> 读档重放 -> fin；
+           ELIF/ELSE/第一项不得出现 */
+        CHECK(seen_n == 5);
+        if (seen_n == 5) {
+            CHECK(seen_msg[0] == 0 && seen_msg[1] == 3 &&
+                  seen_msg[2] == 5 && seen_msg[3] == 5 &&
+                  seen_msg[4] == 6);
+        }
+        ogs_backend_free(be2);
+    }
+
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
         FILE *f = fopen(argv[1], "rb");
         uint8_t *data;
@@ -275,6 +557,51 @@ int main(int argc, char **argv)
             ogs5_pak_close(&pak);
             printf("gswin5 real pak: 63 scripts, %u inst, 99 opcodes\n",
                    total_inst);
+            { /* 真实包自动游玩：SysEntry -> logo -> SysTitle 菜单
+                 START -> MainRoot/opening MSG（无图/音包，占位绘制） */
+                ogs_backend *be3 = ogs_backend_new(&ogs_gswin5_ops);
+                ogs5_backend_state st;
+                int step, saw_title_menu = 0, saw_msg = 0, menu_taps = 0;
+                CHECK(be3 != NULL);
+                CHECK(ogs5_backend_attach(be3->impl, data, (size_t)n,
+                                          "SysEntry") == OGS2_OK);
+                for (step = 0; step < 400; step++) {
+                    be3->ops->update(be3->impl, 100);
+                    ogs5_backend_get_state(be3->impl, &st);
+                    if (st.wait_kind == OGS5_WAIT_MENU &&
+                        st.menu_buttons == 5)
+                        saw_title_menu = 1;
+                    if (st.wait_kind == OGS5_WAIT_MSG)
+                        saw_msg = 1;
+                    if (saw_title_menu && saw_msg && st.events > 400)
+                        break;
+                    if (st.wait_kind == OGS5_WAIT_MENU) {
+                        menu_taps++;
+                        if (menu_taps == 1)
+                            be3->ops->tap(be3->impl, 200, 268); /* START */
+                        else
+                            be3->ops->cancel(be3->impl, 0, 0);
+                    } else if (st.wait_kind == OGS5_WAIT_SEL) {
+                        be3->ops->tap(be3->impl, 400, 300);
+                    } else if (st.wait_kind != OGS5_WAIT_NONE) {
+                        be3->ops->tap(be3->impl, 400, 300);
+                        be3->ops->tap(be3->impl, 400, 300);
+                    }
+                }
+                ogs5_backend_get_state(be3->impl, &st);
+                printf("gswin5 autoplay: events=%llu unknown=%llu "
+                       "missing_res=%llu scene_len=%d\n",
+                       (unsigned long long)st.events,
+                       (unsigned long long)st.unknown_ops,
+                       (unsigned long long)st.missing_res,
+                       (int)strlen(st.scene));
+                CHECK(saw_title_menu == 1);
+                CHECK(saw_msg == 1);
+                CHECK(st.events > 400);
+                CHECK(st.unknown_ops == 0);
+                CHECK(st.scene[0] != 0);
+                ogs_backend_free(be3);
+            }
             free(data);
         }
     }

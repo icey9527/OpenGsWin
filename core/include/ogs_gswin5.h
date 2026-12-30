@@ -3,10 +3,57 @@
 
 #include "opengswin2.h"
 #include "ogs2_render.h"
+#include "ogs2_text.h"
 
 /* 后端 attach（core/gswin5/backend.c）：脚本包+入口脚本（ini 指定）。 */
 ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
                              size_t pak_size, const char *entry_script);
+/* 资源包（图/音 DataPack5，可多次调用，后加优先；data 由调用方持有）。
+   脚本包本身也自动作为资源查找的最后一档。 */
+ogs2_err ogs5_backend_add_pak(void *impl, const uint8_t *pak_data,
+                              size_t pak_size);
+/* 字形图集（调用方持有，可为 NULL=占位方块）与文本编码
+   （ogs2_text_encoding；外传中文版为 CP936，由 ini/壳层指定）。 */
+void ogs5_backend_set_atlas(void *impl, const ogs2_atlas *atlas);
+void ogs5_backend_set_encoding(void *impl, int encoding);
+/* 音频拉取：44100Hz 16-bit 立体声，frames 帧写入 out（2*frames 个）。 */
+void ogs5_backend_audio_render(void *impl, int16_t *out, size_t frames);
+/* 存读回调（壳层落盘用）：is_load=0 存档、1 读档，slot 为槽号。
+   后端另有进程内快照保证无回调时也能存/读（不落盘）。 */
+typedef int (*ogs5_save_cb)(void *user, int slot, int is_load);
+void ogs5_backend_set_save_cb(void *impl, ogs5_save_cb cb, void *user);
+
+typedef enum ogs5_wait_kind {
+    OGS5_WAIT_NONE = 0, OGS5_WAIT_MSG, OGS5_WAIT_TIMER, OGS5_WAIT_KEY,
+    OGS5_WAIT_MENU, OGS5_WAIT_SEL, OGS5_WAIT_SE, OGS5_WAIT_STAFF
+} ogs5_wait_kind;
+typedef struct ogs5_backend_state {
+    int wait_kind;          /* ogs5_wait_kind */
+    int done;
+    int menu_buttons;       /* 当前菜单按钮数 */
+    int sel_items;          /* 当前选择肢数 */
+    int msg_id;             /* 最近 MSG/MSG_V 的 id，无为 -1 */
+    char scene[128];        /* 最近 SCENE 标题 */
+    char msg_text[512];     /* 最近 MSG 原文（GBK 字节） */
+    uint64_t events;        /* 已处理事件数 */
+    uint64_t missing_res;   /* 资源包中找不到的图/音次数 */
+    uint64_t unknown_ops;   /* 未命名 opcode 次数 */
+    int last_save_slot;     /* 最近 SAVE_SLOT/LOAD_SLOT 槽号，无为 -1 */
+} ogs5_backend_state;
+void ogs5_backend_get_state(void *impl, ogs5_backend_state *out);
+/* opcode 元信息（99 个已命名）：category 见 ogs5_op_category。 */
+typedef enum ogs5_op_category {
+    OGS5_CAT_SYSTEM = 0, OGS5_CAT_SPRITE, OGS5_CAT_MSG, OGS5_CAT_FLOW,
+    OGS5_CAT_AUDIO, OGS5_CAT_MENU, OGS5_CAT_UI
+} ogs5_op_category;
+typedef struct ogs5_op_info {
+    uint16_t opcode;
+    const char *name;
+    int category;
+    int wait; /* 1=执行后阻塞等待（时间/输入/声音） */
+} ogs5_op_info;
+const ogs5_op_info *ogs5_opcode_info(uint16_t opcode);
+const ogs5_op_info *ogs5_opcode_table(size_t *count);
 
 #ifdef __cplusplus
 extern "C" {
@@ -263,6 +310,11 @@ typedef struct ogs5_vm {
     char sel_text[OGS5_SEL_MAX][128];
     char sel_label[OGS5_SEL_MAX][128];
     int sel_waiting;
+    char scene[128];           /* 最近 SCENE 标题 */
+    char entry[65];            /* ENTRY_SCR 登记的入口脚本 */
+    int if_stack[64];          /* IF 分支已执行标志栈 */
+    int if_depth;
+    uint64_t missing_scripts;  /* GOTO_LBL/CALL_SCR 目标缺失次数（容忍跳过） */
 } ogs5_vm;
 
 ogs2_err ogs5_vm_init(ogs5_vm *vm, const ogs5_pak *pak);
@@ -274,6 +326,10 @@ ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script);
 ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev);
 /* 选择肢等待时选第 index 项跳标签。 */
 ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index);
+/* 压栈调用子脚本（引擎 UI 用：TITLE_OPT/SAVE_DRAW 等）；缺失返回错误。 */
+ogs2_err ogs5_vm_push_script(ogs5_vm *vm, const char *script);
+/* 当前脚本内跳标签（菜单 ONKEY/CANCEL 用）。 */
+ogs2_err ogs5_vm_jump_label(ogs5_vm *vm, const char *label);
 /* 求值一个参数（供测试/壳层）；省略参返回 type=0。 */
 ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
                       const ogs5_inst *inst, int arg, ogs5_value *out);

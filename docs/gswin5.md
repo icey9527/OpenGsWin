@@ -30,12 +30,16 @@ token：1 推整数、2/4/0x20/0x40 栈顶索引转变量引用、
 
 ## VM（core/gswin5/vm5.c）
 
-内部处理：END/SET/GOTO/GOTO_IF/IF/ELIF/ELSE/ENDIF/
-GOTO_LBL（压栈调用子脚本）/CALL_SCR（不压栈替换）/ENTRY_SCR/
-RET_SCR/RET_MAIN/RET_RESET/SEL_START/SEL_ITEM/SEL_END。
+内部处理：END/SET/FLAG_FILL/STR_FILL/GOTO/GOTO_IF/IF/ELIF/ELSE/
+ENDIF（taken 栈）/GOTO_LBL（压栈调用子脚本）/CALL_SCR（不压栈替换）/
+ENTRY_SCR/RET_SCR/RET_MAIN/RET_RESET/SEL_START/SEL_ITEM/SEL_END。
 注意 GOTO_LBL 与 CALL_SCR 语义与名字直觉相反（普查+伪 C 确证）。
-其余 opcode 以事件抛给壳层，wait 标记 MSG/MSG_V/WAIT/选择/菜单等。
-后端 attach 脚本包+入口脚本后 update 推进、tap 推进等待。
+其余 opcode 以事件抛给后端（core/gswin5/backend.c）接线，见下表。
+后端 attach 脚本包+入口脚本后 update 推进、tap/hover/cancel/wheel
+推进等待与菜单；资源包经 ogs5_backend_add_pak 追加（后加优先），
+图 IMG5/GRP、音 OGG/WAVE 按名查找，缺失占位不崩并计数。
+音频经 ogs5_backend_audio_render 拉取（BGM/SE/语音通道化混音复用
+core 音频），字形图集/编码经 set_atlas/set_encoding（默认 CP936）。
 
 ## 存档（core/gswin5/save5.c）
 
@@ -56,10 +60,138 @@ docs/ui-menu-save-audit.md）；字体名默认 5 个字符串不在伪C，
 消费全部载荷、输出恰为原始大小，同 key 重压回写与原文件
 逐字节一致。
 
+## 后端接线（core/gswin5/backend.c，99 opcode 逐个对账）
+
+确证（伪 C dispatch case + 真包参数普查）：参数个数/顺序/类型、
+MENU_BTN 的 chip 源矩形（常态/悬停）、MENU_ONKEY kind=0 禁用、
+SPR_PARAM param 1..42 与 param11 绘制优先级（小者在前）、
+BG/BG_FADE/FADE/SPR_SHOW 阻塞淡入、MSG id+文本/MSG_V +语音名、
+SE 通道 31 为 UI、SND_FADE 目标衰减量、SYS_SET/CFG_VAL 的
+config<->var4 搬运、TITLE_OPT/SAVE_DRAW/LOAD_UI 压栈系统脚本。
+图层 0..1023、800x600 RGB565、脏帧跳过渲染；菜单/选择肢/消息窗
+tap 命中，hover 悬停源矩形+TITLE_SE，cancel 走 MENU_CANCEL 标签。
+存读：进程内快照（调用栈脚本+ip、var2/var4、场景、BG 名）保证
+无壳层回调也可存/读，回调 ogs5_save_cb 供壳层落盘。
+回归：合成脚本（IF/ELIF/ELSE、菜单禁用按钮、选择肢、存读重放）
++ 真实 SCR 包自动游玩 SysEntry->logo->SysTitle(5 按钮) START->
+opening MSG，unknown opcode=0（tests/gswin5_test.c）。
+
+推断/近似（无图音包与原版实测，未确证）：BG 落 591 层、
+BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
+归类（6/25/33 入、7/16/23/24/27/32 出）、588 黑/白闪烁、
+消息窗几何、选择肢列表几何、菜单滚动、CFG_LAYER/UI_MODE 细节、
+SE_WAIT_ALL 等待范围、STAFF 滚动（脚本 BG+WAIT 驱动，本身只等待）。
+
+| opcode | 名称 | 类 | 阻塞 | 接线 |
+|---|---|---|---|---|
+| 0x0009 | END | SYSTEM |  | VM 内部：弹栈/结束 |
+| 0x00C8 | SET | SYSTEM |  | VM 内部：表达式赋值 |
+| 0x00C9 | FLAG_FILL | SYSTEM |  | VM 内部：kind2/4 变量区间填充 |
+| 0x00CC | STR_FILL | SYSTEM |  | VM 内部：字符串槽清空 |
+| 0x00CE | CFG_SET | SYSTEM |  | config[idx]=val |
+| 0x00D0 | SYS_SET | SYSTEM |  | var4[var]=config[cfg] |
+| 0x00D2 | CG_FLAG | SYSTEM |  | 记录（CG 标志在 var2） |
+| 0x00D3 | SYS_RESET | SYSTEM |  | 记录 |
+| 0x00D4 | ROOT_SET | SYSTEM |  | 主线标志 |
+| 0x00D5 | SAVE_SLOT | SYSTEM |  | 进程内快照+回调 |
+| 0x00D8 | LOAD_SLOT | SYSTEM |  | 恢复快照（不返回菜单） |
+| 0x00DD | TITLE_EXIT | SYSTEM |  | done |
+| 0x00DE | CFG_APPLY | SYSTEM |  | 分路音量生效 |
+| 0x00DF | WAIT | SYSTEM | 是 | 定时等待（tap 跳过） |
+| 0x00E1 | KEY_WAIT | SYSTEM | 是 | 按键/tap 等待 |
+| 0x00E3 | STAFF_START | SYSTEM |  | 记录退出标签 |
+| 0x00E4 | STAFF_WAIT | SYSTEM | 是 | tap 等待 |
+| 0x00EB | CFG_LAYER | SYSTEM |  | UI 层组切换 |
+| 0x0130 | SPR_INIT | SPRITE |  | 层位置 |
+| 0x0133 | SPR_SIZE | SPRITE |  | 层尺寸 |
+| 0x0134 | SPR_CLIP | SPRITE |  | 层裁剪宽 |
+| 0x013A | SPR_RECT | SPRITE |  | 层源矩形 |
+| 0x013F | SPR_PARAM | SPRITE |  | 层参数 1..42（1=显隐 6=引用图 11=优先级 17=alpha） |
+| 0x0148 | SPR_POS | SPRITE |  | 对话框滑入/出动画 |
+| 0x0154 | LAYER_ANIM | SPRITE |  | 层淡入/出动画 |
+| 0x0156 | SPR_HIDE | SPRITE | 是 | 等动画后隐藏（阻塞） |
+| 0x0168 | FADE | SPRITE | 是 | 591 层淡入（阻塞） |
+| 0x0169 | UI_MODE | SPRITE |  | UI 显隐 |
+| 0x016C | SPR_GRID | SPRITE |  | 网格转场近似淡入 |
+| 0x0171 | WARP_DRAW | SPRITE |  | 转场层开关 |
+| 0x0178 | SPR_ALPHA | SPRITE |  | param17 alpha |
+| 0x017A | SPR_TIME | SPRITE |  | param10 时长 |
+| 0x017C | SPR_MOVE | SPRITE |  | 层淡入/出（type 24/27/32 出 25/33 入） |
+| 0x017D | SPR_SHOW | SPRITE | 是 | 588 全屏黑/白闪烁（阻塞） |
+| 0x017F | SPR_LOAD | SPRITE |  | 资源图载入层 |
+| 0x0184 | LOGO_LOAD | SPRITE |  | 图载入 591 |
+| 0x0186 | BG | SPRITE | 是 | 背景载入 591 淡入（阻塞） |
+| 0x0191 | BG_FADE | SPRITE | 是 | BG 槽图淡入（阻塞） |
+| 0x019B | BG_WAIT | SPRITE | 是 | 定时等待 |
+| 0x01A1 | CHR_POS | MSG |  | 立绘层号 390+slot 写 var4 |
+| 0x01A4 | DLG_RECT | MSG |  | 对话框部件矩形 |
+| 0x01A8 | MSG | MSG | 是 | 消息窗逐字+tap |
+| 0x01A9 | MSG_V | MSG | 是 | 消息+语音通道播放 |
+| 0x01AF | WIN_CLR | MSG |  | 清消息 |
+| 0x01B0 | WIN_MODE | MSG |  | 消息窗显隐 |
+| 0x01B2 | RESET_CLR | MSG |  | 清 UI/转场层 |
+| 0x01B3 | LOAD_CLR | MSG |  | 清 UI/转场层 |
+| 0x01B5 | WARP_CLR | MSG |  | 清转场层 |
+| 0x01BD | GOTO | FLOW |  | VM 内部跳标签 |
+| 0x01BE | GOTO_IF | FLOW |  | VM 内部条件跳 |
+| 0x01BF | IF | FLOW |  | VM 内部 taken 栈 |
+| 0x01C0 | ELIF | FLOW |  | VM 内部 taken 栈 |
+| 0x01C1 | ELSE | FLOW |  | VM 内部 taken 栈 |
+| 0x01C2 | ENDIF | FLOW |  | VM 内部弹栈 |
+| 0x01C3 | CALL_SCR | FLOW |  | VM 内部替换脚本 |
+| 0x01C4 | GOTO_LBL | FLOW |  | VM 内部压栈调用 |
+| 0x01C6 | RET_SCR | FLOW |  | VM 内部弹栈返回 |
+| 0x01C7 | RET_MAIN | FLOW |  | VM 内部清栈 |
+| 0x01C8 | RET_RESET | FLOW |  | VM 内部清栈 |
+| 0x01C9 | SCENE | FLOW |  | 记录场景标题 |
+| 0x01CC | SEL_START | FLOW |  | VM 内部收集 |
+| 0x01CD | SEL_END | FLOW | 是 | 选择肢等待+tap |
+| 0x01CE | SEL_ITEM | FLOW |  | VM 内部收集 |
+| 0x01D5 | BGM_PLAY | AUDIO |  | BGM 通道循环+loop point |
+| 0x01D6 | BGM_FADE | AUDIO |  | BGM 淡出/停 |
+| 0x01D9 | SE_LOOP | AUDIO |  | SE 通道循环 |
+| 0x01DA | SE_WAIT | AUDIO | 是 | 等 SE 通道结束 |
+| 0x01DD | SND_FADE | AUDIO |  | SE 通道衰减渐变 |
+| 0x01DF | SE_PLAY | AUDIO |  | SE 通道播放（31=UI 通道） |
+| 0x01E0 | SE_STOP | AUDIO |  | 停 SE 通道 |
+| 0x01E2 | SE_WAIT_ALL | AUDIO | 是 | 等全部 SE |
+| 0x01E3 | SND_FADE2 | AUDIO |  | 同 SND_FADE |
+| 0x01E6 | SE_STOP_ALL | AUDIO |  | 停 SE 通道 |
+| 0x01E9 | SND_FADE3 | AUDIO |  | 同 SND_FADE |
+| 0x01F2 | MENU_INIT | MENU |  | 清按钮+chip 层 |
+| 0x01F3 | SAVE_INIT | MENU |  | 记录 |
+| 0x01F4 | CG_INIT | MENU |  | 记录 |
+| 0x01F5 | MENU_ONKEY | MENU |  | 按钮启用+跳转标签 |
+| 0x01F6 | MENU_END | MENU |  | 定义结束 |
+| 0x01F7 | MENU_GROUP | MENU |  | 按钮组状态 |
+| 0x01F8 | MENU_FLAG | MENU |  | 按钮标志 |
+| 0x01F9 | MENU_BTN | MENU |  | 按钮矩形+chip 源（常态/悬停） |
+| 0x01FE | MENU_BTN_EX | MENU |  | 按钮附加矩形 |
+| 0x01FF | MENU_BTN_IMG | MENU |  | 按钮缩略图参数 |
+| 0x0202 | MENU_SEL | MENU | 是 | 菜单等待+tap/cancel |
+| 0x0206 | MENU_CANCEL | MENU |  | 取消标签 |
+| 0x0209 | MENU_PARAM | MENU |  | 菜单优先级 |
+| 0x020B | TITLE_SE | MENU |  | 菜单悬停/点击 SE |
+| 0x0213 | MENU_SCROLL | MENU |  | 菜单滚动偏移 |
+| 0x0223 | ENTRY_SCR | SYSTEM |  | 登记入口+替换执行 |
+| 0x0224 | CFG_OPT | SYSTEM |  | cfg_opt 设置 |
+| 0x0225 | CFG_VAL | SYSTEM |  | cfg_opt 载入 var4 |
+| 0x022A | TITLE_OPT | SYSTEM |  | 1=SysLoadMode 2=SysConfigMode 压栈 |
+| 0x028B | SAVE_DRAW | UI | 是 | 压栈 SysQuerySave 确认 |
+| 0x028C | LOAD_UI | UI | 是 | 压栈 SysQueryLoad 确认 |
+| 0x028D | CFG_UI | UI |  | 配置生效 |
+| 0x028E | LOAD_RUN | UI |  | 槽列表（脚本按钮） |
+| 0x0292 | BGM_UI | UI |  | BGM 列表（脚本按钮） |
+| 0x029A | SND_STOP_FADE | UI |  | 同 SND_FADE |
+
 ## 未做
 
-渲染/音频/菜单事件接线、存档段内容与 VM 状态互转接线、
-140 个未用 opcode、字符串拼接/比较表达式（本包未用，降级不崩）。
+壳层（iOS/Linux launcher）尚未调用 attach/add_pak/audio_render
+（不在 core/gswin5 范围）；原版存档段内容与 VM 状态互转（快照为
+进程内格式，非 data%03d.sav 段布局）；140 个未用 opcode；
+字符串拼接/比较表达式（本包未用，降级不崩）；CG/BGM 鉴赏的
+缩略图/列表文字绘制（按钮与跳转已接，MENU_BTN_IMG 只记录参数）；
+已读标志/自动/快进模式。
 
 ## VM 对账（2026-12-31，伪 C 逐函数）
 
@@ -86,6 +218,6 @@ docs/ui-menu-save-audit.md）；字体名默认 5 个字符串不在伪C，
   实现需 ogs5_value 自有字符串缓冲。
 - 调用栈上限移植 64 与原版 15 不符；RET_MAIN/RET_RESET/ENTRY_SCR
   复位细节为近似；RET_SCR 栈空原版报错不停机，移植置 done。
-- 140 个未用 opcode 未命名未实现；渲染/音频/菜单类 opcode 以
-  stub 事件抛壳层，非 VM 内部实现。
+- 140 个未用 opcode 未命名未实现；渲染/音频/菜单类 opcode 由
+  后端事件接线（见上表），非 VM 内部实现。
 - 未验：原版 PC 实测、真机、除零复合赋值细节、随机赋值 0x00CA。
