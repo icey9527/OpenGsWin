@@ -31,7 +31,7 @@ engine (GsWin2 first, other versions later), targeting very low-end hardware.
 
 核心已通：PAK/LZSS/SCW 298 脚本 / 49,096 指令 / 0 错误；VM+渲染+文字+引擎
 可连跑剧情（BG/CHARA/MSG/选择肢）；声音混音（BGM 循环/SE 8 路/语音，
-OGG Vorbis+WAVE，淡入淡出）与存读档（自定格式多槽位）已接；iOS 壳 CI 出 IPA，
+OGG Vorbis+WAVE，淡入淡出）与存读档（原版 System.sav/data%02d.sav 格式，旧自定格式迁移读取）已接；iOS 壳 CI 出 IPA，
 Linux SDL2 壳 CI 出 PortMaster zip（aarch64/armhf）。入口 TITLE（logo+主菜单），
 默认等比例铺满屏幕。
 `make test PAK=...` 全量 ASan 测试。

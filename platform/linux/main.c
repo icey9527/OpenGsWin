@@ -103,8 +103,18 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     return buf;
 }
 
-/* TITLE_A 存档槽回调：save_dir/slotN.sav，章节/日期读存档元数据尾
-   （不用 mtime）；无元数据的旧档只报 exists。 */
+/* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 102）；
+   旧自定名 slotN.sav（N=槽+1）迁移读取：info/load 先找 data%02d
+   再找旧名，写入一律原版名。章节/日期读存档结构体（不用 mtime）。 */
+static void save_path(shell *sh, int slot, char *path, size_t cap)
+{
+    snprintf(path, cap, "%s/data%02d.sav", sh->save_dir, slot);
+}
+static void save_path_legacy(shell *sh, int slot, char *path, size_t cap)
+{
+    snprintf(path, cap, "%s/slot%d.sav", sh->save_dir, slot + 1);
+}
+
 static int save_info_cb(void *user, int slot, ogs2_save_info *info)
 {
     shell *sh = (shell *)user;
@@ -112,13 +122,16 @@ static int save_info_cb(void *user, int slot, ogs2_save_info *info)
     struct stat st;
     size_t size = 0;
     uint8_t *buf;
-    if (!info || slot < 0 || slot >= 100)
+    if (!info || slot < 0 || slot >= 200)
         return 0;
     memset(info, 0, sizeof(*info));
     info->chapter = -1;
-    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
-    if (stat(path, &st) != 0)
-        return 1;
+    save_path(sh, slot, path, sizeof(path));
+    if (stat(path, &st) != 0) {
+        save_path_legacy(sh, slot, path, sizeof(path));
+        if (stat(path, &st) != 0)
+            return 1;
+    }
     info->exists = 1;
     buf = read_file(path, &size);
     if (buf) {
@@ -135,9 +148,13 @@ static int save_load_cb(void *user, int slot,
     char path[PATH_MAX];
     if (slot < 0 || slot >= 200 || !data || !size)
         return 0;
-    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
     free(sh->load_buf);
+    save_path(sh, slot, path, sizeof(path));
     sh->load_buf = read_file(path, size);
+    if (!sh->load_buf) {
+        save_path_legacy(sh, slot, path, sizeof(path));
+        sh->load_buf = read_file(path, size);
+    }
     if (!sh->load_buf || *size == 0)
         return 0;
     *data = sh->load_buf;
@@ -189,7 +206,7 @@ static int save_write_cb(void *user, int slot,
     if (slot < 0 || slot >= 200)
         return 0;
     mkdir(sh->save_dir, 0777);
-    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
+    save_path(sh, slot, path, sizeof(path));
     f = fopen(path, "wb");
     if (!f)
         return 0;

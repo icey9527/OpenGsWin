@@ -51,11 +51,16 @@ build/save_test: tests/save_test.c libopengswin2.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
+build/orig_save_test: tests/orig_save_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
+
 # 用法：make test PAK=/path/to/SCR.pak（PAK 可省略，只跑合成测试）
-test: build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test
+test: build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test build/orig_save_test
 	./build/render_test
 	./build/audio_test
 	./build/save_test $(PAK)
+	./build/orig_save_test
 	./build/engine_test $(PAK)
 	@if [ -n "$(PAK)" ]; then ./build/headless_test $(PAK) && ./build/vm_test $(PAK); fi
 

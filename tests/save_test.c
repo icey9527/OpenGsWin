@@ -82,7 +82,8 @@ int main(int argc, char **argv)
         CHECK(ogs2_engine_add_pak(eng2, OGS2_PAK_SCR, data,
                                   (size_t)size) == OGS2_OK);
         CHECK(ogs2_engine_load(eng2, save, save_size) == OGS2_OK);
-        CHECK(ogs2_engine_settings(eng2)->volume == 60);
+        /* 原版 data 档不含设置（在 System.sav），读档不改 volume */
+        CHECK(ogs2_engine_settings(eng2)->volume == 80);
         CHECK(!ogs2_engine_done(eng2));
         msgs_after = advance(eng2, 12000);
         CHECK(msgs_after > 0);
@@ -121,6 +122,12 @@ int main(int argc, char **argv)
             CHECK(ogs2_engine_save(eng3, save, save_size, &written) ==
                   OGS2_OK);
             CHECK(ogs2_engine_load(eng2, save, save_size) == OGS2_OK);
+            /* 原版结构体无选择肢状态：ip 回退 SEL_START，推进后重新收集 */
+            for (i = 0; i < 100 && ogs2_engine_choice_count(eng2) == 0; i++) {
+                ogs2_engine_update(eng2, 16);
+                if (ogs2_engine_choice_count(eng2) == 0)
+                    ogs2_engine_tap(eng2, 400, 300);
+            }
             CHECK(ogs2_engine_choice_count(eng2) == choices);
             {
                 int x, y, w, h;

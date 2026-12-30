@@ -100,13 +100,42 @@ uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm);
 uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm);
 const char *ogs2_vm_script_name(const ogs2_vm *vm);
 
-/* 存读档：自定格式（原版存档格式未逆出，不兼容原版 System.sav/data%02d.sav）。
+/* 存读档：自定格式（旧档迁移读取用；新写走原版格式，见 engine）。
    序列化 VM 全部状态：V/G/S 变量、脚本调用栈+指令位置、GOSUB/IF 栈、
    选择肢状态、随机种子。buf 为 NULL 时只算大小（*out_size）。
    读档需宿主 load_script 能按名加载栈中脚本。 */
 ogs2_err ogs2_vm_save(const ogs2_vm *vm, uint8_t *buf, size_t cap,
                       size_t *out_size);
 ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size);
+
+/* 原版存档格式用的全量状态快照：V/G 各 5000 个 i32，S 为 500 槽×128B
+   定长字节（NUL 终止，超长截断），脚本帧栈（当前帧在末尾）含指令
+   索引/IF 栈/GOSUB 单槽。export 的任一指针可为 NULL 表示不取；
+   frames 非 NULL 时 *frame_count 回填帧数（缓冲须容 16 帧）。
+   选择肢等待中导出时顶帧 ip 回退到 SEL_START（原版结构体无选择肢
+   状态，读档后重新收集选择肢）。import 中 NULL 表示该部分不变
+   （frames 为 NULL 时帧栈不变）；原子提交，失败不破坏当前状态，
+   帧中脚本须能经宿主 load_script 按名加载且 ip 不越界。 */
+#define OGS2_VM_STATE_FRAMES 16
+#define OGS2_VM_STATE_IFS 127
+typedef struct ogs2_vm_frame_state {
+    char name[64];
+    uint32_t ip;
+    uint32_t gosub_ip;
+    int gosub_valid;
+    uint32_t if_count;
+    uint32_t if_depth[OGS2_VM_STATE_IFS];
+    uint8_t if_taken[OGS2_VM_STATE_IFS];
+} ogs2_vm_frame_state;
+ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
+                              int32_t *g5000, uint8_t *s500x128,
+                              ogs2_vm_frame_state *frames,
+                              uint32_t *frame_count);
+ogs2_err ogs2_vm_import_state(ogs2_vm *vm, const int32_t *v5000,
+                              const int32_t *g5000,
+                              const uint8_t *s500x128,
+                              const ogs2_vm_frame_state *frames,
+                              uint32_t frame_count);
 
 #ifdef __cplusplus
 }

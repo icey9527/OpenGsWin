@@ -11,7 +11,8 @@
    资源：bundle game/ 先加入、Documents/game/ 后加入（后加入优先），
    chs.pak 覆盖优先由核心保证；包外散文件走 ogs2_engine_set_file_cb
    兜底（Documents 优先于 bundle）。声音：AudioQueue 拉核心混音器 PCM。
-   存档：Documents/saves/slotN.sav，菜单 4 槽存/读。 */
+   存档：Documents/saves/data%02d.sav（原版名，菜单 4 槽与
+   TITLE_A 100 槽共用），旧 slotN.sav 迁移读取。 */
 
 #define OGS2_IOS_AUDIO_BUFFERS 3
 #define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
@@ -62,6 +63,8 @@
 - (int)loadLooseFileKind:(ogs2_pak_kind)kind name:(const char *)name
                     data:(const uint8_t **)data size:(size_t *)size;
 - (NSString *)savePathForSlot:(int)slot;
+- (NSString *)legacySavePathForSlot:(int)slot;
+- (NSData *)saveDataForSlot:(int)slot;
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info;
 - (int)saveLoadForSlot:(int)slot data:(const uint8_t **)data
                   size:(size_t *)size;
@@ -286,10 +289,28 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     _audioQueue = NULL;
 }
 
+/* 原版名 data%02d.sav（槽 0..199，快存 102）；写入一律此名 */
 - (NSString *)savePathForSlot:(int)slot
 {
     return [_docsDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"saves/data%02d.sav", slot]];
+}
+
+/* 旧自定名 slotN.sav（N=槽+1），只迁移读取 */
+- (NSString *)legacySavePathForSlot:(int)slot
+{
+    return [_docsDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"saves/slot%d.sav", slot + 1]];
+}
+
+/* 先找 data%02d 再找旧名 */
+- (NSData *)saveDataForSlot:(int)slot
+{
+    NSData *d = [NSData dataWithContentsOfFile:[self savePathForSlot:slot]];
+    if (!d)
+        d = [NSData dataWithContentsOfFile:
+                 [self legacySavePathForSlot:slot]];
+    return d;
 }
 
 - (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
@@ -304,7 +325,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 }
 
 /* TITLE_A 存档槽：100 槽与壳层小菜单前 4 槽共用同一批文件。
-   章节/日期读存档元数据尾（不用 mtime）；旧档无元数据只报 exists。 */
+   章节/日期读存档结构体（不用 mtime）。 */
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
 {
     NSData *d;
@@ -312,7 +333,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
         return 0;
     memset(info, 0, sizeof(*info));
     info->chapter = -1;
-    d = [NSData dataWithContentsOfFile:[self savePathForSlot:slot]];
+    d = [self saveDataForSlot:slot];
     if (!d)
         return 1;
     info->exists = 1;
@@ -326,8 +347,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     if (slot < 0 || slot >= 200 || !data || !size)
         return 0;
     [_loadData release];
-    _loadData = [[NSData dataWithContentsOfFile:
-        [self savePathForSlot:slot]] retain];
+    _loadData = [[self saveDataForSlot:slot] retain];
     if (!_loadData || [_loadData length] == 0)
         return 0;
     *data = [_loadData bytes];
@@ -386,17 +406,14 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     {
+        /* System.sav 原版格式直接读（旧 OGS2SYS1 迁移读取），
+           不再改名备份；读失败保留文件不动、用默认设置启动 */
         NSString *sysPath = [docs stringByAppendingPathComponent:@"System.sav"];
         NSData *sysData = [NSData dataWithContentsOfFile:sysPath];
         if (sysData &&
             ogs2_engine_system_load(_engine, [sysData bytes],
-                                    [sysData length]) != OGS2_OK) {
-            /* 原版 Windows System.sav：改名备份，绝不覆盖销毁 */
-            NSString *bak = [sysPath stringByAppendingString:@".orig.bak"];
-            [[NSFileManager defaultManager] moveItemAtPath:sysPath
-                                                    toPath:bak error:NULL];
-            NSLog(@"System.sav 非本移植格式，已备份为 System.sav.orig.bak");
-        }
+                                    [sysData length]) != OGS2_OK)
+            NSLog(@"System.sav 读取失败，保留原文件，用默认设置启动");
     }
     _started = (ogs2_engine_start(_engine) == OGS2_OK);
     ogs2_engine_apply_volume(_engine);
@@ -1093,7 +1110,9 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
             setTitle:[titles objectAtIndex:i]
             forState:UIControlStateNormal];
     for (i = 0; i < [_saveSlotButtons count]; i++) {
-        BOOL exists = [fm fileExistsAtPath:[self savePathForSlot:(int)i]];
+        BOOL exists = [fm fileExistsAtPath:[self savePathForSlot:(int)i]] ||
+                      [fm fileExistsAtPath:
+                              [self legacySavePathForSlot:(int)i]];
         [[_saveSlotButtons objectAtIndex:i]
             setTitle:[NSString stringWithFormat:@"存%lu",
                           (unsigned long)(i + 1)]
@@ -1225,7 +1244,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 }
 
 /* 存档：ogs2_engine_save 两段式（先算大小再写），
-   写到 Documents/saves/slotN.sav */
+   写到 Documents/saves/data%02d.sav */
 - (void)onSaveSlot:(UIButton *)btn
 {
     int slot = (int)[btn tag];
@@ -1268,8 +1287,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 - (void)onLoadSlot:(UIButton *)btn
 {
     int slot = (int)[btn tag];
-    NSData *data = [NSData dataWithContentsOfFile:
-                        [self savePathForSlot:slot]];
+    NSData *data = [self saveDataForSlot:slot];
     if (!data || [data length] == 0) {
         [self flashMessage:[NSString stringWithFormat:
                                 @"槽位 %d 为空", slot + 1]];
@@ -1277,7 +1295,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
         return;
     }
     if (ogs2_engine_load(_engine, [data bytes], [data length]) == OGS2_OK) {
-        ogs2_engine_apply_volume(_engine); /* 设置随存档恢复，同步音量 */
+        ogs2_engine_apply_volume(_engine);
         [self flashMessage:[NSString stringWithFormat:
                                 @"已读取槽位 %d", slot + 1]];
         [_menuPanel setHidden:YES];

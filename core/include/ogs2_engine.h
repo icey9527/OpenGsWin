@@ -46,12 +46,13 @@ void ogs2_engine_set_file_cb(ogs2_engine *eng, ogs2_engine_file_cb cb,
    调 ogs2_engine_apply_volume 同步主音量。 */
 ogs2_audio *ogs2_engine_audio(ogs2_engine *eng);
 void ogs2_engine_apply_volume(ogs2_engine *eng);
-/* 存读档（自定格式，见 ogs2_vm_save）：含 VM 状态、设置、等待状态、
-   当前 BG/CHARA 名与对话框文本。buf 为 NULL 时只算大小。 */
+/* 存读档（原版 data%02d.sav 格式；旧自定格式 OGS2ENG1/2/3 只读迁移）。
+   buf 为 NULL 时只算大小。设置不在 data 档内（原版在 System.sav）。 */
 ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                           size_t *out_size);
 ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size);
-/* System.sav 等价：G 变量全量 + 设置（原版 config+G，退出/存档时写）。 */
+/* System.sav 原版格式：900B 头（config 800B）+ extra + G 段；
+   旧 OGS2SYS1 只读迁移。读入的 config 未知字节/头尾/extra 保留回写。 */
 ogs2_err ogs2_engine_system_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                                  size_t *out_size);
 ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
@@ -129,7 +130,7 @@ size_t ogs2_engine_msg_shown(const ogs2_engine *eng);
 const uint8_t *ogs2_engine_msg_text2(const ogs2_engine *eng, size_t *len);
 size_t ogs2_engine_msg_shown1(const ogs2_engine *eng);
 size_t ogs2_engine_msg_page_start(const ogs2_engine *eng); /* 分页起始显示字符 */
-/* 解析存档元数据尾（章节 V50+日期六字段）；无尾部返回 0 */
+/* 解析存档信息（原版结构体章节/日期；旧格式读 OGS2META 尾）；失败返回 0 */
 int ogs2_engine_save_info_parse(const uint8_t *buf, size_t size,
                                 ogs2_save_info *info);
 size_t ogs2_engine_msg_shown2(const ogs2_engine *eng);
@@ -182,6 +183,20 @@ uint32_t ogs2_engine_image_fail_count(const ogs2_engine *eng);
 const char *ogs2_engine_image_fail_name(const ogs2_engine *eng);
 const char *ogs2_engine_status(const ogs2_engine *eng);
 void ogs2_engine_debug_state(const ogs2_engine *eng, char *buf, size_t cap);
+
+/* SAVE/MSRF.DAT 已读 bitset 格式层（引擎已读状态接线未做）：
+   头 u32 条目数+u32 保留，条目 24B char16 名+u32 bitset 长+u32 偏移，
+   其后 bitset 拼接。decode 时 entries.bits 指向输入缓冲。 */
+typedef struct ogs2_msrf_entry {
+    char name[17];
+    const uint8_t *bits;
+    uint32_t bits_len;
+} ogs2_msrf_entry;
+ogs2_err ogs2_msrf_encode(const ogs2_msrf_entry *entries, uint32_t count,
+                          uint8_t *buf, size_t cap, size_t *out_size);
+ogs2_err ogs2_msrf_decode(const uint8_t *buf, size_t size,
+                          ogs2_msrf_entry *entries, uint32_t cap,
+                          uint32_t *out_count);
 
 #ifdef __cplusplus
 }

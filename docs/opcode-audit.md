@@ -70,6 +70,6 @@
 移植打桩跳过并计数，unknown_count 回归断言为 0（真 SCR 不触发）。
 音频通道 BGM2/SE5/VOICE5，dB 衰减公式 clamp((3*cfg-vol)*10,-10000,0)，
 skip 高速延迟登记补播、0x1111 一次性 SE/语音不播。
-System.sav 等价：G 变量全量+设置，启动读、退出/存档写（自定格式不兼容原版）。
+System.sav：原版格式（config+G 段），启动读、退出/存档写，旧自定格式迁移读取。
 未验：真实 GRP 行序/alpha、SYSG002 尺寸、BOOK 光晕粒子、ANIM 模糊、
 TITLE_A 章节元数据、Ports 真机、iOS 真机布局。

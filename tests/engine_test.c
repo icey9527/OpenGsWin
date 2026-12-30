@@ -3,10 +3,76 @@
 #include <string.h>
 
 #include "ogs2_engine.h"
+#include "ogs2_lzss.h"
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { \
     printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+/* 原版 System.sav G 段读写（测试用）：解 LZSS+XOR 段取 G[idx]，
+   或改值后重编码整文件（返回新缓冲，调用方 free 并更新 size）。 */
+static uint32_t sys_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int32_t sys_g_get(const uint8_t *sys, size_t size, int idx)
+{
+    uint32_t g_len = sys_rd32(sys + 0x338) ^ 0xFFu;
+    uint32_t extra = sys_rd32(sys + 0x33C);
+    uint8_t *seg, *plain;
+    size_t out = 0;
+    int32_t v = -99999;
+    if (900 + (size_t)extra + g_len > size)
+        return v;
+    seg = (uint8_t *)malloc(g_len);
+    plain = (uint8_t *)malloc(20000);
+    memcpy(seg, sys + 900 + extra, g_len);
+    ogs2_xor_inplace(seg, g_len);
+    if (ogs2_lzss_decompress(seg, g_len, plain, 20000, &out) == OGS2_OK &&
+        out == 20000)
+        v = (int32_t)sys_rd32(plain + idx * 4);
+    free(seg);
+    free(plain);
+    return v;
+}
+static uint8_t *sys_g_set(const uint8_t *sys, size_t size, int idx,
+                          int32_t val, size_t *out_size)
+{
+    uint32_t g_len = sys_rd32(sys + 0x338) ^ 0xFFu;
+    uint32_t extra = sys_rd32(sys + 0x33C);
+    uint8_t *seg, *plain, *nseg, *nsys;
+    size_t out = 0, need = 0;
+    if (900 + (size_t)extra + g_len > size)
+        return NULL;
+    seg = (uint8_t *)malloc(g_len);
+    plain = (uint8_t *)malloc(20000);
+    memcpy(seg, sys + 900 + extra, g_len);
+    ogs2_xor_inplace(seg, g_len);
+    if (ogs2_lzss_decompress(seg, g_len, plain, 20000, &out) != OGS2_OK) {
+        free(seg); free(plain);
+        return NULL;
+    }
+    plain[idx * 4] = (uint8_t)val;
+    plain[idx * 4 + 1] = (uint8_t)(val >> 8);
+    plain[idx * 4 + 2] = (uint8_t)(val >> 16);
+    plain[idx * 4 + 3] = (uint8_t)(val >> 24);
+    ogs2_lzss_compress(plain, 20000, NULL, 0, &need);
+    nseg = (uint8_t *)malloc(need);
+    ogs2_lzss_compress(plain, 20000, nseg, need, &out);
+    ogs2_xor_inplace(nseg, need);
+    nsys = (uint8_t *)malloc(900 + extra + need);
+    memcpy(nsys, sys, 900 + extra);
+    memcpy(nsys + 900 + extra, nseg, need);
+    need ^= 0xFFu;
+    nsys[0x338] = (uint8_t)need;
+    nsys[0x339] = (uint8_t)(need >> 8);
+    nsys[0x33A] = (uint8_t)(need >> 16);
+    nsys[0x33B] = (uint8_t)(need >> 24);
+    *out_size = 900 + extra + (need ^ 0xFFu);
+    free(seg); free(plain); free(nseg);
+    return nsys;
+}
 
 static void test_text(void)
 {
@@ -1346,7 +1412,8 @@ int main(int argc, char **argv)
             sys = (uint8_t *)malloc(sys_size);
             CHECK(ogs2_engine_system_save(e1, sys, sys_size,
                                           &sys_size) == OGS2_OK);
-            CHECK(sys[80 + 70 * 4] == 1 && sys[80 + 100 * 4] == 1);
+            CHECK(sys_g_get(sys, sys_size, 70) == 1 &&
+                  sys_g_get(sys, sys_size, 100) == 1);
             ogs2_engine_free(e1);
             e1 = ogs2_engine_new();
             CHECK(ogs2_engine_add_pak(e1, OGS2_PAK_SCR, data,
@@ -1427,7 +1494,14 @@ int main(int argc, char **argv)
                 sys = (uint8_t *)malloc(sys_size);
                 CHECK(ogs2_engine_system_save(e2, sys, sys_size,
                                               &sys_size) == OGS2_OK);
-                sys[80 + 100 * 4] = 1;
+                {
+                    size_t nsize = 0;
+                    uint8_t *nsys = sys_g_set(sys, sys_size, 100, 1, &nsize);
+                    CHECK(nsys != NULL);
+                    free(sys);
+                    sys = nsys;
+                    sys_size = nsize;
+                }
                 CHECK(ogs2_engine_system_load(e2, sys, sys_size) == OGS2_OK);
                 free(sys);
             }

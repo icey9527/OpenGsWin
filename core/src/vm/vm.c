@@ -1,5 +1,6 @@
 #include "ogs2_vm.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1796,3 +1797,211 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
 
 uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm) { return vm ? vm->unknown_count : 0; }
 uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm) { return vm ? vm->name_lookup_miss : 0; }
+
+/* ---------- 原版存档全量状态快照（见 ogs2_vm.h） ---------- */
+
+ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
+                              int32_t *g5000, uint8_t *s500x128,
+                              ogs2_vm_frame_state *frames,
+                              uint32_t *frame_count)
+{
+    uint32_t i, j;
+    if (!vm)
+        return OGS2_ERR_INVAL;
+    if (v5000)
+        memcpy(v5000, vm->vars_v, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    if (g5000)
+        memcpy(g5000, vm->vars_g, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    if (s500x128) {
+        memset(s500x128, 0, OGS2_VM_STR_COUNT * OGS2_VM_STR_MAX);
+        for (i = 0; i < OGS2_VM_STR_COUNT; i++) {
+            size_t len = vm->str_var_lens[i];
+            if (len > OGS2_VM_STR_MAX - 1)
+                len = OGS2_VM_STR_MAX - 1;
+            if (len && vm->str_vars[i])
+                memcpy(s500x128 + i * OGS2_VM_STR_MAX, vm->str_vars[i], len);
+        }
+    }
+    if (frames) {
+        if (!frame_count)
+            return OGS2_ERR_INVAL;
+        for (i = 0; i < vm->frame_count; i++) {
+            const ogs2_frame *fr = &vm->frames[i];
+            ogs2_vm_frame_state *out = &frames[i];
+            memset(out, 0, sizeof(*out));
+            snprintf(out->name, sizeof(out->name), "%s", fr->name);
+            out->ip = fr->ip;
+            out->gosub_ip = fr->gosub_ip;
+            out->gosub_valid = fr->gosub_valid;
+            out->if_count = fr->if_count;
+            for (j = 0; j < fr->if_count && j < OGS2_VM_STATE_IFS; j++) {
+                out->if_depth[j] = fr->ifs[j].depth;
+                out->if_taken[j] = (uint8_t)(fr->ifs[j].taken != 0);
+            }
+        }
+        /* 选择肢等待/收集中：顶帧 ip 回退到 SEL_START(146)，读档后
+           重新收集（原版结构体无选择肢状态）。找不到则保持原 ip。 */
+        if ((vm->pending_choice || vm->collecting) && vm->frame_count > 0) {
+            const ogs2_frame *fr = &vm->frames[vm->frame_count - 1];
+            uint32_t ip = fr->ip;
+            while (ip > 0) {
+                ogs2_instr instr;
+                ip--;
+                if (ogs2_scw_instr_at(fr->scw, ip, &instr) != OGS2_OK)
+                    break;
+                if (instr.opcode == 146) {
+                    frames[vm->frame_count - 1].ip = ip;
+                    break;
+                }
+                if (instr.opcode == 147)
+                    continue; /* SEL_END 本身 */
+                /* 选择肢块内只有 SEL_ITEM(148)/条件等，跨过其它
+                   阻塞类指令说明不在块内，放弃回退 */
+                if (instr.opcode == 103 || instr.opcode == 78 ||
+                    instr.opcode == 88)
+                    break;
+            }
+        }
+        *frame_count = vm->frame_count;
+    }
+    return OGS2_OK;
+}
+
+static ogs2_err vm_import_raw(ogs2_vm *vm, const int32_t *v5000,
+                              const int32_t *g5000,
+                              const uint8_t *s500x128,
+                              const ogs2_vm_frame_state *frames,
+                              uint32_t frame_count)
+{
+    uint32_t i, j;
+    if (v5000)
+        memcpy(vm->vars_v, v5000, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    if (g5000)
+        memcpy(vm->vars_g, g5000, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    if (s500x128) {
+        for (i = 0; i < OGS2_VM_STR_COUNT; i++) {
+            const uint8_t *slot = s500x128 + i * OGS2_VM_STR_MAX;
+            size_t len = 0;
+            while (len < OGS2_VM_STR_MAX && slot[len])
+                len++;
+            free(vm->str_vars[i]);
+            vm->str_vars[i] = NULL;
+            vm->str_var_lens[i] = 0;
+            if (len) {
+                vm->str_vars[i] = (uint8_t *)malloc(len);
+                if (!vm->str_vars[i])
+                    return OGS2_ERR_NOMEM;
+                memcpy(vm->str_vars[i], slot, len);
+                vm->str_var_lens[i] = len;
+            }
+        }
+    }
+    if (frames) {
+        if (frame_count == 0 || frame_count > OGS2_VM_FRAMES)
+            return OGS2_ERR_FORMAT;
+        clear_choices(vm);
+        vm->collecting = 0;
+        vm->pending_choice = 0;
+        vm->done = 0;
+        vm->frame_count = 0;
+        for (i = 0; i < frame_count; i++) {
+            const ogs2_vm_frame_state *in = &frames[i];
+            const ogs2_scw *scw = NULL;
+            ogs2_frame *fr;
+            ogs2_err err;
+            size_t name_len = strlen(in->name);
+            if (name_len == 0 || name_len >= OGS2_VM_NAME_MAX ||
+                in->if_count > OGS2_VM_IFS)
+                return OGS2_ERR_FORMAT;
+            err = load_named(vm, (const uint8_t *)in->name, name_len, &scw);
+            if (err != OGS2_OK || !scw || in->ip > scw->instr_count ||
+                (in->gosub_valid && in->gosub_ip > scw->instr_count))
+                return OGS2_ERR_FORMAT;
+            err = push_script(vm, scw, (const uint8_t *)in->name, name_len);
+            if (err != OGS2_OK)
+                return err;
+            fr = &vm->frames[vm->frame_count - 1];
+            fr->ip = in->ip;
+            fr->gosub_valid = in->gosub_valid != 0;
+            fr->gosub_ip = in->gosub_ip;
+            fr->if_count = in->if_count;
+            for (j = 0; j < in->if_count; j++) {
+                fr->ifs[j].depth = in->if_depth[j];
+                fr->ifs[j].taken = in->if_taken[j] != 0;
+            }
+        }
+    }
+    vm->last_error = OGS2_OK;
+    return OGS2_OK;
+}
+
+ogs2_err ogs2_vm_import_state(ogs2_vm *vm, const int32_t *v5000,
+                              const int32_t *g5000,
+                              const uint8_t *s500x128,
+                              const ogs2_vm_frame_state *frames,
+                              uint32_t frame_count)
+{
+    ogs2_vm *tmp;
+    ogs2_vm swap;
+    ogs2_err err;
+    if (!vm)
+        return OGS2_ERR_INVAL;
+    /* 原子提交：先在副本上导入（副本深拷贝变量/字符串/帧），
+       全部成功才与当前 VM 交换。 */
+    tmp = ogs2_vm_new(&vm->host);
+    if (!tmp)
+        return OGS2_ERR_NOMEM;
+    tmp->rng = vm->rng;
+    tmp->sys_flag = vm->sys_flag;
+    tmp->done = vm->done;
+    tmp->collecting = vm->collecting;
+    tmp->pending_choice = vm->pending_choice;
+    memcpy(tmp->vars_v, vm->vars_v, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    memcpy(tmp->vars_g, vm->vars_g, OGS2_VM_VAR_COUNT * sizeof(int32_t));
+    {
+        uint32_t i;
+        for (i = 0; i < OGS2_VM_STR_COUNT; i++) {
+            if (vm->str_var_lens[i] && vm->str_vars[i]) {
+                tmp->str_vars[i] =
+                    (uint8_t *)malloc(vm->str_var_lens[i]);
+                if (!tmp->str_vars[i]) {
+                    ogs2_vm_free(tmp);
+                    return OGS2_ERR_NOMEM;
+                }
+                memcpy(tmp->str_vars[i], vm->str_vars[i],
+                       vm->str_var_lens[i]);
+                tmp->str_var_lens[i] = vm->str_var_lens[i];
+            }
+        }
+        tmp->frame_count = vm->frame_count;
+        memcpy(tmp->frames, vm->frames,
+               vm->frame_count * sizeof(ogs2_frame));
+        tmp->choice_count = vm->choice_count;
+        for (i = 0; i < vm->choice_count && i < OGS2_VM_CHOICES; i++) {
+            tmp->choices[i] = vm->choices[i];
+            tmp->choices[i].owned_text = NULL;
+            if (vm->choices[i].owned_text && vm->choices[i].text_len) {
+                tmp->choices[i].owned_text =
+                    (uint8_t *)malloc(vm->choices[i].text_len);
+                if (!tmp->choices[i].owned_text) {
+                    ogs2_vm_free(tmp);
+                    return OGS2_ERR_NOMEM;
+                }
+                memcpy(tmp->choices[i].owned_text,
+                       vm->choices[i].owned_text,
+                       vm->choices[i].text_len);
+                tmp->choices[i].text = tmp->choices[i].owned_text;
+            }
+        }
+    }
+    err = vm_import_raw(tmp, v5000, g5000, s500x128, frames, frame_count);
+    if (err != OGS2_OK) {
+        ogs2_vm_free(tmp);
+        return err;
+    }
+    swap = *vm;
+    *vm = *tmp;
+    *tmp = swap;
+    ogs2_vm_free(tmp);
+    return OGS2_OK;
+}
