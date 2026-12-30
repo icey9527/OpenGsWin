@@ -71,11 +71,28 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
                                   int dx, int dy, int sx, int sy,
                                   int w, int h, int global_alpha,
                                   int blur_r);
-/* 色键贴图：像素==colorkey 跳过（原版模式 0x10000000，窗口按钮/
-   等待光标/标题图集/菜单 chip 色键分支）。 */
+/* 色键贴图：像素==colorkey 或像素 alpha==0 跳过，其余不透明拷贝
+   （原版色键模式，窗口按钮/等待光标/TITLE_A 数字/chip 非矩形分支）。 */
 void ogs2_fb_blit_key(ogs2_fb *fb, const ogs2_image *img, int x, int y);
 void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
                            int dx, int dy, int sx, int sy, int w, int h);
+/* 仅全局 alpha 贴图：忽略像素 alpha 平面，整矩形按 global_alpha
+   0..255 与下层混合（原版全局 alpha 模式，如 SYSG400 说明条淡入、
+   BG 的 ANIM 全局淡变；255 即不透明）。 */
+void ogs2_fb_blit_rect_global_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int sx, int sy,
+                                    int w, int h, int global_alpha);
+/* 仅全局加算贴图：忽略像素 alpha 平面，dst=saturate(dst+
+   src*global/255)（如 BOOK 说明条淡入加算）。 */
+void ogs2_fb_blit_rect_global_add(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h, int global_alpha);
+/* alpha-test 贴图：像素 alpha==0 跳过，其余（含半透明）不透明
+   拷贝、不混合；无 alpha 平面视为全不透明（如 SYSG500 面板、
+   SYSG400 图块）。 */
+void ogs2_fb_blit_rect_alpha_test(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h);
 /* 加算贴图：dst=saturate(dst+src*global/255)（原版模式2，如选择
    glow SYSG003 0x122、书本光晕、SYSG400 脉冲、ANIM 闪烁）。 */
 void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,

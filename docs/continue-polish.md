@@ -4,9 +4,13 @@
 
 ## 已做
 
-- logo/主菜单：保持原版首运行 logo→直接正篇、后续主菜单；
-  G70/G100 置位即时落盘 System.sav（dd0c326），防杀进程每次首运行。
-  冷启动两次断言在 engine_test。真机第二次启动进主菜单待验。
+- logo/主菜单（2026-12-31 更正，旧记「首运行 logo、后续主
+  菜单」错误）：exe 初始化读 System.sav 后清 G[70..79]=0，
+  logo 每冷启动都播；G[100]==0 首运行 logo 后跳正篇，
+  G[100]==1 logo 后进主菜单。G70/G100 新置位即时落盘
+  System.sav（dd0c326，防杀进程重走首运行 OP），读入清位
+  不连写。冷启动两次断言在 engine_test（二次运行先 logo
+  357 帧后菜单、落盘恰一次）。真机待验。
 - 菜单 chip 点按：MENU_RUN 转场 tap 跳过并处理本次点选；
   iOS touchesEnded 直达引擎（192acad）。TITLE 菜单 chip 中心 tap
   跳转断言在 engine_test。真机待验。

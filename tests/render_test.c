@@ -374,8 +374,100 @@ static void test_extreme_and_mask(void)
     ogs2_image_free(&red);
 }
 
+/* 混合图集像素回归：同一图集内色键色/非色键色 × alpha 0/128/255
+   混合，逐原语断言。像素行（左上=色键黑）：
+   [0] 黑 a255（色键色） [1] 红 a0 [2] 红 a128 [3] 红 a255
+   [4] 黑 a0（色键色+全透明） [5] 绿 a128
+   下层统一蓝。期望：
+   - 不透明：原色全盖（含 a0 红、色键黑）
+   - 色键：[0][1][4] 透蓝（色键色或 a0），[2][3] 红、[5] 绿不透明
+   - alpha-test：[1][4] 透蓝，[0] 黑、[2][3] 红、[5] 绿不透明
+   - 逐像素 alpha：[0] 黑、[1][4] 透蓝、[2] 红蓝半混合、[3] 红
+   - 仅全局 alpha128：忽略像素 alpha，[1] 红 a0 也半混合、[0] 黑半混合
+   - 仅全局加算128：忽略像素 alpha，[1] 红 a0 也加算、[4] 黑不改变 */
+static void test_blend_atlas(void)
+{
+    ogs2_image img;
+    ogs2_fb fb;
+    static const uint16_t px[6] = {0x0000, 0xF800, 0xF800,
+                                   0xF800, 0x0000, 0x07E0};
+    static const uint8_t al[6] = {255, 0, 128, 255, 0, 128};
+    int i;
+    memset(&img, 0, sizeof(img));
+    img.width = 6; img.height = 1; img.has_alpha = 1;
+    img.px = (uint16_t *)malloc(6 * 2 + 6);
+    img.alpha = (uint8_t *)(img.px + 6);
+    img.colorkey = 0x0000;
+    for (i = 0; i < 6; i++) { img.px[i] = px[i]; img.alpha[i] = al[i]; }
+    CHECK(ogs2_fb_init(&fb, 6, 1) == OGS2_OK);
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect(&fb, &img, 0, 0, 0, 0, 6, 1, 0); /* 不透明 */
+    CHECK(fb.px[0] == 0x0000 && fb.px[1] == 0xF800 && fb.px[4] == 0x0000);
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_key(&fb, &img, 0, 0, 0, 0, 6, 1); /* 色键+a0 */
+    CHECK(fb.px[0] == 0x001F && fb.px[1] == 0x001F && fb.px[4] == 0x001F);
+    CHECK(fb.px[2] == 0xF800 && fb.px[3] == 0xF800 && fb.px[5] == 0x07E0);
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_alpha_test(&fb, &img, 0, 0, 0, 0, 6, 1);
+    CHECK(fb.px[0] == 0x0000); /* 色键色但 a255：不透明黑 */
+    CHECK(fb.px[1] == 0x001F && fb.px[4] == 0x001F);
+    CHECK(fb.px[2] == 0xF800 && fb.px[5] == 0x07E0); /* a128 不混合 */
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect(&fb, &img, 0, 0, 0, 0, 6, 1, 1); /* 逐像素 alpha */
+    CHECK(fb.px[0] == 0x0000 && fb.px[1] == 0x001F && fb.px[3] == 0xF800);
+    CHECK(fb.px[2] == ((15 << 11) | 15)); /* 红 a128 盖蓝 */
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_alpha(&fb, &img, 0, 0, 0, 0, 6, 1, 128);
+    CHECK(fb.px[1] == ((15 << 11) | 15)); /* a0 红也按全局混合 */
+    CHECK(fb.px[0] == 15);                /* 黑 a255 半盖蓝：蓝减半 */
+    CHECK(fb.px[3] == ((15 << 11) | 15));
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_alpha(&fb, &img, 0, 0, 0, 0, 6, 1, 255);
+    CHECK(fb.px[1] == 0xF800 && fb.px[0] == 0x0000); /* 255=不透明 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_alpha(&fb, &img, 0, 0, 0, 0, 6, 1, 0);
+    CHECK(fb.px[3] == 0x001F);
+
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_add(&fb, &img, 0, 0, 0, 0, 6, 1, 128);
+    CHECK(fb.px[1] == ((15 << 11) | 0x001F)); /* a0 红也加算 */
+    CHECK(fb.px[4] == 0x001F);                /* 黑加算不改变 */
+    CHECK(fb.px[5] == ((31 << 5) | 0x001F));  /* 绿 a128 同样全加算 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_add(&fb, &img, 0, 0, 0, 0, 6, 1, 0);
+    CHECK(fb.px[3] == 0x001F);
+
+    /* 无 alpha 平面：alpha-test 全不透明，色键只判色键色 */
+    img.alpha = NULL; img.has_alpha = 0;
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_alpha_test(&fb, &img, 0, 0, 0, 0, 6, 1);
+    CHECK(fb.px[0] == 0x0000 && fb.px[1] == 0xF800);
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_key(&fb, &img, 0, 0, 0, 0, 6, 1);
+    CHECK(fb.px[0] == 0x001F && fb.px[1] == 0xF800);
+
+    /* 极端坐标：新原语不溢出、不动底图 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_global_alpha(&fb, &img, INT_MIN, 0, 0, 0,
+                                   INT_MAX, 1, 128);
+    ogs2_fb_blit_rect_global_add(&fb, &img, 0, INT_MIN, INT_MIN, 0,
+                                 INT_MAX, INT_MAX, 128);
+    ogs2_fb_blit_rect_alpha_test(&fb, &img, INT_MAX, 0, INT_MIN, 0,
+                                 INT_MAX, 1);
+    CHECK(fb.px[0] == 0x001F && fb.px[5] == 0x001F);
+
+    ogs2_fb_free(&fb);
+    ogs2_image_free(&img);
+}
+
 int main(void)
 {
+    test_blend_atlas();
     test_grp_32();
     test_grp_24_8();
     test_grp_negative();

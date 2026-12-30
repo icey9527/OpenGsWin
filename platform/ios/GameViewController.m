@@ -893,8 +893,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     /* 上/下滑在 touchesEnded 按位移判定滚轮 */
 
     /* iOS 后台/杀进程不走 viewWillDisappear/dealloc：System.sav 必须
-       在 resign/background/terminate 时落盘，否则 G[70]/G[100] 每次
-       启动都是首运行（logo 反复、永远进不了主菜单）。 */
+       在 resign/background/terminate 时落盘，否则 G[100] 每次
+       启动都是首运行（logo 后重走 OP、永远进不了主菜单；
+       logo 本身每冷启动都播，读入清 G[70..79]）。 */
     [[NSNotificationCenter defaultCenter]
         addObserver:self selector:@selector(saveSystem)
                name:UIApplicationWillResignActiveNotification object:nil];
@@ -1396,7 +1397,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         ogs2_engine_update(_engine, dt); /* 菜单暂停；按住快进时照常推进 */
     _frameCount++;
     if (_frameCount == 120 || _frameCount % 600 == 0)
-        [self saveSystem]; /* 首运行 G[70]/G[100] 尽早落盘，防杀进程重演 logo */
+        [self saveSystem]; /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播 */
     [self presentFrame];
 }
 
