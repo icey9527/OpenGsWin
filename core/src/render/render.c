@@ -191,14 +191,16 @@ void ogs2_fb_fill_rect(ogs2_fb *fb, int x, int y, int w, int h,
                        uint16_t color)
 {
     int x0, y0, x1, y1, xx, yy;
+    long long ex, ey;
     if (!fb || !fb->px || w <= 0 || h <= 0)
         return;
-    if (x + w < x || y + h < y)
-        return;
-    x0 = x < 0 ? 0 : x;
-    y0 = y < 0 ? 0 : y;
-    x1 = x + w > fb->width ? fb->width : x + w;
-    y1 = y + h > fb->height ? fb->height : y + h;
+    /* 坐标可来自脚本极端值：用 64 位求交，禁止 x+w 溢出 UB。 */
+    ex = (long long)x + w;
+    ey = (long long)y + h;
+    x0 = x < 0 ? 0 : x > fb->width ? fb->width : x;
+    y0 = y < 0 ? 0 : y > fb->height ? fb->height : y;
+    x1 = ex < 0 ? 0 : ex > fb->width ? fb->width : (int)ex;
+    y1 = ey < 0 ? 0 : ey > fb->height ? fb->height : (int)ey;
     for (yy = y0; yy < y1; yy++) {
         uint16_t *dst = fb->px + (size_t)yy * fb->width;
         for (xx = x0; xx < x1; xx++)
@@ -206,20 +208,47 @@ void ogs2_fb_fill_rect(ogs2_fb *fb, int x, int y, int w, int h,
     }
 }
 
+/* 源矩形贴图裁剪：目标矩形 [dx,dx+w) 与帧缓冲、源图三方求交。
+   全部 64 位运算，脚本给 INT_MIN/INT_MAX 坐标也不溢出（原版
+   FUN_00428650 非缩放裁剪同义，含翻转矩形本移植未实现）。 */
+static int clip_rect(const ogs2_fb *fb, const ogs2_image *img,
+                     int dx, int dy, int sx, int sy, int w, int h,
+                     int *odx, int *ody, int *osx, int *osy,
+                     int *ow, int *oh)
+{
+    long long lo_x, hi_x, lo_y, hi_y;
+    if (w <= 0 || h <= 0 || img->width <= 0 || img->height <= 0)
+        return 0;
+    lo_x = dx;
+    if (lo_x < 0) lo_x = 0;
+    if (lo_x < (long long)dx - sx) lo_x = (long long)dx - sx;
+    hi_x = (long long)dx + w;
+    if (hi_x > fb->width) hi_x = fb->width;
+    if (hi_x > (long long)dx - sx + img->width)
+        hi_x = (long long)dx - sx + img->width;
+    lo_y = dy;
+    if (lo_y < 0) lo_y = 0;
+    if (lo_y < (long long)dy - sy) lo_y = (long long)dy - sy;
+    hi_y = (long long)dy + h;
+    if (hi_y > fb->height) hi_y = fb->height;
+    if (hi_y > (long long)dy - sy + img->height)
+        hi_y = (long long)dy - sy + img->height;
+    if (hi_x <= lo_x || hi_y <= lo_y)
+        return 0;
+    *odx = (int)lo_x;
+    *ody = (int)lo_y;
+    *osx = (int)(sx + (lo_x - dx));
+    *osy = (int)(sy + (lo_y - dy));
+    *ow = (int)(hi_x - lo_x);
+    *oh = (int)(hi_y - lo_y);
+    return 1;
+}
+
 static int clip_blit(const ogs2_fb *fb, const ogs2_image *img, int x, int y,
                      int *sx, int *sy, int *dx, int *dy, int *w, int *h)
 {
-    *sx = x < 0 ? -x : 0;
-    *sy = y < 0 ? -y : 0;
-    *dx = x < 0 ? 0 : x;
-    *dy = y < 0 ? 0 : y;
-    *w = img->width - *sx;
-    *h = img->height - *sy;
-    if (*w > fb->width - *dx)
-        *w = fb->width - *dx;
-    if (*h > fb->height - *dy)
-        *h = fb->height - *dy;
-    return *w > 0 && *h > 0;
+    return clip_rect(fb, img, x, y, 0, 0, img->width, img->height,
+                     dx, dy, sx, sy, w, h);
 }
 
 void ogs2_fb_blit(ogs2_fb *fb, const ogs2_image *img, int x, int y)
@@ -269,21 +298,11 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
                        int dx, int dy, int sx, int sy, int w, int h,
                        int alpha)
 {
-    int xx, yy, cw, ch;
+    int xx, yy;
     if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0)
         return;
-    /* 一次裁剪到源图与帧缓冲交集，内层无分支检查。 */
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    cw = img->width - sx;
-    if (w > cw) w = cw;
-    if (w > fb->width - dx) w = fb->width - dx;
-    ch = img->height - sy;
-    if (h > ch) h = ch;
-    if (h > fb->height - dy) h = fb->height - dy;
-    if (w <= 0 || h <= 0)
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
         return;
     if (!alpha || !img->alpha) {
         for (yy = 0; yy < h; yy++)
@@ -309,23 +328,14 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
                              int dx, int dy, int sx, int sy, int w, int h,
                              int global_alpha)
 {
-    int xx, yy, cw, ch;
+    int xx, yy;
     if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
         global_alpha <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    cw = img->width - sx;
-    if (w > cw) w = cw;
-    if (w > fb->width - dx) w = fb->width - dx;
-    ch = img->height - sy;
-    if (h > ch) h = ch;
-    if (h > fb->height - dy) h = fb->height - dy;
-    if (w <= 0 || h <= 0)
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
         return;
     for (yy = 0; yy < h; yy++) {
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
@@ -341,17 +351,34 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
     }
 }
 
-/* 水平盒模糊：逐行滑动窗口和，采样 x 钳制到源矩形 [sx,sx+w)
-   （边缘复制）。通道展开 8bit 求平均（四舍五入），alpha 无平面
-   时恒 255。原版 alpha+2r=256，r 最大 128，滑动和 O(w)。 */
+/* 水平盒模糊：逐行滑动窗口和。采样越过源矩形左右界时继续读
+   源图相邻像素，只在源图（原版 surface）边界复制边缘——原版
+   FUN_00432b30/432d80/433060 的 param7/param8 是距 surface
+   左右界的可用像素数，不是距源矩形的。平均用原版定点式
+   (sum*(65536/win)+0x8000)>>16；通道 565 位复制展开到 8bit。
+   alpha 无平面时恒 255。原版 alpha+2r=256，r 最大 128。 */
+static void blur_sample(const ogs2_image *img, int syy, long long cx,
+                        long *sr, long *sg, long *sb, long *sa, int sign)
+{
+    int x = cx < 0 ? 0 : cx >= img->width ? img->width - 1 : (int)cx;
+    size_t si = (size_t)syy * (size_t)img->width + (size_t)x;
+    uint16_t px = img->px[si];
+    int r5 = (px >> 11) & 31, g6 = (px >> 5) & 63, b5 = px & 31;
+    *sr += sign * ((r5 << 3) | (r5 >> 2));
+    *sg += sign * ((g6 << 2) | (g6 >> 4));
+    *sb += sign * ((b5 << 3) | (b5 >> 2));
+    *sa += sign * (img->alpha ? img->alpha[si] : 255);
+}
+
 void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
                                   int dx, int dy, int sx, int sy,
                                   int w, int h, int global_alpha,
                                   int blur_r)
 {
-    int xx, yy, win;
+    long long yy, yy0, yy1, xx0, xx1;
+    int win, scale;
     if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
-        global_alpha <= 0)
+        global_alpha <= 0 || img->width <= 0 || img->height <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
@@ -363,90 +390,89 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
     if (blur_r > 512)
         blur_r = 512;
     win = 2 * blur_r + 1;
-    for (yy = 0; yy < h; yy++) {
-        int ty = dy + yy, syy = sy + yy, k;
+    scale = 65536 / win;
+    /* 只遍历目标在帧缓冲内、源行在图内的行列（64 位求界防溢出） */
+    yy0 = 0;
+    if (yy0 < -(long long)dy) yy0 = -(long long)dy;
+    if (yy0 < -(long long)sy) yy0 = -(long long)sy;
+    yy1 = h;
+    if (yy1 > (long long)fb->height - dy) yy1 = (long long)fb->height - dy;
+    if (yy1 > (long long)img->height - sy) yy1 = (long long)img->height - sy;
+    xx0 = 0;
+    if (xx0 < -(long long)dx) xx0 = -(long long)dx;
+    xx1 = w;
+    if (xx1 > (long long)fb->width - dx) xx1 = (long long)fb->width - dx;
+    if (xx1 <= xx0)
+        return;
+    for (yy = yy0; yy < yy1; yy++) {
+        int ty = (int)(dy + yy), syy = (int)(sy + yy), k;
         long sr = 0, sg = 0, sb = 0, sa = 0;
-        if (ty < 0 || ty >= fb->height || syy < 0 || syy >= img->height)
-            continue;
-        for (k = -blur_r; k <= blur_r; k++) {
-            int cx = k < 0 ? 0 : k >= w ? w - 1 : k;
-            size_t si = (size_t)syy * img->width + (sx + cx);
-            uint16_t p = (sx + cx >= 0 && sx + cx < img->width)
-                             ? img->px[si] : 0;
-            sr += ((p >> 11) & 31) << 3;
-            sg += ((p >> 5) & 63) << 2;
-            sb += (p & 31) << 3;
-            sa += img->alpha && sx + cx >= 0 && sx + cx < img->width
-                      ? img->alpha[si] : 255;
-        }
-        for (xx = 0; xx < w; xx++) {
-            int tx = dx + xx;
-            if (tx >= 0 && tx < fb->width) {
-                int a = div255((int)((sa + win / 2) / win) *
-                               global_alpha);
-                if (a > 0) {
-                    uint16_t src = ogs2_rgb565(
-                        (int)((sr + win / 2) / win),
-                        (int)((sg + win / 2) / win),
-                        (int)((sb + win / 2) / win));
-                    uint16_t *dst =
-                        &fb->px[(size_t)ty * fb->width + tx];
-                    *dst = a == 255 ? src : blend565(*dst, src, a);
-                }
+        long long xx;
+        for (k = -blur_r; k <= blur_r; k++)
+            blur_sample(img, syy, (long long)sx + xx0 + k,
+                        &sr, &sg, &sb, &sa, 1);
+        for (xx = xx0; xx < xx1; xx++) {
+            int tx = (int)(dx + xx);
+            int a = div255((int)(((long long)sa * scale + 0x8000) >> 16) *
+                           global_alpha);
+            if (a > 0) {
+                uint16_t src = ogs2_rgb565(
+                    (int)(((long long)sr * scale + 0x8000) >> 16),
+                    (int)(((long long)sg * scale + 0x8000) >> 16),
+                    (int)(((long long)sb * scale + 0x8000) >> 16));
+                uint16_t *dst = &fb->px[(size_t)ty * fb->width + tx];
+                *dst = a == 255 ? src : blend565(*dst, src, a);
             }
-            if (xx + 1 < w) {
-                int ox = xx - blur_r, nx = xx + blur_r + 1, c;
-                size_t si;
-                uint16_t p;
-                c = ox < 0 ? 0 : ox;
-                si = (size_t)syy * img->width + (sx + c);
-                p = (sx + c >= 0 && sx + c < img->width) ? img->px[si] : 0;
-                sr -= ((p >> 11) & 31) << 3;
-                sg -= ((p >> 5) & 63) << 2;
-                sb -= (p & 31) << 3;
-                sa -= img->alpha && sx + c >= 0 && sx + c < img->width
-                          ? img->alpha[si] : 255;
-                c = nx >= w ? w - 1 : nx;
-                si = (size_t)syy * img->width + (sx + c);
-                p = (sx + c >= 0 && sx + c < img->width) ? img->px[si] : 0;
-                sr += ((p >> 11) & 31) << 3;
-                sg += ((p >> 5) & 63) << 2;
-                sb += (p & 31) << 3;
-                sa += img->alpha && sx + c >= 0 && sx + c < img->width
-                          ? img->alpha[si] : 255;
+            if (xx + 1 < xx1) {
+                blur_sample(img, syy, (long long)sx + xx - blur_r,
+                            &sr, &sg, &sb, &sa, -1);
+                blur_sample(img, syy, (long long)sx + xx + blur_r + 1,
+                            &sr, &sg, &sb, &sa, 1);
             }
         }
     }
 }
 
-void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
-                               int dx, int dy, int dw, int dh,
-                               int global_alpha)
+/* 源矩形缩放贴图（最近邻）：原版贴图分发 dst/src 矩形尺寸不同
+   即缩放（FUN_004289e0 16.16 定点步进裁剪），GsWin5 图层源
+   矩形与目标尺寸不一致时走此路，不再裁剪冒充。 */
+void ogs2_fb_blit_rect_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int dw, int dh,
+                                    int sx, int sy, int sw, int sh,
+                                    int global_alpha)
 {
-    int xx, yy;
+    long long yy, yy0, yy1, xx0, xx1;
     if (!fb || !fb->px || !img || !img->px || dw <= 0 || dh <= 0 ||
-        global_alpha <= 0 || img->width <= 0 || img->height <= 0)
+        sw <= 0 || sh <= 0 || global_alpha <= 0 ||
+        img->width <= 0 || img->height <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
-    for (yy = 0; yy < dh; yy++) {
-        int ty = dy + yy;
-        int sy;
-        if (ty < 0 || ty >= fb->height)
+    yy0 = 0;
+    if (yy0 < -(long long)dy) yy0 = -(long long)dy;
+    yy1 = dh;
+    if (yy1 > (long long)fb->height - dy) yy1 = (long long)fb->height - dy;
+    xx0 = 0;
+    if (xx0 < -(long long)dx) xx0 = -(long long)dx;
+    xx1 = dw;
+    if (xx1 > (long long)fb->width - dx) xx1 = (long long)fb->width - dx;
+    for (yy = yy0; yy < yy1; yy++) {
+        int ty = (int)(dy + yy);
+        long long syy = (long long)sy + yy * sh / dh;
+        long long xx;
+        if (syy < 0 || syy >= img->height)
             continue;
-        sy = yy * img->height / dh;
-        for (xx = 0; xx < dw; xx++) {
-            int tx = dx + xx;
-            int sx, a;
+        for (xx = xx0; xx < xx1; xx++) {
+            int tx = (int)(dx + xx), a;
+            long long sxx = (long long)sx + xx * sw / dw;
+            size_t si;
             uint16_t src;
-            if (tx < 0 || tx >= fb->width)
+            if (sxx < 0 || sxx >= img->width)
                 continue;
-            sx = xx * img->width / dw;
-            src = img->px[(size_t)sy * img->width + sx];
-            a = img->alpha
-                    ? div255(img->alpha[(size_t)sy * img->width + sx] *
-                             global_alpha)
-                    : global_alpha;
+            si = (size_t)syy * (size_t)img->width + (size_t)sxx;
+            src = img->px[si];
+            a = img->alpha ? div255(img->alpha[si] * global_alpha)
+                           : global_alpha;
             if (a == 0)
                 continue;
             fb->px[(size_t)ty * fb->width + tx] =
@@ -455,6 +481,17 @@ void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                                     src, a);
         }
     }
+}
+
+void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
+                               int dx, int dy, int dw, int dh,
+                               int global_alpha)
+{
+    if (!img)
+        return;
+    ogs2_fb_blit_rect_scaled_alpha(fb, img, dx, dy, dw, dh,
+                                   0, 0, img->width, img->height,
+                                   global_alpha);
 }
 
 
@@ -472,18 +509,11 @@ static uint16_t add565(uint16_t dst, uint16_t src, int a)
 void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
                            int dx, int dy, int sx, int sy, int w, int h)
 {
-    int xx, yy, cw, ch;
+    int xx, yy;
     if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0)
         return;
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    cw = img->width - sx; if (w > cw) w = cw;
-    if (w > fb->width - dx) w = fb->width - dx;
-    ch = img->height - sy; if (h > ch) h = ch;
-    if (h > fb->height - dy) h = fb->height - dy;
-    if (w <= 0 || h <= 0)
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
         return;
     for (yy = 0; yy < h; yy++) {
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
@@ -505,21 +535,14 @@ void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
                            int dx, int dy, int sx, int sy, int w, int h,
                            int global_alpha)
 {
-    int xx, yy, cw, ch;
+    int xx, yy;
     if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
         global_alpha <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    cw = img->width - sx; if (w > cw) w = cw;
-    if (w > fb->width - dx) w = fb->width - dx;
-    ch = img->height - sy; if (h > ch) h = ch;
-    if (h > fb->height - dy) h = fb->height - dy;
-    if (w <= 0 || h <= 0)
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
         return;
     for (yy = 0; yy < h; yy++) {
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
@@ -538,24 +561,28 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
                              int dx, int dy, int dw, int dh,
                              int global_alpha)
 {
-    int xx, yy;
+    long long yy, yy0, yy1, xx0, xx1;
     if (!fb || !fb->px || !img || !img->px || dw <= 0 || dh <= 0 ||
         global_alpha <= 0 || img->width <= 0 || img->height <= 0)
         return;
     if (global_alpha > 255)
         global_alpha = 255;
-    for (yy = 0; yy < dh; yy++) {
-        int ty = dy + yy, sy;
-        if (ty < 0 || ty >= fb->height)
-            continue;
-        sy = yy * img->height / dh;
-        for (xx = 0; xx < dw; xx++) {
-            int tx = dx + xx, sx, a;
-            size_t si;
-            if (tx < 0 || tx >= fb->width)
-                continue;
-            sx = xx * img->width / dw;
-            si = (size_t)sy * img->width + sx;
+    yy0 = 0;
+    if (yy0 < -(long long)dy) yy0 = -(long long)dy;
+    yy1 = dh;
+    if (yy1 > (long long)fb->height - dy) yy1 = (long long)fb->height - dy;
+    xx0 = 0;
+    if (xx0 < -(long long)dx) xx0 = -(long long)dx;
+    xx1 = dw;
+    if (xx1 > (long long)fb->width - dx) xx1 = (long long)fb->width - dx;
+    for (yy = yy0; yy < yy1; yy++) {
+        int ty = (int)(dy + yy);
+        int syy = (int)(yy * img->height / dh);
+        long long xx;
+        for (xx = xx0; xx < xx1; xx++) {
+            int tx = (int)(dx + xx), a;
+            int sxx = (int)(xx * img->width / dw);
+            size_t si = (size_t)syy * (size_t)img->width + (size_t)sxx;
             a = img->alpha ? div255(img->alpha[si] * global_alpha)
                            : global_alpha;
             if (a)
@@ -611,14 +638,22 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
         for (x = 0; x < dst->width; x++) {
             size_t i = (size_t)y * (size_t)dst->width + (size_t)x;
             int m = 255, t;
-            if (mask && mask->px && x < mask->width && y < mask->height) {
+            if (mask && mask->index && x < mask->width &&
+                y < mask->height) {
+                /* MASK opcode120 以 8bpp 加载（FUN_004071b0 type1），
+                   原版掩膜 worker FUN_00433c90 直接用掩膜字节查表，
+                   即索引值本身，不是调色板 RGB 平均。 */
+                m = mask->index[(size_t)y * (size_t)mask->width + x];
+            } else if (mask && mask->px && x < mask->width &&
+                       y < mask->height) {
                 uint16_t px = mask->px[(size_t)y * (size_t)mask->width + x];
                 int r = ((px >> 11) & 31) << 3;
                 int g = ((px >> 5) & 63) << 2;
                 int bl = (px & 31) << 3;
                 m = (r + g + bl) / 3;
             }
-            /* 原版 430c50：m<p-1 全过渡，软边内线性，之后未过渡。 */
+            /* m<progress-1 全过渡，软边内线性，之后未过渡（软边公式
+               出处为转场 update，伪C 缺失段，未逐指令确证）。 */
             if (m < progress - 1)
                 t = 255;
             else if (m >= progress - 1 + softness)

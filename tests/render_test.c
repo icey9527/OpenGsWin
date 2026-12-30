@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ogs2_render.h"
+#include <limits.h>
 
 static int fails;
 
@@ -300,6 +301,79 @@ static void test_blur(void)
     ogs2_image_free(&img);
 }
 
+static void test_extreme_and_mask(void)
+{
+    ogs2_fb fb, a, b;
+    ogs2_image red = solid_image(2, 2, 255, 0, 0, 255);
+    ogs2_image mask;
+    int i;
+    CHECK(ogs2_fb_init(&fb, 4, 4) == OGS2_OK);
+    /* 极端坐标不得溢出/崩溃（UBSan 回归）：完全在外不动底图，
+       跨界大矩形正确裁剪 */
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit(&fb, &red, INT_MIN, INT_MIN);
+    ogs2_fb_blit_rect(&fb, &red, INT_MAX, 0, INT_MIN, 0, INT_MAX, 2, 0);
+    ogs2_fb_blit_rect_alpha(&fb, &red, 0, INT_MIN, 0, INT_MAX, 2,
+                            INT_MAX, 255);
+    ogs2_fb_blit_rect_key(&fb, &red, INT_MIN, 0, 0, 0, INT_MAX, 2);
+    ogs2_fb_blit_rect_add(&fb, &red, 0, 0, INT_MIN, INT_MIN,
+                          INT_MAX, INT_MAX, 255);
+    ogs2_fb_blit_scaled_alpha(&fb, &red, INT_MIN, 0, INT_MAX, 2, 255);
+    ogs2_fb_blit_scaled_add(&fb, &red, 0, INT_MIN, 2, INT_MAX, 255);
+    ogs2_fb_blit_rect_blur_alpha(&fb, &red, INT_MIN, 0, 0, 0,
+                                 INT_MAX, 2, 255, 8);
+    CHECK(fb.px[0] == 0 && fb.px[15] == 0);
+    ogs2_fb_fill_rect(&fb, -2, -2, INT_MAX, INT_MAX, 0x07E0);
+    CHECK(fb.px[0] == 0x07E0 && fb.px[15] == 0x07E0);
+    ogs2_fb_fill_rect(&fb, INT_MAX, INT_MAX, INT_MAX, INT_MAX, 0xF800);
+    CHECK(fb.px[15] == 0x07E0);
+    /* 源矩形缩放：2x1 红蓝缩到 4x1 最近邻复制 */
+    {
+        ogs2_image rb = solid_image(2, 1, 255, 0, 0, 255);
+        rb.px[1] = 0x001F;
+        ogs2_fb_clear(&fb, 0);
+        ogs2_fb_blit_rect_scaled_alpha(&fb, &rb, 0, 0, 4, 1,
+                                       0, 0, 2, 1, 255);
+        CHECK(fb.px[0] == 0xF800 && fb.px[1] == 0xF800);
+        CHECK(fb.px[2] == 0x001F && fb.px[3] == 0x001F);
+        ogs2_image_free(&rb);
+    }
+    /* 模糊越过源矩形读相邻像素（原版 surface 边缘才复制）：
+       5x1 黑黑白黑黑，只贴 sx=0,w=2,r=1，x=1 窗口含白像素 */
+    {
+        ogs2_image img;
+        memset(&img, 0, sizeof(img));
+        img.width = 5; img.height = 1;
+        img.px = (uint16_t *)malloc(5 * 2);
+        for (i = 0; i < 5; i++) img.px[i] = 0;
+        img.px[2] = 0xFFFF;
+        ogs2_fb_clear(&fb, 0);
+        ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 2, 1,
+                                     255, 1);
+        CHECK(fb.px[0] == 0);
+        CHECK(fb.px[1] == ogs2_rgb565(85, 85, 85)); /* 渗入矩形外白 */
+        ogs2_image_free(&img);
+    }
+    /* 掩膜 8bpp 用索引值而非调色板平均：索引 0 全过渡，
+       调色板色故意设白（平均 255 会不过渡） */
+    memset(&mask, 0, sizeof(mask));
+    mask.width = 4; mask.height = 4; mask.src_bpp = 8;
+    mask.px = (uint16_t *)malloc(4 * 4 * 2 + 4 * 4);
+    mask.index = (uint8_t *)(mask.px + 16);
+    for (i = 0; i < 16; i++) { mask.px[i] = 0xFFFF; mask.index[i] = 0; }
+    CHECK(ogs2_fb_init(&a, 4, 4) == OGS2_OK);
+    CHECK(ogs2_fb_init(&b, 4, 4) == OGS2_OK);
+    ogs2_fb_clear(&a, 0xF800);
+    ogs2_fb_clear(&b, 0x001F);
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
+    CHECK(fb.px[0] == 0x001F);
+    ogs2_image_free(&mask);
+    ogs2_fb_free(&a);
+    ogs2_fb_free(&b);
+    ogs2_fb_free(&fb);
+    ogs2_image_free(&red);
+}
+
 int main(void)
 {
     test_grp_32();
@@ -309,6 +383,7 @@ int main(void)
     test_fade();
     test_key_add();
     test_blur();
+    test_extreme_and_mask();
     printf("render tests: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }
