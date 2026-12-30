@@ -193,7 +193,28 @@ static int save_write_cb(void *user, int slot,
     f = fopen(path, "wb");
     if (!f)
         return 0;
-    fwrite(data, 1, size, f);
+    if (fwrite(data, 1, size, f) != size) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static int system_write_cb(void *user, const uint8_t *data, size_t size)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    FILE *f;
+    mkdir(sh->save_dir, 0777);
+    snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
+    f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    if (fwrite(data, 1, size, f) != size) {
+        fclose(f);
+        return 0;
+    }
     fclose(f);
     return 1;
 }
@@ -332,7 +353,7 @@ static void draw_menu(shell *sh, uint16_t *fb)
                                          : ogs2_rgb565(255, 255, 255);
         switch (i) {
         case 0: snprintf(line, sizeof(line), "Encoding: %s", enc_name(st->encoding)); break;
-        case 1: snprintf(line, sizeof(line), "Text speed: %d ms", st->text_speed); break;
+        case 1: snprintf(line, sizeof(line), "Text speed: %d ms", st->text_speed_level * 20); break;
         case 2: snprintf(line, sizeof(line), "Scale: %s",
                          st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer"); break;
         case 3: snprintf(line, sizeof(line), "Volume: %d", st->volume); break;
@@ -358,7 +379,6 @@ static int menu_adjust(shell *sh, int dir)
         st->text_speed_level += dir;
         if (st->text_speed_level < 0) st->text_speed_level = 0;
         if (st->text_speed_level > 3) st->text_speed_level = 3;
-        st->text_speed = st->text_speed_level * 20;
         break;
     case 2:
         st->scale = st->scale == OGS2_SCALE_FIT ? OGS2_SCALE_INTEGER
@@ -406,12 +426,7 @@ static int action_confirm(shell *sh)
         ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
         sh->choice_sel = 0;
     } else if (n > 0) {
-        int x, y, w, h;
-        if (sh->choice_sel < 0 || sh->choice_sel >= (int)n)
-            sh->choice_sel = 0;
-        ogs2_engine_choice_rect(sh->eng, (uint32_t)sh->choice_sel,
-                                &x, &y, &w, &h);
-        ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
+        ogs2_engine_choice_confirm(sh->eng); /* 确认只选 hover */
     } else {
         ogs2_engine_tap(sh->eng, OGS2_LOGICAL_W / 2, OGS2_LOGICAL_H - 40);
     }
@@ -513,6 +528,7 @@ int main(int argc, char **argv)
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/saves", dir);
     ogs2_engine_set_save_cb(sh.eng, save_info_cb, save_load_cb, &sh);
     ogs2_engine_set_save_write_cb(sh.eng, save_write_cb);
+    ogs2_engine_set_system_write_cb(sh.eng, system_write_cb);
     snprintf(path, sizeof(path), "%s/game", dir);
     load_dir(&sh, path);
     if (game_dir_arg)

@@ -376,7 +376,7 @@ ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
     (void)fade_ms; /* 原版无淡入 */
     if (kind == OGS2_AUDIO_SE) {
         int i;
-        for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
+        for (i = 0; i < OGS2_AUDIO_UI_SE_CHAN; i++) /* 不占 UI 通道 */
             if (!ogs2_audio_playing_chan(a, kind, i))
                 return ogs2_audio_play_chan(a, kind, i, data, size, loop, 0, 0, 0);
         return ogs2_audio_play_chan(a, kind, 0, data, size, loop, 0, 0, 0);

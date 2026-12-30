@@ -341,6 +341,44 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
     }
 }
 
+void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
+                               int dx, int dy, int dw, int dh,
+                               int global_alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || dw <= 0 || dh <= 0 ||
+        global_alpha <= 0 || img->width <= 0 || img->height <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    for (yy = 0; yy < dh; yy++) {
+        int ty = dy + yy;
+        int sy;
+        if (ty < 0 || ty >= fb->height)
+            continue;
+        sy = yy * img->height / dh;
+        for (xx = 0; xx < dw; xx++) {
+            int tx = dx + xx;
+            int sx, a;
+            uint16_t src;
+            if (tx < 0 || tx >= fb->width)
+                continue;
+            sx = xx * img->width / dw;
+            src = img->px[(size_t)sy * img->width + sx];
+            a = img->alpha
+                    ? div255(img->alpha[(size_t)sy * img->width + sx] *
+                             global_alpha)
+                    : global_alpha;
+            if (a == 0)
+                continue;
+            fb->px[(size_t)ty * fb->width + tx] =
+                a == 255 ? src
+                         : blend565(fb->px[(size_t)ty * fb->width + tx],
+                                    src, a);
+        }
+    }
+}
+
 void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
                          uint16_t color, int alpha)
 {

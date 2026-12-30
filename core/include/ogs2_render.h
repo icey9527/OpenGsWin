@@ -59,6 +59,10 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
 void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
                              int dx, int dy, int sx, int sy, int w, int h,
                              int global_alpha);
+/* 整图缩放贴图（最近邻）并乘全局 alpha：选择肢入场/退出居中缩放。 */
+void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
+                               int dx, int dy, int dw, int dh,
+                               int global_alpha);
 /* dst = src 按 alpha 0..255 与纯色混合（淡入/淡出/压暗）。 */
 void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
                          uint16_t color, int alpha);

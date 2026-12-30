@@ -63,6 +63,7 @@
                   size:(size_t *)size;
 - (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
                    size:(size_t)size;
+- (int)systemWriteData:(const uint8_t *)data size:(size_t)size;
 - (void)flashMessage:(NSString *)message;
 @end
 
@@ -108,6 +109,11 @@ static int save_write_cb(void *user, int slot,
 {
     return [(GameViewController *)user saveWriteForSlot:slot
                                                    data:data size:size];
+}
+
+static int system_write_cb(void *user, const uint8_t *data, size_t size)
+{
+    return [(GameViewController *)user systemWriteData:data size:size];
 }
 
 @implementation GameViewController
@@ -298,7 +304,7 @@ static int save_write_cb(void *user, int slot,
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
 {
     NSData *d;
-    if (!info || slot < 0 || slot >= 100)
+    if (!info || slot < 0 || slot >= 200) /* 含快存102 */
         return 0;
     memset(info, 0, sizeof(*info));
     info->chapter = -1;
@@ -372,6 +378,7 @@ static int save_write_cb(void *user, int slot,
     ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
     ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
     ogs2_engine_set_save_write_cb(_engine, save_write_cb);
+    ogs2_engine_set_system_write_cb(_engine, system_write_cb);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     {
@@ -526,6 +533,15 @@ static int save_write_cb(void *user, int slot,
 {
     [super viewWillAppear:animated];
     [self startAudio];
+}
+
+- (int)systemWriteData:(const uint8_t *)data size:(size_t)size
+{
+    if (!_docsDir)
+        return 0;
+    NSData *d = [NSData dataWithBytes:data length:size];
+    return [d writeToFile:[_docsDir stringByAppendingPathComponent:
+                           @"System.sav"] atomically:YES];
 }
 
 - (void)saveSystem
@@ -868,6 +884,7 @@ static int save_write_cb(void *user, int slot,
         [l setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
         [l setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         [l setText:[self cleanText:[self decodeText:text length:len]]];
+        [l setAlpha:ogs2_engine_choice_factor(_engine, i) / 256.0];
         [l setFrame:CGRectMake(gr.origin.x + x * scale,
                                gr.origin.y + (y + (h - OGS2_MSG_FONT_PX) / 2) * scale,
                                w * scale, OGS2_MSG_FONT_PX * scale)];
@@ -1040,7 +1057,9 @@ static int save_write_cb(void *user, int slot,
         [NSString stringWithFormat:@"编码: %@",
             s->encoding == OGS2_ENCODING_CP932 ? @"CP932" :
             s->encoding == OGS2_ENCODING_CP936 ? @"CP936" : @"UTF-8"],
-        [NSString stringWithFormat:@"文字速度: %d ms/字", s->text_speed],
+        [NSString stringWithFormat:@"文字速度: %d ms/字",
+            (int[]){0, 20, 40, 60}[s->text_speed_level < 0 ? 0 :
+                s->text_speed_level > 3 ? 3 : s->text_speed_level]],
         [NSString stringWithFormat:@"缩放: %@",
             s->scale == OGS2_SCALE_INTEGER ? @"整数倍" : @"等比铺满"],
         [NSString stringWithFormat:@"音量: %d", s->volume],
@@ -1142,16 +1161,16 @@ static int save_write_cb(void *user, int slot,
     [self refreshMenuTitles];
 }
 
-- (void)runCommand:(int)cmd { ogs2_engine_command(_engine, cmd); [_menuPanel setHidden:YES]; }
+- (void)runCommand:(int)cmd { if (ogs2_engine_command(_engine, cmd)) [_menuPanel setHidden:YES]; }
 - (void)cmdSave { [self runCommand:1]; }
 - (void)cmdLoad { [self runCommand:2]; }
 - (void)cmdConfig { [self runCommand:3]; }
 - (void)cmdTitle { [self runCommand:4]; }
-- (void)cmdLogo { [self runCommand:7]; [self saveSystem]; }
+- (void)cmdLogo { if (ogs2_engine_command(_engine, 7)) { [_menuPanel setHidden:YES]; [self saveSystem]; } }
 - (void)cmdBacklog { [self runCommand:5]; }
 - (void)cmdHide { [self runCommand:6]; }
-- (void)cmdAuto { ogs2_engine_toggle_auto(_engine); [_menuPanel setHidden:YES]; }
-- (void)cmdSkip { ogs2_engine_toggle_skip(_engine); [_menuPanel setHidden:YES]; }
+- (void)cmdAuto { if (ogs2_engine_toggle_auto(_engine)) [_menuPanel setHidden:YES]; }
+- (void)cmdSkip { if (ogs2_engine_toggle_skip(_engine)) [_menuPanel setHidden:YES]; }
 - (void)ctrlDown { _ctrlHeld = YES; ogs2_engine_set_ctrl_skip(_engine, 1); }
 - (void)ctrlUp { _ctrlHeld = NO; ogs2_engine_set_ctrl_skip(_engine, 0); }
 - (void)menuEncoding
@@ -1163,10 +1182,7 @@ static int save_write_cb(void *user, int slot,
 - (void)menuSpeed
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
-    s->text_speed = s->text_speed == 0 ? 20 :
-                    s->text_speed == 20 ? 40 :
-                    s->text_speed == 40 ? 60 : 0;
-    s->text_speed_level = s->text_speed / 20;
+    s->text_speed_level = (s->text_speed_level + 1) % 4; /* level 单源 */
     [self refreshMenuTitles];
 }
 - (void)menuScale

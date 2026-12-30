@@ -35,6 +35,11 @@ void ogs2_atlas_free(ogs2_atlas *atlas);
 void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
                           int x, int y, int cell_w, int cell_h,
                           uint16_t color);
+/* 同上并乘全局 alpha 0..255（选择肢文字与底图同 alpha）。 */
+void ogs2_text_draw_glyph_alpha(ogs2_fb *fb, const ogs2_atlas *atlas,
+                                uint32_t key, int x, int y,
+                                int cell_w, int cell_h, uint16_t color,
+                                int global_alpha);
 
 /* MSG 名字解析：原版格式 #F【名字】#F\n正文（SCR.pak 19,811 条确证）。
    命中时 name/body 指向原字节内切片并返回 1；无名字头返回 0，body=全文。 */

@@ -72,6 +72,11 @@ typedef int (*ogs2_engine_save_write_cb)(void *user, int slot,
                                          const uint8_t *data, size_t size);
 void ogs2_engine_set_save_write_cb(ogs2_engine *eng,
                                    ogs2_engine_save_write_cb write_cb);
+/* System.sav 即时写回调（窗口快存 btn6 成功后调用）；返回 1=写盘成功。 */
+typedef int (*ogs2_engine_system_write_cb)(void *user, const uint8_t *data,
+                                           size_t size);
+void ogs2_engine_set_system_write_cb(ogs2_engine *eng,
+                                     ogs2_engine_system_write_cb write_cb);
 void ogs2_engine_set_save_cb(ogs2_engine *eng,
                              ogs2_engine_save_info_cb info_cb,
                              ogs2_engine_save_load_cb load_cb, void *user);
@@ -95,7 +100,8 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y);
    触屏映射：长按/双指点按=取消，上下滑=滚轮，折叠菜单按钮=command。 */
 void ogs2_engine_cancel(ogs2_engine *eng, int x, int y);
 void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
-void ogs2_engine_command(ogs2_engine *eng, int cmd);
+/* 返回 1=已执行，0=被原版谓词挡下（壳层此时不要关面板）。cmd 8=自动 9=快进。 */
+int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
 int ogs2_engine_backlog_entry(const ogs2_engine *eng, int index,
                               const uint8_t **ptr, size_t *len);
@@ -103,8 +109,9 @@ int ogs2_engine_window_hidden(const ogs2_engine *eng);
 int ogs2_engine_msg_visible(const ogs2_engine *eng);
 int ogs2_engine_auto_mode(const ogs2_engine *eng);
 int ogs2_engine_skip_mode(const ogs2_engine *eng);
-void ogs2_engine_toggle_auto(ogs2_engine *eng);
-void ogs2_engine_toggle_skip(ogs2_engine *eng);
+/* 返回 1=已切换，0=被门控挡下。auto/skip 互斥。 */
+int ogs2_engine_toggle_auto(ogs2_engine *eng);
+int ogs2_engine_toggle_skip(ogs2_engine *eng);
 void ogs2_engine_set_ctrl_skip(ogs2_engine *eng, int on);
 /* 合成当前帧到内部帧缓冲并返回（800x600 RGB565）。
    画面无变化时直接返回上一帧（零合成成本）。 */
@@ -133,6 +140,10 @@ ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
 /* 选择肢矩形（逻辑坐标），壳层画按钮/判定点选用同一布局。 */
 int ogs2_engine_choice_hover(const ogs2_engine *eng);
 void ogs2_engine_choice_move(ogs2_engine *eng, int dir);
+/* 键盘确认：只选当前 hover，无 hover 不选。返回 1=已进入退出动画。 */
+int ogs2_engine_choice_confirm(ogs2_engine *eng);
+/* 该肢当前缩放/alpha 因子 0..256（入场/退出动画，壳层标签同步用）。 */
+int ogs2_engine_choice_factor(const ogs2_engine *eng, uint32_t index);
 void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
                              int *x, int *y, int *w, int *h);
 /* 菜单/书本选择状态（壳层画按钮、测试验证用）。 */

@@ -150,9 +150,10 @@ static void blend_px(ogs2_fb *fb, int x, int y, uint16_t color, int alpha)
     fb->px[y * fb->width + x] = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
-                          int x, int y, int cell_w, int cell_h,
-                          uint16_t color)
+void ogs2_text_draw_glyph_alpha(ogs2_fb *fb, const ogs2_atlas *atlas,
+                                uint32_t key, int x, int y,
+                                int cell_w, int cell_h, uint16_t color,
+                                int global_alpha)
 {
     const uint8_t *glyph;
     int i, j;
@@ -166,9 +167,17 @@ void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
         for (i = 0; i < cell_w; i++) {
             int sx = i * atlas->glyph_w / cell_w;
             blend_px(fb, x + i, y + j, color,
-                     glyph[sy * atlas->glyph_w + sx]);
+                     glyph[sy * atlas->glyph_w + sx] * global_alpha / 255);
         }
     }
+}
+
+void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
+                          int x, int y, int cell_w, int cell_h,
+                          uint16_t color)
+{
+    ogs2_text_draw_glyph_alpha(fb, atlas, key, x, y, cell_w, cell_h,
+                               color, 255);
 }
 
 /* 【 】在各编码下的字节序列 */

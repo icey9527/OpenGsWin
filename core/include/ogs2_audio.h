@@ -11,7 +11,8 @@ extern "C" {
    平台层拉取（pull）。资源无扩展名，按 magic 判定：OggS=Vorbis（stb_vorbis
    流式解码），RIFF/WAVE=PCM。淡入淡出按渲染帧步进。 */
 #define OGS2_AUDIO_RATE 44100
-#define OGS2_AUDIO_SE_SLOTS 5
+#define OGS2_AUDIO_SE_SLOTS 6 /* 0..4 脚本通道，5=UI 独立通道（绕 skip 抑制） */
+#define OGS2_AUDIO_UI_SE_CHAN 5
 #define OGS2_AUDIO_BGM_SLOTS 2
 #define OGS2_AUDIO_VOICE_SLOTS 5
 
