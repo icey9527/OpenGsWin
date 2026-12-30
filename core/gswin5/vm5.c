@@ -1,0 +1,430 @@
+#include "ogs_gswin5.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* GsWin5 VM 骨架：表达式逆波兰求值 + 流程 opcode 内部处理，
+   其余 99 opcode 以事件抛给壳层（渲染/音频/菜单接线后续）。
+   语义出处见 ogs_gswin5.h VM 段注释。 */
+
+static int32_t *var_array(ogs5_vm *vm, int kind)
+{
+    return kind == 2 ? vm->var2 : kind == 4 ? vm->var4 : NULL;
+}
+static char *str_slot(ogs5_vm *vm, int kind, int index)
+{
+    char *base = kind == 0x20 ? vm->str20 : kind == 0x40 ? vm->str40 : NULL;
+    if (!base || index < 0 || index >= OGS5_STR_COUNT)
+        return NULL;
+    return base + (size_t)index * OGS5_STR_SIZE;
+}
+
+static int value_int(ogs5_vm *vm, const ogs5_value *v, int32_t *out)
+{
+    int32_t *arr;
+    if (v->var_kind == 2 || v->var_kind == 4) {
+        arr = var_array(vm, v->var_kind);
+        if (!arr || v->var_index < 0 || v->var_index >= OGS5_VAR_COUNT)
+            return 0;
+        *out = arr[v->var_index];
+        return 1;
+    }
+    if (v->type == 1) {
+        *out = v->i;
+        return 1;
+    }
+    return 0;
+}
+
+static int assign_value(ogs5_vm *vm, const ogs5_value *dst,
+                        const ogs5_value *src)
+{
+    int32_t *arr;
+    char *slot;
+    int32_t v;
+    if (dst->var_kind == 2 || dst->var_kind == 4) {
+        arr = var_array(vm, dst->var_kind);
+        if (!arr || dst->var_index < 0 || dst->var_index >= OGS5_VAR_COUNT)
+            return 0;
+        if (!value_int(vm, src, &v))
+            return 0;
+        arr[dst->var_index] = v;
+        return 1;
+    }
+    slot = str_slot(vm, dst->var_kind, dst->var_index);
+    if (slot && src->s) {
+        strncpy(slot, src->s, OGS5_STR_SIZE - 1);
+        slot[OGS5_STR_SIZE - 1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
+                      const ogs5_inst *inst, int arg, ogs5_value *out)
+{
+    ogs5_value stack[OGS5_MAX_TOKENS];
+    int sp = 0, t, n;
+
+    if (!vm || !scw || !inst || !out || arg < 0 || arg >= inst->arg_count)
+        return OGS2_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (inst->arg_omitted[arg])
+        return OGS2_OK;
+    n = inst->arg_tok_count[arg];
+    for (t = 0; t < n; t++) {
+        uint32_t kind = inst->args[arg][t].kind;
+        int32_t val = inst->args[arg][t].val;
+        if (kind == 1) {
+            if (sp >= OGS5_MAX_TOKENS) return OGS2_ERR_RANGE;
+            memset(&stack[sp], 0, sizeof(stack[sp]));
+            stack[sp].type = 1;
+            stack[sp].i = val;
+            sp++;
+        } else if (kind == 2 || kind == 4 || kind == 0x20 || kind == 0x40) {
+            int32_t idx;
+            if (sp < 1 || !value_int(vm, &stack[sp - 1], &idx))
+                return OGS2_ERR_FORMAT;
+            memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
+            stack[sp - 1].var_kind = (int)kind;
+            stack[sp - 1].var_index = idx;
+            if (kind == 0x20 || kind == 0x40) {
+                stack[sp - 1].type = 2;
+                stack[sp - 1].s = str_slot(vm, (int)kind, idx);
+            } else {
+                int32_t v = 0;
+                stack[sp - 1].type = 1;
+                value_int(vm, &stack[sp - 1], &v);
+                stack[sp - 1].i = v;
+            }
+        } else if (kind == 0x10 || kind == 0x100) {
+            if (sp >= OGS5_MAX_TOKENS) return OGS2_ERR_RANGE;
+            memset(&stack[sp], 0, sizeof(stack[sp]));
+            stack[sp].type = kind == 0x10 ? 2 : 3;
+            stack[sp].s = ogs5_scw_str(scw, (uint32_t)val);
+            if (!stack[sp].s)
+                return OGS2_ERR_FORMAT;
+            sp++;
+        } else if (kind == 0x1000) {
+            int32_t a = 0, b = 0, r = 0;
+            ogs5_value lhs, rhs;
+            if (val == 22 || val == 44) { /* 一元 - / ~ */
+                if (sp < 1 || !value_int(vm, &stack[sp - 1], &a))
+                    return OGS2_ERR_FORMAT;
+                stack[sp - 1].var_kind = 0;
+                stack[sp - 1].type = 1;
+                stack[sp - 1].i = val == 22 ? -a : ~a;
+                continue;
+            }
+            if (sp < 2)
+                return OGS2_ERR_FORMAT;
+            rhs = stack[--sp];
+            lhs = stack[sp - 1];
+            if (val == 39) { /* = */
+                if (!assign_value(vm, &lhs, &rhs))
+                    return OGS2_ERR_FORMAT;
+                value_int(vm, &lhs, &r);
+                stack[sp - 1].i = r;
+                stack[sp - 1].type = 1;
+                continue;
+            }
+            if (!value_int(vm, &lhs, &a) || !value_int(vm, &rhs, &b)) {
+                /* 字符串 + 拼接、比较：本包未用，降级为 0 不崩 */
+                memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
+                stack[sp - 1].type = 1;
+                continue;
+            }
+            switch (val) {
+            case 20: r = a + b; break;
+            case 21: r = a - b; break;
+            case 23: r = a * b; break;
+            case 24: r = b == 0 ? a : a / b; break;
+            case 25: r = a | b; break;
+            case 26: r = a & b; break;
+            case 27: r = a ^ b; break;
+            case 43: r = b == 0 ? a : a % b; break;
+            case 45: r = a < b; break;
+            case 46: r = a <= b; break;
+            case 47: r = a > b; break;
+            case 48: r = a >= b; break;
+            case 49: r = a != b; break;
+            case 50: r = a == b; break;
+            case 51: r = a >> (b & 31); break;
+            case 52: r = a << (b & 31); break;
+            case 53: r = a + b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 54: r = a - b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 55: r = a * b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 56: r = b == 0 ? a : a / b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 57: r = a >> (b & 31); assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 58: r = a << (b & 31); assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 59: r = a & b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 60: r = a | b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 61: r = a ^ b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
+            case 62: r = (a != 0) && (b != 0); break;
+            case 63: r = (a != 0) || (b != 0); break;
+            default: return OGS2_ERR_FORMAT;
+            }
+            memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
+            stack[sp - 1].type = 1;
+            stack[sp - 1].i = r;
+        } else {
+            return OGS2_ERR_FORMAT;
+        }
+    }
+    if (sp != 1)
+        return OGS2_ERR_FORMAT;
+    *out = stack[0];
+    if (out->var_kind == 2 || out->var_kind == 4)
+        value_int(vm, out, &out->i);
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_vm_init(ogs5_vm *vm, const ogs5_pak *pak)
+{
+    if (!vm || !pak)
+        return OGS2_ERR_INVAL;
+    memset(vm, 0, sizeof(*vm));
+    vm->pak = pak;
+    vm->str20 = (char *)calloc(OGS5_STR_COUNT, OGS5_STR_SIZE);
+    vm->str40 = (char *)calloc(OGS5_STR_COUNT, OGS5_STR_SIZE);
+    if (!vm->str20 || !vm->str40) {
+        free(vm->str20);
+        free(vm->str40);
+        return OGS2_ERR_NOMEM;
+    }
+    return OGS2_OK;
+}
+
+void ogs5_vm_free(ogs5_vm *vm)
+{
+    int i;
+    if (!vm)
+        return;
+    for (i = 0; i < vm->depth; i++)
+        ogs5_scw_free(&vm->frames[i].scw);
+    free(vm->str20);
+    free(vm->str40);
+    memset(vm, 0, sizeof(*vm));
+}
+
+static ogs2_err load_frame(ogs5_vm *vm, int slot, const char *script)
+{
+    ogs5_pak_entry entry;
+    ogs2_err err = ogs5_pak_find(vm->pak, script, &entry);
+    if (err != OGS2_OK)
+        return err;
+    ogs5_scw_free(&vm->frames[slot].scw);
+    err = ogs5_scw_load(entry.data, entry.size, &vm->frames[slot].scw);
+    if (err != OGS2_OK)
+        return err;
+    memcpy(vm->frames[slot].script, entry.name, 64);
+    vm->frames[slot].script[64] = 0;
+    vm->frames[slot].ip = 0;
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script)
+{
+    int i;
+    ogs2_err err;
+    if (!vm || !entry_script)
+        return OGS2_ERR_INVAL;
+    for (i = 0; i < vm->depth; i++)
+        ogs5_scw_free(&vm->frames[i].scw);
+    vm->depth = 0;
+    vm->done = 0;
+    vm->sel_waiting = 0;
+    err = load_frame(vm, 0, entry_script);
+    if (err == OGS2_OK)
+        vm->depth = 1;
+    return err;
+}
+
+static int is_wait_op(uint16_t op)
+{
+    switch (op) {
+    case 0x00DF: /* WAIT */
+    case 0x00E1: /* KEY_WAIT */
+    case 0x00E4: /* STAFF_WAIT */
+    case 0x019B: /* BG_WAIT */
+    case 0x01A8: /* MSG */
+    case 0x01A9: /* MSG_V */
+    case 0x01CD: /* SEL_END */
+    case 0x01DA: /* SE_WAIT */
+    case 0x01E2: /* SE_WAIT_ALL */
+    case 0x0202: /* MENU_SEL */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
+{
+    ogs5_frame *fr;
+    ogs5_inst inst;
+    ogs2_err err;
+    int a;
+
+    if (!vm || !ev)
+        return OGS2_ERR_INVAL;
+    memset(ev, 0, sizeof(*ev));
+    if (vm->done || vm->depth == 0) {
+        vm->done = 1;
+        return OGS2_OK;
+    }
+    fr = &vm->frames[vm->depth - 1];
+    if (fr->ip >= fr->scw.inst_count) { /* 脚本跑完 = RET_SCR */
+        ogs5_scw_free(&fr->scw);
+        vm->depth--;
+        if (vm->depth == 0)
+            vm->done = 1;
+        return ogs5_vm_step(vm, ev);
+    }
+    err = ogs5_scw_inst(&fr->scw, fr->ip, &inst);
+    if (err != OGS2_OK)
+        return err;
+    vm->steps++;
+    ev->opcode = inst.opcode;
+    ev->name = ogs5_opcode_name(inst.opcode);
+    strncpy(ev->script, fr->script, 64);
+    ev->inst_index = fr->ip;
+    ev->arg_count = inst.arg_count;
+    for (a = 0; a < inst.arg_count; a++) {
+        ev->arg_omitted[a] = inst.arg_omitted[a];
+        err = ogs5_vm_eval(vm, &fr->scw, &inst, a, &ev->args[a]);
+        if (err != OGS2_OK)
+            return err;
+    }
+    fr->ip++;
+
+    switch (inst.opcode) {
+    case 0x0009: /* END */
+        ogs5_scw_free(&fr->scw);
+        vm->depth--;
+        if (vm->depth == 0)
+            vm->done = 1;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x00C8: /* SET：赋值已在表达式求值完成 */
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01BD: /* GOTO @label */
+        if (ev->args[0].s) {
+            int at = ogs5_scw_label(&fr->scw, ev->args[0].s);
+            if (at < 0) return OGS2_ERR_FORMAT;
+            fr->ip = (uint32_t)at;
+        }
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01BE: /* GOTO_IF cond, @label */
+        if (ev->arg_count >= 2 && ev->args[0].i != 0 && ev->args[1].s) {
+            int at = ogs5_scw_label(&fr->scw, ev->args[1].s);
+            if (at < 0) return OGS2_ERR_FORMAT;
+            fr->ip = (uint32_t)at;
+        }
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01BF: /* IF */
+    case 0x01C0: /* ELIF（到达此处说明上一分支未执行，条件照常判） */
+        if (ev->arg_count >= 1 && ev->args[0].i == 0) {
+            /* ctrl[2] = 下一 ELIF/ELSE/ENDIF 序号 */
+            if (inst.ctrl[2] > 0)
+                fr->ip = (uint32_t)inst.ctrl[2];
+        }
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C1: /* ELSE：到达说明 IF 分支已执行，跳到 ENDIF */
+        if (inst.ctrl[2] > 0)
+            fr->ip = (uint32_t)inst.ctrl[2];
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C2: /* ENDIF */
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C4: /* GOTO_LBL "script"：压栈调用 */
+        if (vm->depth >= OGS5_CALL_MAX)
+            return OGS2_ERR_RANGE;
+        if (!ev->args[0].s)
+            return OGS2_ERR_FORMAT;
+        err = load_frame(vm, vm->depth, ev->args[0].s);
+        if (err != OGS2_OK)
+            return err;
+        vm->depth++;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C3: /* CALL_SCR "script"：不压栈替换 */
+        if (!ev->args[0].s)
+            return OGS2_ERR_FORMAT;
+        err = load_frame(vm, vm->depth - 1, ev->args[0].s);
+        if (err != OGS2_OK)
+            return err;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x0223: /* ENTRY_SCR "script"：记入口后替换（骨架同 CALL_SCR） */
+        if (!ev->args[0].s)
+            return OGS2_ERR_FORMAT;
+        err = load_frame(vm, vm->depth - 1, ev->args[0].s);
+        if (err != OGS2_OK)
+            return err;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C6: /* RET_SCR */
+        ogs5_scw_free(&fr->scw);
+        vm->depth--;
+        if (vm->depth == 0)
+            vm->done = 1;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01C7: /* RET_MAIN */
+    case 0x01C8: /* RET_RESET：清栈（脚本开头出现时仅标记） */
+        if (vm->depth > 1) {
+            int i;
+            for (i = 1; i < vm->depth; i++)
+                ogs5_scw_free(&vm->frames[i].scw);
+            vm->depth = 1;
+        }
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01CC: /* SEL_START */
+        vm->sel_active = 1;
+        vm->sel_count = 0;
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01CE: /* SEL_ITEM "text", @label, ~ */
+        if (vm->sel_active && vm->sel_count < OGS5_SEL_MAX) {
+            int i = vm->sel_count++;
+            strncpy(vm->sel_text[i], ev->args[0].s ? ev->args[0].s : "", 127);
+            strncpy(vm->sel_label[i],
+                    ev->arg_count > 1 && ev->args[1].s ? ev->args[1].s : "",
+                    127);
+        }
+        memset(ev, 0, sizeof(*ev));
+        return ogs5_vm_step(vm, ev);
+    case 0x01CD: /* SEL_END：等待选择 */
+        vm->sel_active = 0;
+        vm->sel_waiting = 1;
+        ev->wait = 1;
+        return OGS2_OK;
+    default:
+        ev->wait = is_wait_op(inst.opcode);
+        vm->stub_count++;
+        return OGS2_OK;
+    }
+}
+
+ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index)
+{
+    ogs5_frame *fr;
+    int at;
+    if (!vm || !vm->sel_waiting || index < 0 || index >= vm->sel_count)
+        return OGS2_ERR_INVAL;
+    fr = &vm->frames[vm->depth - 1];
+    at = ogs5_scw_label(&fr->scw, vm->sel_label[index]);
+    if (at < 0)
+        return OGS2_ERR_FORMAT;
+    fr->ip = (uint32_t)at;
+    vm->sel_waiting = 0;
+    vm->sel_count = 0;
+    return OGS2_OK;
+}

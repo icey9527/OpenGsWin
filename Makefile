@@ -17,8 +17,14 @@ CORE_SRCS = core/src/version.c \
             core/src/audio/audio.c \
             core/src/engine/engine.c \
             core/common/backend.c \
+            core/common/launcher.c \
             core/gswin2/backend.c \
-            core/gswin5/backend.c
+            core/gswin5/backend.c \
+            core/gswin5/pak5.c \
+            core/gswin5/scw5.c \
+            core/gswin5/img5.c \
+            core/gswin5/opcodes.c \
+            core/gswin5/vm5.c
 CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
 
 all: libopengswin2.a
@@ -62,9 +68,19 @@ build/arch_test: tests/arch_test.c libopengswin2.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
+build/launcher_test: tests/launcher_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
+
+build/gswin5_test: tests/gswin5_test.c libopengswin2.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
+
 # 用法：make test PAK=/path/to/SCR.pak（PAK 可省略，只跑合成测试）
-test: build/arch_test build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test build/orig_save_test
+test: build/arch_test build/gswin5_test build/launcher_test build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test build/orig_save_test
 	./build/arch_test
+	./build/launcher_test
+	./build/gswin5_test $(PAK5)
 	./build/render_test
 	./build/audio_test
 	./build/save_test $(PAK)

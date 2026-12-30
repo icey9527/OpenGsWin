@@ -1,7 +1,10 @@
 /* OpenGsWin Linux / PortMaster 壳：SDL2 软件渲染。
    输入：手柄/键盘为主（A 确认、B 取消、方向键选择、Start 菜单），
-   鼠标/触摸点按保留。资源：exe 同目录 game/ 优先，
-   ~/.local/share/opengswin/game/ 其次；chs.pak 覆盖由核心保证。 */
+   鼠标/触摸点按保留。资源根（低->高优先）：
+   ~/.local/share/opengswin/game/、exe 同目录 game/、--game-dir。
+   每根下子文件夹为一个游戏（game.ini 指定名/封面/引擎/入口/编码，
+   见 docs/launcher.md）；旧平铺 pak 探测为一项。只有一个游戏时
+   直接启动，多游戏显示启动列表。chs.pak 覆盖由核心保证。 */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
 #include <dirent.h>
@@ -16,6 +19,7 @@
 #include <SDL.h>
 
 #include "ogs2_engine.h"
+#include "ogs_launcher.h"
 #include "font_ascii.h"
 
 #define MAX_PAKS 64
@@ -42,7 +46,17 @@ typedef struct {
     int last_sel;
     int last_menu_open;
     char save_dir[PATH_MAX];
+    char base_save_dir[PATH_MAX];
     uint8_t *load_buf;
+    int started;
+    SDL_AudioDeviceID audio_dev;
+    /* 启动列表 */
+    ogs_launcher_list *games;
+    ogs_launcher_ui ui;
+    ogs2_fb launcher_fb;
+    ogs2_image covers[OGS_LAUNCHER_MAX_GAMES];
+    int launcher_active;
+    char launcher_status[256];
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -106,6 +120,13 @@ static uint8_t *read_file(const char *path, size_t *out_size)
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 102）；
    旧自定名 slotN.sav（N=槽+1）迁移读取：info/load 先找 data%02d
    再找旧名，写入一律原版名。章节/日期读存档结构体（不用 mtime）。 */
+static void ensure_save_dir(shell *sh)
+{
+    if (sh->base_save_dir[0])
+        mkdir(sh->base_save_dir, 0777);
+    mkdir(sh->save_dir, 0777);
+}
+
 static void save_path(shell *sh, int slot, char *path, size_t cap)
 {
     snprintf(path, cap, "%s/data%02d.sav", sh->save_dir, slot);
@@ -187,7 +208,7 @@ static void system_save(shell *sh)
     if (!buf)
         return;
     if (ogs2_engine_system_save(sh->eng, buf, size, &size) == OGS2_OK) {
-        mkdir(sh->save_dir, 0777);
+        ensure_save_dir(sh);
         snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
         f = fopen(path, "wb");
         if (f) {
@@ -206,7 +227,7 @@ static int save_write_cb(void *user, int slot,
     FILE *f;
     if (slot < 0 || slot >= 200)
         return 0;
-    mkdir(sh->save_dir, 0777);
+    ensure_save_dir(sh);
     save_path(sh, slot, path, sizeof(path));
     f = fopen(path, "wb");
     if (!f)
@@ -224,7 +245,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     shell *sh = (shell *)user;
     char path[PATH_MAX];
     FILE *f;
-    mkdir(sh->save_dir, 0777);
+    ensure_save_dir(sh);
     snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
     f = fopen(path, "wb");
     if (!f)
@@ -256,7 +277,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     shell *sh = (shell *)user;
     char path[PATH_MAX];
     FILE *f;
-    mkdir(sh->save_dir, 0777);
+    ensure_save_dir(sh);
     snprintf(path, sizeof(path), "%s/SAVE", sh->save_dir);
     mkdir(path, 0777);
     snprintf(path, sizeof(path), "%s/SAVE/MSRF.DAT", sh->save_dir);
@@ -333,6 +354,235 @@ static void exe_dir(char *out, size_t cap)
         *slash = '\0';
     else if (slash)
         slash[1] = '\0';
+}
+
+
+/* ---- 启动列表：文件系统适配与按引擎启动 ---- */
+typedef struct { char root[PATH_MAX]; } fs_root;
+
+static void fs_join(fs_root *r, const char *rel, char *out, size_t cap)
+{
+    if (rel && rel[0])
+        snprintf(out, cap, "%s/%s", r->root, rel);
+    else
+        snprintf(out, cap, "%s", r->root);
+}
+
+static int fs_list(void *user, const char *rel,
+                   ogs_launcher_list_cb cb, void *cb_user)
+{
+    char path[PATH_MAX];
+    DIR *d;
+    struct dirent *e;
+    fs_join((fs_root *)user, rel, path, sizeof(path));
+    d = opendir(path);
+    if (!d)
+        return 0;
+    while ((e = readdir(d)) != NULL) {
+        char child[PATH_MAX];
+        struct stat st;
+        int is_dir = 0;
+        if (e->d_name[0] == '.')
+            continue;
+        snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+        if (stat(child, &st) == 0)
+            is_dir = S_ISDIR(st.st_mode);
+        if (cb(cb_user, e->d_name, is_dir))
+            break;
+    }
+    closedir(d);
+    return 1;
+}
+
+static int fs_read(void *user, const char *rel, uint8_t **out, size_t *size)
+{
+    char path[PATH_MAX];
+    fs_join((fs_root *)user, rel, path, sizeof(path));
+    *out = read_file(path, size);
+    return *out != NULL;
+}
+
+static int fs_head(void *user, const char *rel, uint8_t *buf, size_t cap,
+                   size_t *out)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    fs_join((fs_root *)user, rel, path, sizeof(path));
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    *out = fread(buf, 1, cap, f);
+    fclose(f);
+    return 1;
+}
+
+static void scan_root(shell *sh, const char *root)
+{
+    fs_root r;
+    ogs_launcher_fs fs;
+    snprintf(r.root, sizeof(r.root), "%s", root);
+    fs.user = &r;
+    fs.list_dir = fs_list;
+    fs.read_file = fs_read;
+    fs.read_head = fs_head;
+    ogs_launcher_scan(sh->games, &fs, root, NULL);
+}
+
+/* 重建引擎并加载选中游戏的全部资源根（低->高优先，旧合并顺序）。 */
+static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
+{
+    shell *sh = (shell *)user;
+    int i;
+    if (sh->audio_dev > 0)
+        SDL_PauseAudioDevice(sh->audio_dev, 1);
+    for (i = 0; i < sh->pak_count; i++)
+        free(sh->paks[i].data);
+    sh->pak_count = 0;
+    sh->have_scr = 0;
+    ogs2_atlas_free(&sh->atlas);
+    memset(&sh->atlas, 0, sizeof(sh->atlas));
+    ogs2_engine_free(sh->eng);
+    sh->eng = ogs2_engine_new();
+    if (!sh->eng)
+        return 0;
+    ogs2_engine_settings(sh->eng)->scale = OGS2_SCALE_FIT;
+    if (entry->save_dir[0])
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s/%s",
+                 sh->base_save_dir, entry->save_dir);
+    else
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s",
+                 sh->base_save_dir);
+    ogs2_engine_set_save_cb(sh->eng, save_info_cb, save_load_cb, sh);
+    ogs2_engine_set_save_write_cb(sh->eng, save_write_cb);
+    ogs2_engine_set_system_write_cb(sh->eng, system_write_cb);
+    ogs2_engine_set_msrf_cb(sh->eng, msrf_load_cb, msrf_write_cb, sh);
+    for (i = 0; i < entry->root_count; i++)
+        load_dir(sh, entry->roots[i]);
+    if (sh->atlas.data)
+        ogs2_engine_set_atlas(sh->eng, &sh->atlas);
+    system_load(sh);
+    if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
+        ogs2_engine_settings(sh->eng)->encoding = entry->encoding;
+    if (entry->entry_script[0])
+        sh->started =
+            ogs2_engine_start_script(sh->eng, entry->entry_script) ==
+            OGS2_OK;
+    else /* 旧行为：入口 TITLE 优先，找不到退回默认入口 */
+        sh->started = ogs2_engine_start_script(sh->eng, "TITLE") == OGS2_OK ||
+                      ogs2_engine_start(sh->eng) == OGS2_OK;
+    if (sh->audio_dev > 0) {
+        ogs2_engine_apply_volume(sh->eng);
+        SDL_PauseAudioDevice(sh->audio_dev, 0);
+    }
+    if (!sh->started) {
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "Failed to start %s: %s", entry->name,
+                 ogs2_engine_status(sh->eng));
+        fprintf(stderr, "launch %s failed: %s\n", entry->id,
+                ogs2_engine_status(sh->eng));
+        return 0;
+    }
+    sh->launcher_active = 0;
+    sh->menu_open = 0;
+    sh->choice_sel = 0;
+    sh->force_draw = 1;
+    fprintf(stderr, "launched %s (%s)\n", entry->name, entry->id);
+    return 1;
+}
+
+static int launch_gswin5(void *user, const ogs_launcher_entry *entry)
+{
+    shell *sh = (shell *)user;
+    /* GsWin5 后端未实现（create 返回 NULL）：提示并留在列表，
+       实现后在此按 entry->roots 加载 DataPack5 资源。 */
+    snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+             "%s: GsWin5 engine not yet available", entry->name);
+    return 0;
+}
+
+static int launch_entry(shell *sh, const ogs_launcher_entry *entry)
+{
+    ogs_launcher_launch_cb cb;
+    cb.user = sh;
+    cb.start_gswin2 = launch_gswin2;
+    cb.start_gswin5 = launch_gswin5;
+    if (ogs_launcher_launch(entry, &cb) == 1)
+        return 1;
+    if (entry->engine != OGS_VERSION_GSWIN2 &&
+        entry->engine != OGS_VERSION_GSWIN5)
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: unknown engine (no pak header detected)",
+                 entry->name);
+    sh->force_draw = 1;
+    return 0;
+}
+
+/* 封面预加载（列表绘制零 IO）：高优先根先试，BMP/GRP 解码。 */
+static void load_covers(shell *sh)
+{
+    int i, r;
+    for (i = 0; i < sh->games->count; i++) {
+        const ogs_launcher_entry *e = &sh->games->entries[i];
+        if (!e->cover[0])
+            continue;
+        for (r = e->root_count - 1; r >= 0; r--) {
+            char path[PATH_MAX];
+            uint8_t *data;
+            size_t size = 0;
+            snprintf(path, sizeof(path), "%s/%s", e->roots[r], e->cover);
+            data = read_file(path, &size);
+            if (!data)
+                continue;
+            if (ogs_launcher_cover_decode(data, size, &sh->covers[i])) {
+                free(data);
+                break;
+            }
+            free(data);
+        }
+    }
+}
+
+static const ogs2_image *cover_for(void *user,
+                                   const ogs_launcher_entry *entry,
+                                   int list_index)
+{
+    shell *sh = (shell *)user;
+    (void)entry;
+    if (list_index < 0 || list_index >= OGS_LAUNCHER_MAX_GAMES ||
+        !sh->covers[list_index].px)
+        return NULL;
+    return &sh->covers[list_index];
+}
+
+/* 列表文字图集：任一资源根/游戏文件夹的 font.atlas 先到先用；
+   选中游戏后 launch_gswin2 会按该游戏资源重新加载。 */
+static void load_launcher_atlas(shell *sh, const char **roots, int nroots)
+{
+    int i, j;
+    for (i = 0; i < nroots && !sh->atlas.data; i++) {
+        char path[PATH_MAX];
+        uint8_t *data;
+        size_t size = 0;
+        snprintf(path, sizeof(path), "%s/font.atlas", roots[i]);
+        data = read_file(path, &size);
+        if (data) {
+            if (ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+                free(data);
+        }
+    }
+    for (i = 0; i < sh->games->count && !sh->atlas.data; i++)
+        for (j = 0; j < sh->games->entries[i].root_count; j++) {
+            char path[PATH_MAX];
+            uint8_t *data;
+            size_t size = 0;
+            snprintf(path, sizeof(path), "%s/font.atlas",
+                     sh->games->entries[i].roots[j]);
+            data = read_file(path, &size);
+            if (data && ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+                free(data);
+            if (sh->atlas.data)
+                break;
+        }
 }
 
 /* ---- ASCII 文字叠加（菜单/提示） ---- */
@@ -538,6 +788,42 @@ static void action_move(shell *sh, int dir)
     sh->force_draw = 1;
 }
 
+/* 启动列表绘制：核心画卡片/封面；无字形图集时壳层叠 ASCII 名。 */
+static void draw_launcher(shell *sh)
+{
+    int i;
+    if (!sh->launcher_fb.px)
+        ogs2_fb_init(&sh->launcher_fb, OGS2_LOGICAL_W, OGS2_LOGICAL_H);
+    ogs_launcher_ui_draw(&sh->ui, &sh->launcher_fb, &sh->atlas,
+                         sh->atlas.data != NULL, cover_for, sh);
+    memcpy(sh->fb_copy, sh->launcher_fb.px,
+           OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+    if (!sh->atlas.data) {
+        draw_text(sh->fb_copy, 24, 18, "OpenGsWin",
+                  ogs2_rgb565(255, 220, 80), 2);
+        for (i = 0; i < sh->ui.count; i++) {
+            int x, y, w, h;
+            const ogs_launcher_entry *e;
+            if (!ogs_launcher_ui_card_rect(&sh->ui, i, &x, &y, &w, &h))
+                continue;
+            e = &sh->games->entries[sh->ui.visible[i]];
+            draw_text(sh->fb_copy, x + 8, y + h - 48, e->name,
+                      ogs2_rgb565(255, 255, 255), 1);
+            draw_text(sh->fb_copy, x + 8, y + h - 28,
+                      e->engine == OGS_VERSION_GSWIN5 ? "GsWin5" :
+                      e->engine == OGS_VERSION_GSWIN2 ? "GsWin2" : "?",
+                      ogs2_rgb565(170, 170, 190), 1);
+        }
+    }
+    if (sh->launcher_status[0])
+        draw_text(sh->fb_copy, 24, OGS2_LOGICAL_H - 24,
+                  sh->launcher_status, ogs2_rgb565(255, 160, 80), 1);
+    else
+        draw_text(sh->fb_copy, 24, OGS2_LOGICAL_H - 24,
+                  "Arrows/tap: select   A/Enter: start   B/Esc: quit",
+                  ogs2_rgb565(150, 150, 170), 1);
+}
+
 int main(int argc, char **argv)
 {
     shell sh;
@@ -545,16 +831,25 @@ int main(int argc, char **argv)
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
     SDL_GameController *pad = NULL;
-    char dir[PATH_MAX - 64], path[PATH_MAX];
+    char dir[PATH_MAX - 64];
+    char roots_buf[3][PATH_MAX];
+    const char *roots[3];
+    int nroots = 0;
     const char *game_dir_arg = NULL;
+    const char *game_id_arg = NULL;
+    int list_games = 0;
     long max_frames = -1;
-    int i, running = 1, started;
+    int i, running = 1;
     Uint32 last;
 
     memset(&sh, 0, sizeof(sh));
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc)
             game_dir_arg = argv[++i];
+        else if (strcmp(argv[i], "--game") == 0 && i + 1 < argc)
+            game_id_arg = argv[++i];
+        else if (strcmp(argv[i], "--list-games") == 0)
+            list_games = 1;
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             max_frames = atol(argv[++i]);
     }
@@ -564,48 +859,98 @@ int main(int argc, char **argv)
         return 1;
     /* 默认等比例铺满屏幕（保持宽高比、黑边最小），整数倍在菜单里选 */
     ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
+    exe_dir(dir, sizeof(dir));
+    snprintf(sh.base_save_dir, sizeof(sh.base_save_dir), "%s/saves", dir);
+    snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", sh.base_save_dir);
 
-    /* 低优先先加：~/.local/share/opengswin/game/，exe 同目录 game/ 后加覆盖 */
+    /* 资源根低->高优先：XDG/home、exe 同目录 game/、--game-dir。
+       扫描 game/<name>/game.ini + 旧平铺探测（docs/launcher.md）。 */
     {
         const char *home = getenv("HOME");
         const char *xdg = getenv("XDG_DATA_HOME");
         if (xdg && xdg[0]) {
-            snprintf(path, sizeof(path), "%s/opengswin/game", xdg);
-            load_dir(&sh, path);
+            snprintf(roots_buf[nroots], PATH_MAX, "%s/opengswin/game", xdg);
+            roots[nroots] = roots_buf[nroots];
+            nroots++;
         } else if (home) {
-            snprintf(path, sizeof(path), "%s/.local/share/opengswin/game",
-                     home);
-            load_dir(&sh, path);
+            snprintf(roots_buf[nroots], PATH_MAX,
+                     "%s/.local/share/opengswin/game", home);
+            roots[nroots] = roots_buf[nroots];
+            nroots++;
         }
     }
-    exe_dir(dir, sizeof(dir));
-    snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/saves", dir);
-    ogs2_engine_set_save_cb(sh.eng, save_info_cb, save_load_cb, &sh);
-    ogs2_engine_set_save_write_cb(sh.eng, save_write_cb);
-    ogs2_engine_set_system_write_cb(sh.eng, system_write_cb);
-    ogs2_engine_set_msrf_cb(sh.eng, msrf_load_cb, msrf_write_cb, &sh);
-    snprintf(path, sizeof(path), "%s/game", dir);
-    load_dir(&sh, path);
-    if (game_dir_arg)
-        load_dir(&sh, game_dir_arg);
-    if (sh.atlas.data)
-        ogs2_engine_set_atlas(sh.eng, &sh.atlas);
-    system_load(&sh);
+    snprintf(roots_buf[nroots], PATH_MAX, "%s/game", dir);
+    roots[nroots] = roots_buf[nroots];
+    nroots++;
+    if (game_dir_arg) {
+        snprintf(roots_buf[nroots], PATH_MAX, "%s", game_dir_arg);
+        roots[nroots] = roots_buf[nroots];
+        nroots++;
+    }
+    sh.games = (ogs_launcher_list *)calloc(1, sizeof(*sh.games));
+    if (!sh.games)
+        return 1;
+    ogs_launcher_list_init(sh.games);
+    for (i = 0; i < nroots; i++)
+        scan_root(&sh, roots[i]);
+    ogs_launcher_finalize(sh.games);
+    if (sh.games->error_count)
+        fprintf(stderr, "launcher: %d bad game.ini skipped, last: %s\n",
+                sh.games->error_count, sh.games->last_error);
+    for (i = 0; i < sh.games->count; i++) {
+        const ogs_launcher_entry *e = &sh.games->entries[i];
+        fprintf(stderr, "game[%d] id=%s name=%s engine=%s roots=%d%s\n",
+                i, e->id, e->name,
+                e->engine == OGS_VERSION_GSWIN5 ? "gswin5" :
+                e->engine == OGS_VERSION_GSWIN2 ? "gswin2" : "unknown",
+                e->root_count, e->hidden ? " hidden" : "");
+    }
+    if (list_games) {
+        for (i = 0; i < sh.games->count; i++) {
+            const ogs_launcher_entry *e = &sh.games->entries[i];
+            printf("%s\t%s\t%s\n", e->id, e->name,
+                   e->engine == OGS_VERSION_GSWIN5 ? "gswin5" :
+                   e->engine == OGS_VERSION_GSWIN2 ? "gswin2" : "unknown");
+        }
+        return 0;
+    }
 
-    /* 入口 TITLE（logo+主菜单），找不到再退回默认入口 */
-    started = ogs2_engine_start_script(sh.eng, "TITLE") == OGS2_OK ||
-              ogs2_engine_start(sh.eng) == OGS2_OK;
-    if (!started) {
+    load_covers(&sh);
+    load_launcher_atlas(&sh, roots, nroots);
+    ogs_launcher_ui_init(&sh.ui, sh.games, OGS2_LOGICAL_W, OGS2_LOGICAL_H);
+    if (game_id_arg) {
+        const ogs_launcher_entry *e = ogs_launcher_find(sh.games,
+                                                        game_id_arg);
+        if (!e) {
+            fprintf(stderr, "no such game id: %s (see --list-games)\n",
+                    game_id_arg);
+            return 2;
+        }
+        launch_entry(&sh, e);
+        if (!sh.started && ogs_launcher_visible_count(sh.games) > 1)
+            sh.launcher_active = 1; /* 启动失败回列表选别的 */
+    } else if (ogs_launcher_visible_count(sh.games) == 1) {
+        /* 单游戏（含旧平铺）直接启动，行为与旧版一致 */
+        for (i = 0; i < sh.games->count; i++)
+            if (!sh.games->entries[i].hidden)
+                launch_entry(&sh, &sh.games->entries[i]);
+    } else if (ogs_launcher_visible_count(sh.games) > 1) {
+        sh.launcher_active = 1;
+    }
+    if (!sh.started && !sh.launcher_active) {
         snprintf(sh.status, sizeof(sh.status),
                  "No game data found.\n\n"
-                 "Copy the original pak files\n"
-                 "(SCR / GRP / BGM / SE / VOICE,\n"
-                 "chs.pak optional) into:\n\n"
-                 "  OpenGsWin/game/\n\n"
+                 "Copy each game into its own folder:\n\n"
+                 "  OpenGsWin/game/<game-name>/\n"
+                 "    game.ini + pak files\n\n"
+                 "or copy pak files directly into\n"
+                 "  OpenGsWin/game/  (legacy)\n\n"
                  "then restart.\n\n"
-                 "A: retry is not needed - just restart.\n"
                  "Start: menu    B: quit");
-        fprintf(stderr, "engine start failed: %s\n",
+        if (sh.launcher_status[0])
+            snprintf(sh.status, sizeof(sh.status), "%s",
+                     sh.launcher_status);
+        fprintf(stderr, "no game started: %s\n",
                 ogs2_engine_status(sh.eng));
     }
 
@@ -624,6 +969,7 @@ int main(int argc, char **argv)
         want.callback = audio_cb;
         want.userdata = &sh;
         dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        sh.audio_dev = dev;
         if (dev > 0) {
             ogs2_engine_apply_volume(sh.eng);
             SDL_PauseAudioDevice(dev, 0);
@@ -704,6 +1050,84 @@ int main(int argc, char **argv)
         dst.x = dst_x; dst.y = dst_y; dst.w = dst_w; dst.h = dst_h;
 
         while (SDL_PollEvent(&ev)) {
+            if (sh.launcher_active) {
+                const ogs_launcher_entry *sel;
+                switch (ev.type) {
+                case SDL_QUIT:
+                    running = 0;
+                    break;
+                case SDL_KEYDOWN:
+                    if (ev.key.repeat)
+                        break;
+                    switch (ev.key.keysym.sym) {
+                    case SDLK_UP: ogs_launcher_ui_move(&sh.ui, 0, -1); break;
+                    case SDLK_DOWN: ogs_launcher_ui_move(&sh.ui, 0, 1); break;
+                    case SDLK_LEFT: ogs_launcher_ui_move(&sh.ui, -1, 0); break;
+                    case SDLK_RIGHT: ogs_launcher_ui_move(&sh.ui, 1, 0); break;
+                    case SDLK_RETURN: case SDLK_SPACE: case SDLK_z:
+                        sel = ogs_launcher_ui_selected(&sh.ui);
+                        if (sel)
+                            launch_entry(&sh, sel);
+                        break;
+                    case SDLK_ESCAPE: case SDLK_x: case SDLK_q:
+                        running = 0;
+                        break;
+                    default: break;
+                    }
+                    sh.force_draw = 1;
+                    break;
+                case SDL_MOUSEWHEEL:
+                    if (ev.wheel.y != 0) {
+                        ogs_launcher_ui_wheel(&sh.ui,
+                                              ev.wheel.y < 0 ? 1 : -1);
+                        sh.force_draw = 1;
+                    }
+                    break;
+                case SDL_CONTROLLERBUTTONDOWN:
+                    switch (ev.cbutton.button) {
+                    case SDL_CONTROLLER_BUTTON_A:
+                        sel = ogs_launcher_ui_selected(&sh.ui);
+                        if (sel)
+                            launch_entry(&sh, sel);
+                        break;
+                    case SDL_CONTROLLER_BUTTON_B:
+                        running = 0;
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+                        ogs_launcher_ui_move(&sh.ui, 0, -1); break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+                        ogs_launcher_ui_move(&sh.ui, 0, 1); break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+                        ogs_launcher_ui_move(&sh.ui, -1, 0); break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+                        ogs_launcher_ui_move(&sh.ui, 1, 0); break;
+                    default: break;
+                    }
+                    sh.force_draw = 1;
+                    break;
+                case SDL_MOUSEBUTTONDOWN:
+                case SDL_FINGERDOWN: {
+                    int mx, my, lx, ly, idx;
+                    if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                        mx = ev.button.x; my = ev.button.y;
+                    } else {
+                        mx = (int)(ev.tfinger.x * win_w);
+                        my = (int)(ev.tfinger.y * win_h);
+                    }
+                    if (dst_w > 0 && dst_h > 0) {
+                        lx = (mx - dst_x) * OGS2_LOGICAL_W / dst_w;
+                        ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
+                        idx = ogs_launcher_ui_tap(&sh.ui, lx, ly);
+                        if (idx >= 0)
+                            launch_entry(&sh, &sh.games->entries[idx]);
+                        sh.force_draw = 1;
+                    }
+                    break;
+                }
+                default: break;
+                }
+                continue;
+            }
             switch (ev.type) {
             case SDL_QUIT:
                 running = 0;
@@ -822,13 +1246,34 @@ int main(int argc, char **argv)
             }
         }
 
-        if (started && !sh.menu_open)
+        if (sh.launcher_active) {
+            draw_launcher(&sh);
+            if (sh.force_draw ||
+                memcmp(sh.fb_copy, sh.fb_prev,
+                       OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2) != 0) {
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                SDL_RenderClear(ren);
+                SDL_UpdateTexture(tex, NULL, sh.fb_copy,
+                                  OGS2_LOGICAL_W * 2);
+                SDL_RenderCopy(ren, tex, NULL, &dst);
+                SDL_RenderPresent(ren);
+                memcpy(sh.fb_prev, sh.fb_copy,
+                       OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+                sh.force_draw = 0;
+            }
+            if (max_frames > 0 && --max_frames == 0)
+                running = 0;
+            SDL_Delay(16);
+            continue;
+        }
+
+        if (sh.started && !sh.menu_open)
             ogs2_engine_update(sh.eng, dt);
 
         {
             const ogs2_fb *fb = ogs2_engine_frame(sh.eng);
             uint32_t gen = ogs2_engine_frame_gen(sh.eng);
-            if (started && !sh.force_draw && gen == sh.last_gen &&
+            if (sh.started && !sh.force_draw && gen == sh.last_gen &&
                 sh.choice_sel == sh.last_sel &&
                 sh.menu_open == sh.last_menu_open) {
                 if (max_frames > 0 && --max_frames == 0)
@@ -841,7 +1286,7 @@ int main(int argc, char **argv)
             sh.last_menu_open = sh.menu_open;
             uint32_t nchoices = ogs2_engine_choice_count(sh.eng);
             memcpy(sh.fb_copy, fb->px, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-            if (!started) {
+            if (!sh.started) {
                 fill_rect(sh.fb_copy, 0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H,
                           ogs2_rgb565(24, 24, 64));
                 draw_text(sh.fb_copy, 60, 60, "OpenGsWin",
@@ -888,7 +1333,8 @@ int main(int argc, char **argv)
         {
             static unsigned frame_count;
             frame_count++;
-            if (frame_count == 120 || frame_count % 600 == 0)
+            if (sh.started &&
+                (frame_count == 120 || frame_count % 600 == 0))
                 system_save(&sh); /* G[70]/G[100] 尽早落盘，防杀进程重演 logo */
         }
         SDL_Delay(16); /* 约 60fps 上限，变化才重绘 */
@@ -900,7 +1346,8 @@ int main(int argc, char **argv)
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
-    system_save(&sh);
+    if (sh.started)
+        system_save(&sh);
     free(sh.fb_copy);
     free(sh.fb_prev);
     free(sh.load_buf);
@@ -908,5 +1355,9 @@ int main(int argc, char **argv)
     for (i = 0; i < sh.pak_count; i++)
         free(sh.paks[i].data);
     ogs2_atlas_free(&sh.atlas);
+    for (i = 0; i < OGS_LAUNCHER_MAX_GAMES; i++)
+        ogs2_image_free(&sh.covers[i]);
+    ogs2_fb_free(&sh.launcher_fb);
+    free(sh.games);
     return 0;
 }

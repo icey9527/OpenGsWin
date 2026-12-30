@@ -1,0 +1,205 @@
+#ifndef OGS_GSWIN5_H
+#define OGS_GSWIN5_H
+
+#include "opengswin2.h"
+#include "ogs2_render.h"
+
+/* 后端 attach（core/gswin5/backend.c）：脚本包+入口脚本（ini 指定）。 */
+ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
+                             size_t pak_size, const char *entry_script);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* GsWin5（外传《コゲとリリスのナハトムジーク》）具体实现接口。
+   格式出处：yami gswin5 分支工具（scw5.py / GswPak）与 opcode5
+   分支伪 C（LILITH.EXE 调度器 0x41D1B5、update 0x41BF08、
+   DataPack5 loader 0x4320E0），并经 Ghidra 全量反编译核对。
+   通用算法（LZSS、RGB565 渲染、音频、文本）复用 core/common 规划
+   下的现有实现；本头只暴露 GsWin5 专属的包/脚本/图片/VM。 */
+
+/* ---- DataPack5 ----
+   头 0x48：magic "DataPack5"@0、GameId@0x10（"LILITH"）、
+   version 0x00050001@0x30、索引压缩长@0x34、条目数@0x3C、
+   数据区偏移@0x40、索引偏移@0x44（原版索引在数据区末尾，
+   工具封包亦可放尾部；两种布局都按字段读）。
+   索引只 LZSS 无 XOR，解压后每条目 0x68：名 0x40（无扩展名）、
+   相对偏移@0x40、大小@0x44，其余字段原版保留（本实现忽略）。
+   data 由调用方持有，pak 只持有解压后的索引。 */
+typedef struct ogs5_pak {
+    const uint8_t *data;
+    size_t size;
+    uint32_t count;
+    uint32_t data_off;
+    uint8_t *index; /* count * 0x68 */
+    char game_id[17];
+} ogs5_pak;
+
+typedef struct ogs5_pak_entry {
+    char name[65];
+    const uint8_t *data;
+    size_t size;
+} ogs5_pak_entry;
+
+ogs2_err ogs5_pak_open(const uint8_t *data, size_t size, ogs5_pak *pak);
+void ogs5_pak_close(ogs5_pak *pak);
+ogs2_err ogs5_pak_entry_at(const ogs5_pak *pak, uint32_t index,
+                           ogs5_pak_entry *entry);
+/* 按名查找（ASCII 大小写不敏感），找不到返回 OGS2_ERR_RANGE。 */
+ogs2_err ogs5_pak_find(const ogs5_pak *pak, const char *name,
+                       ogs5_pak_entry *entry);
+
+/* ---- Scw5.x ----
+   头 0x1C8：magic "Scw5.x"@0、version 0x05000000@0x10、
+   压缩标志@0x14（0xFFFFFFFF=压缩）、raw 长@0x18、压缩长@0x1C、
+   u1@0x20、指令数@0x24、字符串数@0x28、标签数@0x2C、
+   opcode 区长@0x30、字符串区1长@0x34、字符串区2长@0x38、
+   desc@0xC8（0x100 字节）。
+   载荷先 XOR（byte[i]^=i&0xFF）再 LZSS；解压后依次：
+   指令表（每项 8B：偏移/大小）、字符串表（8B：偏移/长度含 NUL）、
+   标签表（8B：名偏移/指令偏移）、opcode 区、字符串区1、区2。
+   指令：opcode u16@0、大小 u16@2、保留@4、序号 u16@6、
+   扩展头 4*u32@8、体@24。参数为 token 流：每参 0xFF00+计数 u16，
+   后跟计数个 (kind u32, val i32)；省略参为 0xFFF0,0。
+   IF/ELIF/ELSE 体首 16B 为控制头（自身序号/嵌套层/下一分支序号/0）。
+   token kind：1=整数、0x10=字符串索引、0x100=标签（字符串索引），
+   其余 kind 为表达式节点（见 docs/gswin5.md 普查与伪 C 核对）。 */
+typedef struct ogs5_scw {
+    uint8_t *raw; /* 解压后载荷，持有 */
+    size_t raw_size;
+    uint32_t inst_count;
+    uint32_t str_count;
+    uint32_t label_count;
+    const uint8_t *inst_table;
+    const uint8_t *str_table;
+    const uint8_t *label_table;
+    const uint8_t *opc;
+    size_t opc_size;
+    const uint8_t *str1;
+    size_t str1_size;
+    const uint8_t *str2;
+    size_t str2_size;
+    char desc[0x101];
+} ogs5_scw;
+
+ogs2_err ogs5_scw_load(const uint8_t *data, size_t size, ogs5_scw *scw);
+void ogs5_scw_free(ogs5_scw *scw);
+/* 字符串 i（NUL 结尾，指向 scw 内部）；越界返回 NULL。 */
+const char *ogs5_scw_str(const ogs5_scw *scw, uint32_t index);
+/* 标签名 -> 指令序号；找不到返回 -1。 */
+int ogs5_scw_label(const ogs5_scw *scw, const char *name);
+
+typedef struct ogs5_token {
+    uint32_t kind;
+    int32_t val;
+} ogs5_token;
+
+#define OGS5_MAX_ARGS 32
+#define OGS5_MAX_TOKENS 64
+
+typedef struct ogs5_inst {
+    uint16_t opcode;
+    uint32_t index;      /* 指令序号 */
+    uint32_t hdr_extra[4];
+    int ctrl[4];         /* IF/ELIF/ELSE 控制头，其余全 0 */
+    int arg_count;
+    int arg_omitted[OGS5_MAX_ARGS]; /* 1=省略参（0xFFF0） */
+    int arg_tok_count[OGS5_MAX_ARGS];
+    ogs5_token args[OGS5_MAX_ARGS][OGS5_MAX_TOKENS];
+} ogs5_inst;
+
+/* 解码第 index 条指令；参数超上限返回 OGS2_ERR_RANGE。 */
+ogs2_err ogs5_scw_inst(const ogs5_scw *scw, uint32_t index, ogs5_inst *inst);
+const char *ogs5_opcode_name(uint16_t opcode); /* 未命名返回 NULL */
+
+/* ---- IMG5 ----
+   头 0x74 无 magic：@0 标志（工具写 0x40000）、压缩长@4、raw 长@8、
+   数据偏移@0xC（=0x74）、宽@0x14、高@0x18、bpp@0x1C（8/24/32）。
+   载荷 LZSS（压缩长为 0 时未压缩）；8bpp 调色板 1024B BGRA+索引，
+   24bpp BGR，32bpp BGRA。解码结果同 ogs2_image（RGB565+alpha 平面，
+   alpha 约定同 GsWin2：8bpp 调色板第4字节丢弃、24bpp 无 alpha、
+   32bpp 原样、全零=无 alpha 信息）。 */
+int ogs5_img_is(const uint8_t *data, size_t size);
+ogs2_err ogs5_img_decode(const uint8_t *data, size_t size, ogs2_image *img);
+
+
+/* ---- VM ----
+   变量（CScVariantAnalyzer 0x44FEE0/0x450150/0x4501A0/0x450200）：
+   kind2 / kind4 各 int[10000]，kind0x20 / kind0x40 各字符串[500][512]。
+   参数求值是逆波兰栈（FUN_004506A0/FUN_00450BC0）：kind1 推整数、
+   kind2/4/0x20/0x40 把栈顶索引转变量引用、kind0x10 推字符串、
+   kind0x100 推标签字符串、kind0x1000 运算符（20+ 21- 22一元- 23*
+   24/ 25| 26& 27^ 39= 43% 44~ 45< 46<= 47> 48>= 49!= 50==
+   51>> 52<< 53+= 54-= 55*= 56/= 57>>= 58<<= 59&= 60|= 61^=
+   62&& 63||，除零/取模零原版跳过不写）。
+   流程：GOTO_LBL 压栈调用子脚本、CALL_SCR 不压栈替换当前脚本
+   （普查+伪 C 确证，与名字直觉相反）、RET_SCR 弹栈、
+   RET_MAIN/RET_RESET 清栈。入口脚本由 ini/壳层指定，不硬编码。 */
+#define OGS5_VAR_COUNT 10000
+#define OGS5_STR_COUNT 500
+#define OGS5_STR_SIZE 512
+#define OGS5_CALL_MAX 64
+#define OGS5_SEL_MAX 32
+
+typedef struct ogs5_value {
+    int type;        /* 0=无 1=int 2=字符串 3=标签 */
+    int32_t i;
+    const char *s;   /* 指向脚本字符串表或变量字符串 */
+    int var_kind;    /* 变量引用 kind（2/4/0x20/0x40），否则 0 */
+    int var_index;
+} ogs5_value;
+
+typedef struct ogs5_event {
+    uint16_t opcode;
+    const char *name;          /* 未命名为 NULL */
+    char script[65];
+    uint32_t inst_index;
+    int arg_count;
+    int arg_omitted[OGS5_MAX_ARGS];
+    ogs5_value args[OGS5_MAX_ARGS];
+    int wait;                  /* 1=需壳层等待（MSG/WAIT/选择/菜单等） */
+} ogs5_event;
+
+typedef struct ogs5_frame {
+    char script[65];
+    ogs5_scw scw;
+    uint32_t ip;
+} ogs5_frame;
+
+typedef struct ogs5_vm {
+    const ogs5_pak *pak;       /* 脚本包，调用方持有 */
+    ogs5_frame frames[OGS5_CALL_MAX];
+    int depth;
+    int32_t var2[OGS5_VAR_COUNT];
+    int32_t var4[OGS5_VAR_COUNT];
+    char *str20;               /* 500*512，calloc */
+    char *str40;
+    int done;
+    uint64_t steps;
+    uint64_t stub_count;       /* 以事件抛给壳层的 opcode 计数 */
+    /* 选择肢收集（SEL_START..SEL_END） */
+    int sel_active;
+    int sel_count;
+    char sel_text[OGS5_SEL_MAX][128];
+    char sel_label[OGS5_SEL_MAX][128];
+    int sel_waiting;
+} ogs5_vm;
+
+ogs2_err ogs5_vm_init(ogs5_vm *vm, const ogs5_pak *pak);
+void ogs5_vm_free(ogs5_vm *vm);
+/* 载入入口脚本（名字由 ini/壳层给）；清调用栈。 */
+ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script);
+/* 执行一步：流程类内部处理，其余以事件返回（wait 标记需等待类）。
+   返回 OGS2_OK 且 ev->opcode!=0 为事件；done 时 opcode=0。 */
+ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev);
+/* 选择肢等待时选第 index 项跳标签。 */
+ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index);
+/* 求值一个参数（供测试/壳层）；省略参返回 type=0。 */
+ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
+                      const ogs5_inst *inst, int arg, ogs5_value *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

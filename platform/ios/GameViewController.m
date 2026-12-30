@@ -6,13 +6,18 @@
 #include <string.h>
 #import <AudioToolbox/AudioToolbox.h>
 #include "ogs2_engine.h"
+#include "ogs_launcher.h"
 
 /* iOS 壳：手动内存管理，不用 ARC/AutoLayout/Swift。
-   资源：bundle game/ 先加入、Documents/game/ 后加入（后加入优先），
+   资源根（低->高优先）：bundle game/、Documents 根平铺 pak、
+   Documents/game/。每根下子文件夹为一个游戏（game.ini 指定
+   名/封面/引擎/入口/编码，见 docs/launcher.md）；旧平铺 pak
+   探测为一项。只有一个游戏直接启动，多游戏显示启动列表。
    chs.pak 覆盖优先由核心保证；包外散文件走 ogs2_engine_set_file_cb
-   兜底（Documents 优先于 bundle）。声音：AudioQueue 拉核心混音器 PCM。
-   存档：Documents/saves/data%02d.sav（原版名，菜单 4 槽与
-   TITLE_A 100 槽共用），旧 slotN.sav 迁移读取。 */
+   兜底（选中游戏资源根内，高优先根先找）。
+   声音：AudioQueue 拉核心混音器 PCM。
+   存档：单游戏/平铺 Documents/saves/data%02d.sav（原版名，旧
+   slotN.sav 迁移读取）；多游戏各进 saves/<save_dir>/ 隔离。 */
 
 #define OGS2_IOS_AUDIO_BUFFERS 3
 #define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
@@ -53,6 +58,14 @@
     int _lastScale;    /* 缩放模式变化必须重贴（gen 不变也会变） */
     UIButton *_menuBtn;
     unsigned _frameCount;
+    ogs_launcher_list *_games;
+    UIView *_launcherView;
+    UIScrollView *_launcherScroll;
+    UILabel *_launcherStatus;
+    NSMutableArray *_launcherCards;
+    BOOL _launcherActive;
+    NSString *_saveSubdir;    /* nil=旧平铺存档位置 */
+    NSArray *_entryRoots;     /* 选中游戏资源根，低->高优先 */
     CGPoint _touchStart;
     CFTimeInterval _touchStartTime;
     BOOL _longPressed;
@@ -74,6 +87,13 @@
 - (int)msrfLoadData:(const uint8_t **)data size:(size_t *)size;
 - (int)msrfWriteData:(const uint8_t *)data size:(size_t)size;
 - (void)flashMessage:(NSString *)message;
+- (void)scanGames;
+- (int)launchEntry:(const ogs_launcher_entry *)entry;
+- (void)buildLauncherUI;
+- (void)layoutLauncherCards;
+- (NSString *)saveDirPath;
+- (NSString *)systemSavPath;
+- (void)setLauncherStatus:(NSString *)text;
 @end
 
 /* AudioQueue 回调（队列内部线程）：拉混音器 PCM 填满后重新入队。
@@ -221,10 +241,16 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     if (!fileName)
         return 0;
     roots = [NSMutableArray array];
-    if (_docsDir)
-        [roots addObject:[_docsDir stringByAppendingPathComponent:@"game"]];
-    if (_bundleGameDir)
-        [roots addObject:_bundleGameDir];
+    if (_entryRoots && [_entryRoots count] > 0) {
+        NSInteger ri;
+        for (ri = (NSInteger)[_entryRoots count] - 1; ri >= 0; ri--)
+            [roots addObject:[_entryRoots objectAtIndex:(NSUInteger)ri]];
+    } else {
+        if (_docsDir)
+            [roots addObject:[_docsDir stringByAppendingPathComponent:@"game"]];
+        if (_bundleGameDir)
+            [roots addObject:_bundleGameDir];
+    }
     exts = [NSArray arrayWithObjects:@"", @".OGG", @".ogg",
                                      @".WAV", @".wav", nil];
     for (r = 0; r < [roots count]; r++) {
@@ -302,35 +328,62 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     _audioQueue = NULL;
 }
 
+/* 存档目录：多游戏 saves/<save_dir>/，单游戏/平铺 saves/（旧位置） */
+- (NSString *)saveDirPath
+{
+    NSString *dir = [_docsDir stringByAppendingPathComponent:@"saves"];
+    if (_saveSubdir)
+        dir = [dir stringByAppendingPathComponent:_saveSubdir];
+    return dir;
+}
+
+- (NSString *)systemSavPath
+{
+    if (_saveSubdir)
+        return [[self saveDirPath]
+            stringByAppendingPathComponent:@"System.sav"];
+    return [_docsDir stringByAppendingPathComponent:@"System.sav"];
+}
+
 /* 原版名 data%02d.sav（槽 0..199，快存 102）；写入一律此名 */
 - (NSString *)savePathForSlot:(int)slot
 {
-    return [_docsDir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"saves/data%02d.sav", slot]];
+    return [[self saveDirPath] stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"data%02d.sav", slot]];
 }
 
 /* 旧自定名 slotN.sav（N=槽+1），只迁移读取 */
 - (NSString *)legacySavePathForSlot:(int)slot
 {
-    return [_docsDir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"saves/slot%d.sav", slot + 1]];
+    return [[self saveDirPath] stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"slot%d.sav", slot + 1]];
 }
 
-/* 先找 data%02d 再找旧名 */
+/* 读档顺序：本游戏 data%02d -> 本游戏旧名 -> 旧平铺位置两名
+   （单游戏时代存档在加第二个游戏后仍可读，写入进本游戏目录） */
 - (NSData *)saveDataForSlot:(int)slot
 {
     NSData *d = [NSData dataWithContentsOfFile:[self savePathForSlot:slot]];
     if (!d)
         d = [NSData dataWithContentsOfFile:
                  [self legacySavePathForSlot:slot]];
+    if (!d && _saveSubdir) {
+        NSString *flat = [_docsDir stringByAppendingPathComponent:@"saves"];
+        d = [NSData dataWithContentsOfFile:
+            [flat stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"data%02d.sav", slot]]];
+        if (!d)
+            d = [NSData dataWithContentsOfFile:
+                [flat stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"slot%d.sav", slot + 1]]];
+    }
     return d;
 }
 
 - (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
                    size:(size_t)size
 {
-    NSString *dir = [_docsDir stringByAppendingPathComponent:@"saves"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+    [[NSFileManager defaultManager] createDirectoryAtPath:[self saveDirPath]
                               withIntermediateDirectories:YES
                                                attributes:nil error:NULL];
     NSData *d = [NSData dataWithBytes:data length:size];
@@ -377,6 +430,343 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     _flashUntil = CACurrentMediaTime() + 2.5;
 }
 
+
+/* ---- 启动列表：文件系统适配 / 扫描 / 按引擎启动 / 原生列表 UI ---- */
+typedef struct { NSString *root; } ogs_fs_root;
+
+static NSString *fs_path(ogs_fs_root *r, const char *rel)
+{
+    if (rel && rel[0])
+        return [r->root stringByAppendingPathComponent:
+                    [NSString stringWithUTF8String:rel]];
+    return r->root;
+}
+
+static int ios_fs_list(void *user, const char *rel,
+                       ogs_launcher_list_cb cb, void *cb_user)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = fs_path((ogs_fs_root *)user, rel);
+    NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:NULL]
+        sortedArrayUsingSelector:@selector(compare:)];
+    NSString *file;
+    if (!files)
+        return 0;
+    for (file in files) {
+        BOOL isDir = NO;
+        [fm fileExistsAtPath:[dir stringByAppendingPathComponent:file]
+                 isDirectory:&isDir];
+        if (cb(cb_user, [file UTF8String], isDir ? 1 : 0))
+            break;
+    }
+    return 1;
+}
+
+static int ios_fs_read(void *user, const char *rel,
+                       uint8_t **out, size_t *size)
+{
+    NSData *d = [NSData dataWithContentsOfFile:
+                    fs_path((ogs_fs_root *)user, rel)];
+    if (!d)
+        return 0;
+    *size = [d length];
+    *out = (uint8_t *)malloc(*size ? *size : 1);
+    if (!*out)
+        return 0;
+    memcpy(*out, [d bytes], *size);
+    return 1;
+}
+
+static int ios_fs_head(void *user, const char *rel, uint8_t *buf,
+                       size_t cap, size_t *out)
+{
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:
+                           fs_path((ogs_fs_root *)user, rel)];
+    NSData *d;
+    if (!fh)
+        return 0;
+    d = [fh readDataOfLength:cap];
+    [fh closeFile];
+    *out = [d length];
+    memcpy(buf, [d bytes], *out);
+    return 1;
+}
+
+- (void)scanRoot:(NSString *)root
+{
+    ogs_fs_root r;
+    ogs_launcher_fs fs;
+    if (!root)
+        return;
+    r.root = root;
+    fs.user = &r;
+    fs.list_dir = ios_fs_list;
+    fs.read_file = ios_fs_read;
+    fs.read_head = ios_fs_head;
+    ogs_launcher_scan(_games, &fs, [root UTF8String], NULL);
+}
+
+/* Documents 根直接放 pak 的旧形态：探测包头加 legacy 一项
+   （扫描 Documents 本身会把 game/ 子目录误认成游戏，故单独处理）。 */
+- (void)scanDocsRootLegacy
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *files = [fm contentsOfDirectoryAtPath:_docsDir error:NULL];
+    NSString *file;
+    for (file in files) {
+        NSString *path = [_docsDir stringByAppendingPathComponent:file];
+        BOOL isDir = NO;
+        NSFileHandle *fh;
+        NSData *head;
+        const ogs_backend_ops *ops;
+        if (![fm fileExistsAtPath:path isDirectory:&isDir] || isDir)
+            continue;
+        fh = [NSFileHandle fileHandleForReadingAtPath:path];
+        if (!fh)
+            continue;
+        head = [fh readDataOfLength:32];
+        [fh closeFile];
+        ops = ogs_backend_detect([head bytes], [head length]);
+        if (!ops && [head length] >= 13 &&
+            memcmp([head bytes], "OGS2 PACK 1.0", 13) == 0)
+            ops = &ogs_gswin2_ops;
+        if (ops) {
+            ogs_launcher_add_legacy(_games, [_docsDir UTF8String],
+                                    ops->version, NULL);
+            return;
+        }
+    }
+}
+
+- (void)scanGames
+{
+    int i;
+    _games = (ogs_launcher_list *)calloc(1, sizeof(*_games));
+    ogs_launcher_list_init(_games);
+    [self scanRoot:_bundleGameDir];
+    [self scanDocsRootLegacy];
+    [self scanRoot:[_docsDir stringByAppendingPathComponent:@"game"]];
+    ogs_launcher_finalize(_games);
+    if (_games->error_count)
+        NSLog(@"launcher: %d bad game.ini skipped, last: %s",
+              _games->error_count, _games->last_error);
+    for (i = 0; i < _games->count; i++) {
+        const ogs_launcher_entry *e = &_games->entries[i];
+        NSLog(@"game[%d] id=%s name=%s engine=%d roots=%d%s", i, e->id,
+              e->name, (int)e->engine, e->root_count,
+              e->hidden ? " hidden" : "");
+    }
+}
+
+static int ios_launch_gswin2(void *user, const ogs_launcher_entry *entry)
+{
+    return [(GameViewController *)user launchEntry:entry];
+}
+
+static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
+{
+    GameViewController *vc = (GameViewController *)user;
+    /* GsWin5 后端未实现：提示并留在列表，实现后在此加载资源。 */
+    [vc setLauncherStatus:[NSString stringWithFormat:
+        @"%@：GsWin5 引擎尚未实现",
+        [NSString stringWithUTF8String:entry->name]]];
+    NSLog(@"%s: GsWin5 engine not yet available", entry->name);
+    return 0;
+}
+
+/* GsWin2 启动：重建引擎，按资源根低->高优先加载 pak（旧合并顺序）。 */
+- (int)launchEntry:(const ogs_launcher_entry *)entry
+{
+    int i;
+    NSMutableArray *roots = [NSMutableArray array];
+    [self stopAudio]; /* 引擎指针换新前先销毁队列，回调不悬空 */
+    ogs2_engine_free(_engine);
+    _engine = ogs2_engine_new();
+    [_pakData removeAllObjects];
+    [_looseData removeAllObjects];
+    ogs2_atlas_free(&_atlas);
+    memset(&_atlas, 0, sizeof(_atlas));
+    [_saveSubdir release];
+    _saveSubdir = entry->save_dir[0]
+        ? [[NSString stringWithUTF8String:entry->save_dir] retain] : nil;
+    for (i = 0; i < entry->root_count; i++)
+        [roots addObject:[NSString stringWithUTF8String:entry->roots[i]]];
+    [_entryRoots release];
+    _entryRoots = [roots retain];
+    for (i = 0; i < entry->root_count; i++)
+        [self loadPaksFromDir:[roots objectAtIndex:(NSUInteger)i] depth:1];
+    ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
+    ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
+    ogs2_engine_set_save_write_cb(_engine, save_write_cb);
+    ogs2_engine_set_system_write_cb(_engine, system_write_cb);
+    ogs2_engine_set_msrf_cb(_engine, msrf_load_cb, msrf_write_cb, self);
+    if (_atlas.data)
+        ogs2_engine_set_atlas(_engine, &_atlas);
+    {
+        NSData *sysData = [NSData dataWithContentsOfFile:
+                              [self systemSavPath]];
+        if (!sysData && _saveSubdir) /* 旧平铺 System.sav 迁移读取 */
+            sysData = [NSData dataWithContentsOfFile:
+                [_docsDir stringByAppendingPathComponent:@"System.sav"]];
+        if (sysData &&
+            ogs2_engine_system_load(_engine, [sysData bytes],
+                                    [sysData length]) != OGS2_OK)
+            NSLog(@"System.sav 读取失败，保留原文件，用默认设置启动");
+    }
+    if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
+        ogs2_engine_settings(_engine)->encoding = entry->encoding;
+    if (entry->entry_script[0])
+        _started = ogs2_engine_start_script(_engine,
+                                            entry->entry_script) == OGS2_OK;
+    else
+        _started = ogs2_engine_start(_engine) == OGS2_OK;
+    ogs2_engine_apply_volume(_engine);
+    _lastGen = 0;
+    if (_started) {
+        _launcherActive = NO;
+        [_launcherView setHidden:YES];
+        [_menuBtn setHidden:NO];
+        NSLog(@"launched %s (%s)", entry->name, entry->id);
+    } else {
+        [self setLauncherStatus:[NSString stringWithFormat:
+            @"%@ 启动失败：%s",
+            [NSString stringWithUTF8String:entry->name],
+            ogs2_engine_status(_engine)]];
+        NSLog(@"launch %s failed: %s", entry->id,
+              ogs2_engine_status(_engine));
+    }
+    [self startAudio];
+    return _started ? 1 : 0;
+}
+
+- (void)onLauncherCard:(UIButton *)btn
+{
+    ogs_launcher_launch_cb cb;
+    const ogs_launcher_entry *entry;
+    int idx = (int)[btn tag];
+    if (!_games || idx < 0 || idx >= _games->count)
+        return;
+    entry = &_games->entries[idx];
+    cb.user = self;
+    cb.start_gswin2 = ios_launch_gswin2;
+    cb.start_gswin5 = ios_launch_gswin5;
+    ogs_launcher_launch(entry, &cb);
+}
+
+- (void)setLauncherStatus:(NSString *)text
+{
+    [_launcherStatus setText:text];
+}
+
+/* 原生列表：封面图（UIImage 可解 png/jpg/bmp）+ 游戏名 + 引擎/简介，
+   点卡片启动。手动 frame，横屏锁定，bounds 变化时重排。 */
+- (void)buildLauncherUI
+{
+    CGRect bounds = [[self view] bounds];
+    UILabel *title;
+    int i;
+    _launcherView = [[UIView alloc] initWithFrame:bounds];
+    [_launcherView setBackgroundColor:
+        [UIColor colorWithRed:0.07 green:0.07 blue:0.13 alpha:1]];
+    [_launcherView setAutoresizingMask:
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight];
+    title = [[UILabel alloc] initWithFrame:CGRectMake(24, 14, 400, 36)];
+    [title setText:@"OpenGsWin"];
+    [title setTextColor:[UIColor colorWithRed:1 green:0.86 blue:0.31
+                                        alpha:1]];
+    [title setBackgroundColor:[UIColor clearColor]];
+    [title setFont:[UIFont boldSystemFontOfSize:26]];
+    [_launcherView addSubview:title];
+    [title release];
+    _launcherStatus = [[UILabel alloc]
+        initWithFrame:CGRectMake(24, 50, bounds.size.width - 48, 24)];
+    [_launcherStatus setTextColor:
+        [UIColor colorWithRed:1 green:0.63 blue:0.31 alpha:1]];
+    [_launcherStatus setBackgroundColor:[UIColor clearColor]];
+    [_launcherStatus setFont:[UIFont systemFontOfSize:15]];
+    [_launcherView addSubview:_launcherStatus];
+    _launcherScroll = [[UIScrollView alloc]
+        initWithFrame:CGRectMake(0, 80, bounds.size.width,
+                                 bounds.size.height - 80)];
+    [_launcherScroll setAutoresizingMask:
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight];
+    [_launcherView addSubview:_launcherScroll];
+    _launcherCards = [[NSMutableArray alloc] init];
+    for (i = 0; i < _games->count; i++) {
+        const ogs_launcher_entry *e = &_games->entries[i];
+        UIButton *card;
+        UILabel *name, *sub;
+        if (e->hidden)
+            continue;
+        card = [UIButton buttonWithType:UIButtonTypeCustom];
+        [card setTag:i];
+        [card setBackgroundColor:
+            [UIColor colorWithRed:0.14 green:0.14 blue:0.22 alpha:1]];
+        [card addTarget:self action:@selector(onLauncherCard:)
+            forControlEvents:UIControlEventTouchUpInside];
+        if (e->cover[0]) {
+            int r;
+            for (r = e->root_count - 1; r >= 0; r--) {
+                NSString *path = [[NSString stringWithUTF8String:
+                                      e->roots[r]]
+                    stringByAppendingPathComponent:
+                        [NSString stringWithUTF8String:e->cover]];
+                UIImage *img = [UIImage imageWithContentsOfFile:path];
+                if (img) {
+                    UIImageView *iv = [[UIImageView alloc]
+                        initWithFrame:CGRectMake(2, 2, 172, 166)];
+                    [iv setImage:img];
+                    [iv setContentMode:UIViewContentModeScaleAspectFill];
+                    [iv setClipsToBounds:YES];
+                    [iv setUserInteractionEnabled:NO];
+                    [card addSubview:iv];
+                    [iv release];
+                    break;
+                }
+            }
+        }
+        name = [[UILabel alloc] initWithFrame:CGRectMake(8, 172, 160, 24)];
+        [name setText:[NSString stringWithUTF8String:e->name]];
+        [name setTextColor:[UIColor whiteColor]];
+        [name setBackgroundColor:[UIColor clearColor]];
+        [name setFont:[UIFont boldSystemFontOfSize:16]];
+        [card addSubview:name];
+        [name release];
+        sub = [[UILabel alloc] initWithFrame:CGRectMake(8, 198, 160, 20)];
+        [sub setText:[NSString stringWithFormat:@"%@%@%@",
+            e->engine == OGS_VERSION_GSWIN5 ? @"GsWin5" :
+            e->engine == OGS_VERSION_GSWIN2 ? @"GsWin2" : @"?",
+            e->description[0] ? @"  " : @"",
+            [NSString stringWithUTF8String:e->description]]];
+        [sub setTextColor:[UIColor colorWithWhite:0.67 alpha:1]];
+        [sub setBackgroundColor:[UIColor clearColor]];
+        [sub setFont:[UIFont systemFontOfSize:13]];
+        [card addSubview:sub];
+        [sub release];
+        [_launcherScroll addSubview:card];
+        [_launcherCards addObject:card];
+    }
+    [[self view] addSubview:_launcherView];
+    [self layoutLauncherCards];
+}
+
+- (void)layoutLauncherCards
+{
+    CGFloat width = [[self view] bounds].size.width;
+    int cols = (int)((width - 48 + 16) / (176 + 16));
+    NSUInteger i;
+    if (cols < 1)
+        cols = 1;
+    for (i = 0; i < [_launcherCards count]; i++) {
+        int col = (int)i % cols, row = (int)i / cols;
+        [[_launcherCards objectAtIndex:i]
+            setFrame:CGRectMake(24 + col * (176 + 16),
+                                8 + row * (224 + 16), 176, 224)];
+    }
+    [_launcherScroll setContentSize:CGSizeMake(
+        width, 8 + (([_launcherCards count] + cols - 1) / cols) * 240)];
+}
+
 - (void)viewDidLoad
 {
     NSString *docs;
@@ -404,33 +794,31 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     _docsDir = [docs retain];
     _bundleGameDir = [[[[NSBundle mainBundle] resourcePath]
                           stringByAppendingPathComponent:@"game"] retain];
-    /* bundle 先、Documents 后：后加入的同类包优先，数据目录覆盖内置 */
+    /* 扫描游戏：bundle game/ -> Documents 根平铺 -> Documents/game/
+       （低->高优先）。单游戏直接启动（旧行为），多游戏出启动列表，
+       无游戏保留空引擎 + 状态提示。 */
     [[NSFileManager defaultManager]
         createDirectoryAtPath:[docs stringByAppendingPathComponent:@"game"]
         withIntermediateDirectories:YES attributes:nil error:NULL];
-    [self loadPaksFromDir:_bundleGameDir depth:1];
-    [self loadPaksFromDir:docs depth:0]; /* pak 放 Documents 根也认 */
-    [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]
-                    depth:1]; /* game/子目录套一层也认 */
-    ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
-    ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
-    ogs2_engine_set_save_write_cb(_engine, save_write_cb);
-    ogs2_engine_set_system_write_cb(_engine, system_write_cb);
-    ogs2_engine_set_msrf_cb(_engine, msrf_load_cb, msrf_write_cb, self);
-    if (_atlas.data)
-        ogs2_engine_set_atlas(_engine, &_atlas);
-    {
-        /* System.sav 原版格式直接读（旧 OGS2SYS1 迁移读取），
-           不再改名备份；读失败保留文件不动、用默认设置启动 */
-        NSString *sysPath = [docs stringByAppendingPathComponent:@"System.sav"];
-        NSData *sysData = [NSData dataWithContentsOfFile:sysPath];
-        if (sysData &&
-            ogs2_engine_system_load(_engine, [sysData bytes],
-                                    [sysData length]) != OGS2_OK)
-            NSLog(@"System.sav 读取失败，保留原文件，用默认设置启动");
+    [self scanGames];
+    if (ogs_launcher_visible_count(_games) == 1) {
+        int i;
+        ogs_launcher_launch_cb cb;
+        cb.user = self;
+        cb.start_gswin2 = ios_launch_gswin2;
+        cb.start_gswin5 = ios_launch_gswin5;
+        for (i = 0; i < _games->count; i++)
+            if (!_games->entries[i].hidden)
+                ogs_launcher_launch(&_games->entries[i], &cb);
+        if (!_started && _games->count > 1)
+            _launcherActive = YES; /* 启动失败回列表 */
+    } else if (ogs_launcher_visible_count(_games) > 1) {
+        _launcherActive = YES;
+    } else {
+        NSLog(@"no game found: copy each game into "
+              "Documents/game/<name>/ (game.ini + pak) or pak files "
+              "directly into Documents/game/");
     }
-    _started = (ogs2_engine_start(_engine) == OGS2_OK);
-    ogs2_engine_apply_volume(_engine);
 
     _imageView = [[UIImageView alloc] initWithFrame:[[self view] bounds]];
     [_imageView setContentMode:UIViewContentModeScaleToFill];
@@ -480,6 +868,10 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
       forControlEvents:UIControlEventTouchUpInside];
     [[self view] addSubview:menuBtn];
     _menuBtn = menuBtn;
+    if (_launcherActive) {
+        [self buildLauncherUI];
+        [_menuBtn setHidden:YES];
+    }
 
     (void)tap; /* 点按走 touchesEnded 直达引擎，不被手势 requireFailure 拖住 */
     /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
@@ -553,14 +945,18 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 {
     if (!_docsDir)
         return 0;
+    [[NSFileManager defaultManager] createDirectoryAtPath:[self saveDirPath]
+                              withIntermediateDirectories:YES
+                                               attributes:nil error:NULL];
     NSData *d = [NSData dataWithBytes:data length:size];
-    return [d writeToFile:[_docsDir stringByAppendingPathComponent:
-                           @"System.sav"] atomically:YES];
+    return [d writeToFile:[self systemSavPath] atomically:YES];
 }
 
 - (NSString *)msrfPath
 {
-    NSString *dir = [_docsDir stringByAppendingPathComponent:@"SAVE"];
+    NSString *dir = _saveSubdir
+        ? [[self saveDirPath] stringByAppendingPathComponent:@"SAVE"]
+        : [_docsDir stringByAppendingPathComponent:@"SAVE"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
         withIntermediateDirectories:YES attributes:nil error:NULL];
     return [dir stringByAppendingPathComponent:@"MSRF.DAT"];
@@ -601,8 +997,10 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     NSMutableData *data = [NSMutableData dataWithLength:size];
     if (ogs2_engine_system_save(_engine, [data mutableBytes], size,
                                 &size) == OGS2_OK)
-        [data writeToFile:[_docsDir stringByAppendingPathComponent:
-                           @"System.sav"] atomically:YES];
+        [[NSFileManager defaultManager]
+            createDirectoryAtPath:[self saveDirPath]
+            withIntermediateDirectories:YES attributes:nil error:NULL];
+        [data writeToFile:[self systemSavPath] atomically:YES];
 }
 
 - (void)viewWillDisappear:(BOOL)animated
@@ -986,6 +1384,14 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     _lastTime = now;
     if (dt > 100)
         dt = 100;
+    if (_launcherActive) {
+        if (!CGRectEqualToRect([_launcherView frame],
+                               [[self view] bounds])) {
+            [_launcherView setFrame:[[self view] bounds]];
+            [self layoutLauncherCards];
+        }
+        return;
+    }
     if (!_menuPanel || [_menuPanel isHidden] || _ctrlHeld)
         ogs2_engine_update(_engine, dt); /* 菜单暂停；按住快进时照常推进 */
     _frameCount++;
@@ -1016,6 +1422,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 
 - (void)onCancel:(UIGestureRecognizer *)g
 {
+    if (_launcherActive) return;
     if (_menuPanel && ![_menuPanel isHidden]) return;
     if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) {
         if ([g state] != UIGestureRecognizerStateBegan) return;
@@ -1062,6 +1469,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 }
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (_launcherActive) return;
     _touchStart = [[touches anyObject] locationInView:[self view]];
     _touchStartTime = CACurrentMediaTime();
     _longPressed = NO;
@@ -1080,6 +1488,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 }
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (_launcherActive) return;
     if ((int)[[event allTouches] count] > _maxTouches)
         _maxTouches = (int)[[event allTouches] count];
     [self hoverAt:[[touches anyObject] locationInView:[self view]]];
@@ -1087,6 +1496,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 }
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (_launcherActive) return;
     CGPoint p = [[touches anyObject] locationInView:[self view]];
     CGFloat dy = p.y - _touchStart.y;
     ogs2_engine_hover(_engine, -1, -1); /* 抬手释放 hover/说明文 */
@@ -1329,7 +1739,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     }
     data = [NSData dataWithBytes:buf length:written];
     free(buf);
-    dir = [_docsDir stringByAppendingPathComponent:@"saves"];
+    dir = [self saveDirPath];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
                                                attributes:nil error:NULL];
@@ -1404,6 +1814,13 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     [_nameLabel release];
     [_statusLabel release];
     [_menuPanel release];
+    [_launcherCards release];
+    [_launcherStatus release];
+    [_launcherScroll release];
+    [_launcherView release];
+    [_saveSubdir release];
+    [_entryRoots release];
+    free(_games);
     [super dealloc];
 }
 @end

@@ -34,8 +34,13 @@ int main(void)
         CHECK(fb && fb->width == 800 && fb->height == 600);
         ogs_backend_free(be);
     }
-    /* GsWin5 未实现：安全返回 NULL，不崩。 */
-    CHECK(ogs_backend_new(&ogs_gswin5_ops) == NULL);
+    /* GsWin5 已实现骨架：可创建，800x600 空帧安全空转。 */
+    be = ogs_backend_new(&ogs_gswin5_ops);
+    CHECK(be != NULL);
+    if (be) {
+        CHECK(be->ops->frame(be->impl)->width == 800);
+        ogs_backend_free(be);
+    }
     ogs_backend_free(NULL);
 
     printf(fails ? "arch_test FAILED %d\n" : "arch_test ok\n", fails);
