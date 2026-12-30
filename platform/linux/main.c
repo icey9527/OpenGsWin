@@ -180,6 +180,7 @@ static void system_save(shell *sh)
     size_t size = 0;
     uint8_t *buf;
     FILE *f;
+    ogs2_engine_msrf_flush(sh->eng);
     if (ogs2_engine_system_save(sh->eng, NULL, 0, &size) != OGS2_OK)
         return;
     buf = (uint8_t *)malloc(size);
@@ -225,6 +226,40 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     FILE *f;
     mkdir(sh->save_dir, 0777);
     snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
+    f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    if (fwrite(data, 1, size, f) != size) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+/* 已读分表 MSRF.DAT（原版 SAVE/MSRF.DAT） */
+static int msrf_load_cb(void *user, const uint8_t **data, size_t *size)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/SAVE/MSRF.DAT", sh->save_dir);
+    free(sh->load_buf);
+    sh->load_buf = read_file(path, size);
+    if (!sh->load_buf || *size == 0)
+        return 0;
+    *data = sh->load_buf;
+    return 1;
+}
+
+static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    FILE *f;
+    mkdir(sh->save_dir, 0777);
+    snprintf(path, sizeof(path), "%s/SAVE", sh->save_dir);
+    mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/SAVE/MSRF.DAT", sh->save_dir);
     f = fopen(path, "wb");
     if (!f)
         return 0;
@@ -548,6 +583,7 @@ int main(int argc, char **argv)
     ogs2_engine_set_save_cb(sh.eng, save_info_cb, save_load_cb, &sh);
     ogs2_engine_set_save_write_cb(sh.eng, save_write_cb);
     ogs2_engine_set_system_write_cb(sh.eng, system_write_cb);
+    ogs2_engine_set_msrf_cb(sh.eng, msrf_load_cb, msrf_write_cb, &sh);
     snprintf(path, sizeof(path), "%s/game", dir);
     load_dir(&sh, path);
     if (game_dir_arg)

@@ -104,8 +104,40 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
 /* 返回 1=已执行，0=被原版谓词挡下（壳层此时不要关面板）。cmd 8=自动 9=快进。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
+/* backlog 当前页 3 条（index 0 上=最旧，2 下=最新；原版
+   FUN_0040d1d0 条目数组 [prevprev,prev,current]）。文本已预处理
+   展开 #B/#N/#D/#S/#M 并截断 384B。无条目返回 0。 */
 int ogs2_engine_backlog_entry(const ogs2_engine *eng, int index,
                               const uint8_t **ptr, size_t *len);
+int ogs2_engine_backlog_count(const ogs2_engine *eng);
+/* 条目矩形（逻辑坐标，原版 FUN_0040d500/0d7d0：x=150/210 EV 分流、
+   y=64+104i、w=528、h=104）；悬停条目 -1 无（仅有语音条目可悬停）。 */
+void ogs2_engine_backlog_rect(const ogs2_engine *eng, int index,
+                              int *x, int *y, int *w, int *h);
+int ogs2_engine_backlog_hover(const ogs2_engine *eng);
+/* 已读分表 MSRF.DAT（原版 FUN_00426f80/427180）：每脚本独立 bitset，
+   脚本名大写截断 16B + 字符串总数切换，尺寸不符整表丢弃。
+   文件：头 {u32 条目数, u32 8} + 条目 24B {char name[16], u32 长,
+   u32 偏移} + bitset 拼接（偏移相对 bitset 区首）。
+   壳层回调 load 给出已有文件字节（无文件返回 0），write 落盘；
+   引擎在脚本切换时自动 write（原版切换先存旧表），壳层存 System
+   时另调 flush。旧 System 尾部全局已读表不迁移。 */
+typedef int (*ogs2_engine_msrf_load_cb)(void *user, const uint8_t **data,
+                                        size_t *size);
+typedef int (*ogs2_engine_msrf_write_cb)(void *user, const uint8_t *data,
+                                         size_t size);
+void ogs2_engine_set_msrf_cb(ogs2_engine *eng,
+                             ogs2_engine_msrf_load_cb load_cb,
+                             ogs2_engine_msrf_write_cb write_cb, void *user);
+ogs2_err ogs2_engine_msrf_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
+                               size_t *out_size);
+ogs2_err ogs2_engine_msrf_load(ogs2_engine *eng, const uint8_t *buf,
+                               size_t size);
+int ogs2_engine_msrf_flush(ogs2_engine *eng);
+/* #N/#M 展开的名字（原版名字输入对话框 this+0x6a0/0x6b0，截断 16B）；
+   未设置时展开为空。 */
+void ogs2_engine_set_player_names(ogs2_engine *eng, const char *name_n,
+                                  const char *name_m);
 int ogs2_engine_window_hidden(const ogs2_engine *eng);
 int ogs2_engine_msg_visible(const ogs2_engine *eng);
 int ogs2_engine_auto_mode(const ogs2_engine *eng);
@@ -143,8 +175,13 @@ int ogs2_engine_choice_hover(const ogs2_engine *eng);
 void ogs2_engine_choice_move(ogs2_engine *eng, int dir);
 /* 键盘确认：只选当前 hover，无 hover 不选。返回 1=已进入退出动画。 */
 int ogs2_engine_choice_confirm(ogs2_engine *eng);
-/* 该肢当前缩放/alpha 因子 0..256（入场/退出动画，壳层标签同步用）。 */
+/* 该肢当前缩放/alpha 因子 0..256（入场/退出动画，壳层标签同步用）。
+   入场原版 FUN_00414c90/4120f0 case2：初值 8、50fps 步长 8、32 tick
+   到 256，底图与文字同 factor 缩放。 */
 int ogs2_engine_choice_factor(const ogs2_engine *eng, uint32_t index);
+/* 该肢 glow alpha（原版 FUN_00414de0：峰谷 80<->180 不钳制，首悬停
+   步长 +4、衰减到 0 后 +2、非悬停 -4 衰减）。 */
+int ogs2_engine_choice_glow(const ogs2_engine *eng, uint32_t index);
 void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
                              int *x, int *y, int *w, int *h);
 /* 菜单/书本选择状态（壳层画按钮、测试验证用）。 */

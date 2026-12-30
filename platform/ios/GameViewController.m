@@ -71,6 +71,8 @@
 - (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
                    size:(size_t)size;
 - (int)systemWriteData:(const uint8_t *)data size:(size_t)size;
+- (int)msrfLoadData:(const uint8_t **)data size:(size_t *)size;
+- (int)msrfWriteData:(const uint8_t *)data size:(size_t)size;
 - (void)flashMessage:(NSString *)message;
 @end
 
@@ -121,6 +123,17 @@ static int save_write_cb(void *user, int slot,
 static int system_write_cb(void *user, const uint8_t *data, size_t size)
 {
     return [(GameViewController *)user systemWriteData:data size:size];
+}
+
+/* 已读分表 MSRF.DAT（原版 SAVE/MSRF.DAT）：Documents/SAVE/MSRF.DAT */
+static int msrf_load_cb(void *user, const uint8_t **data, size_t *size)
+{
+    return [(GameViewController *)user msrfLoadData:data size:size];
+}
+
+static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
+{
+    return [(GameViewController *)user msrfWriteData:data size:size];
 }
 
 @implementation GameViewController
@@ -403,6 +416,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
     ogs2_engine_set_save_write_cb(_engine, save_write_cb);
     ogs2_engine_set_system_write_cb(_engine, system_write_cb);
+    ogs2_engine_set_msrf_cb(_engine, msrf_load_cb, msrf_write_cb, self);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     {
@@ -544,11 +558,44 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
                            @"System.sav"] atomically:YES];
 }
 
+- (NSString *)msrfPath
+{
+    NSString *dir = [_docsDir stringByAppendingPathComponent:@"SAVE"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+    return [dir stringByAppendingPathComponent:@"MSRF.DAT"];
+}
+
+- (int)msrfLoadData:(const uint8_t **)data size:(size_t *)size
+{
+    NSData *d;
+    if (!_docsDir)
+        return 0;
+    d = [NSData dataWithContentsOfFile:[self msrfPath]];
+    if (!d)
+        return 0;
+    [_loadData release];
+    _loadData = [d retain];
+    *data = [_loadData bytes];
+    *size = [_loadData length];
+    return 1;
+}
+
+- (int)msrfWriteData:(const uint8_t *)data size:(size_t)size
+{
+    NSData *d;
+    if (!_docsDir)
+        return 0;
+    d = [NSData dataWithBytes:data length:size];
+    return [d writeToFile:[self msrfPath] atomically:YES];
+}
+
 - (void)saveSystem
 {
     size_t size = 0;
     if (!_engine || !_docsDir || !_started)
         return; /* 启动失败/无数据不写默认 System.sav */
+    ogs2_engine_msrf_flush(_engine); /* 已读分表同步落盘 */
     if (ogs2_engine_system_save(_engine, NULL, 0, &size) != OGS2_OK)
         return;
     NSMutableData *data = [NSMutableData dataWithLength:size];
@@ -888,6 +935,12 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
         [l setFrame:CGRectMake(gr.origin.x + x * scale,
                                gr.origin.y + (y + (h - OGS2_MSG_FONT_PX) / 2) * scale,
                                w * scale, OGS2_MSG_FONT_PX * scale)];
+        /* 文字与底图同 factor 缩放（原版表面缩放） */
+        {
+            CGFloat f = ogs2_engine_choice_factor(_engine, i) / 256.0;
+            if (f < 0.01) f = 0.01;
+            [l setTransform:CGAffineTransformMakeScale(f, f)];
+        }
         [l setHidden:NO];
     }
     /* backlog 文字（无图集时叠标签，每页 3 条） */
@@ -906,13 +959,21 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
             !ogs2_engine_backlog_entry(_engine, (int)i, &text, &len)) {
             [l setHidden:YES]; continue;
         }
-        [l setFont:[UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
-        [l setTextColor:[UIColor colorWithWhite:0.95 alpha:1]];
-        [l setText:[self wrapText:[self cleanText:
-            [self decodeText:text length:len]]]];
-        [l setFrame:CGRectMake(gr.origin.x + 70 * scale,
-                               gr.origin.y + (80 + (int)i * 160) * scale,
-                               660 * scale, 140 * scale)];
+        {
+            int bx, by, bw, bh;
+            ogs2_engine_backlog_rect(_engine, (int)i, &bx, &by, &bw, &bh);
+            [l setFont:[UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
+            /* 悬停色 0xffff6262，常色白（原版 FUN_0040d500） */
+            [l setTextColor:(int)i == ogs2_engine_backlog_hover(_engine)
+                ? [UIColor colorWithRed:1 green:98/255.0 blue:98/255.0
+                                  alpha:1]
+                : [UIColor whiteColor]];
+            [l setText:[self wrapText:[self cleanText:
+                [self decodeText:text length:len]]]];
+            [l setFrame:CGRectMake(gr.origin.x + bx * scale,
+                                   gr.origin.y + by * scale,
+                                   bw * scale, bh * scale)];
+        }
         [l setHidden:NO];
     }
 }

@@ -99,6 +99,8 @@ uint32_t ogs2_vm_stub_count(const ogs2_vm *vm, uint32_t opcode);
 uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm);
 uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm);
 const char *ogs2_vm_script_name(const ogs2_vm *vm);
+/* 当前脚本字符串总数（已读分表尺寸，原版 FUN_00401b20 this+0xd70）。 */
+uint32_t ogs2_vm_string_count(const ogs2_vm *vm);
 
 /* 存读档：自定格式（旧档迁移读取用；新写走原版格式，见 engine）。
    序列化 VM 全部状态：V/G/S 变量、脚本调用栈+指令位置、GOSUB/IF 栈、

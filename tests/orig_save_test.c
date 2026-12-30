@@ -551,7 +551,9 @@ static void test_data_read(void)
         size_t bl2;
         ogs2_engine_wheel(e, -1, 400, 300); /* 激活回想 */
         CHECK(ogs2_engine_backlog_active(e));
-        CHECK(ogs2_engine_backlog_entry(e, 0, &bt, &bl2));
+        CHECK(ogs2_engine_backlog_entry(e, 1, &bt, &bl2));
+        CHECK(bl2 == 5 && memcmp(bt, "FIRST", 5) == 0); /* 上旧下新 */
+        CHECK(ogs2_engine_backlog_entry(e, 2, &bt, &bl2));
         CHECK(bl2 == 6 && memcmp(bt, "SECOND", 6) == 0);
         ogs2_engine_cancel(e, 400, 300);
         CHECK(!ogs2_engine_backlog_active(e));
@@ -583,7 +585,8 @@ static void test_data_read(void)
     dec_seg(buf + 900 + 0x5AC4 + rd32(buf + 0x338), rd32(buf + 0x33C), 1,
             bl, 84804);
     CHECK(rd32(bl) == 2);
-    CHECK(memcmp(bl + 4, "NAME1\nFIRST", 12) == 0);
+    CHECK(memcmp(bl + 4, "FIRST", 6) == 0);
+    CHECK(memcmp(bl + 4 + 384, "NAME1", 6) == 0); /* voice32 原样 */
     CHECK(memcmp(bl + 4 + 424, "SECOND", 7) == 0);
     free(bl);
     free(buf);

@@ -173,9 +173,9 @@ static uint8_t *make_scw(const uint32_t *ops, tbuf *bodies, int count,
                          const char **strings, int nstr, size_t *out_len)
 {
     tbuf raw = {0, 0, 0};
-    uint32_t offs[32];
+    uint32_t offs[256];
     size_t code_off, strings_off;
-    uint32_t str_offs[32], str_lens[32];
+    uint32_t str_offs[256], str_lens[256];
     int i;
     uint8_t *file;
     for (i = 0; i < count + nstr; i++) { tb32(&raw,0); tb32(&raw,0); tb32(&raw,0); tb32(&raw,0); }
@@ -1678,6 +1678,373 @@ static void test_anim_effect(void)
 #undef OP_END
 }
 
+/* ---------- backlog 完整呈现 + 已读分表 + 选择肢曲线 ---------- */
+static uint8_t *test_msrf_data;
+static size_t test_msrf_len;
+static int test_msrf_write_count;
+static int test_msrf_load(void *user, const uint8_t **data, size_t *size)
+{
+    (void)user;
+    if (!test_msrf_data)
+        return 0;
+    *data = test_msrf_data;
+    *size = test_msrf_len;
+    return 1;
+}
+static int test_msrf_write(void *user, const uint8_t *data, size_t size)
+{
+    (void)user;
+    free(test_msrf_data);
+    test_msrf_data = (uint8_t *)malloc(size);
+    memcpy(test_msrf_data, data, size);
+    test_msrf_len = size;
+    test_msrf_write_count++;
+    return 1;
+}
+static uint32_t trd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void test_backlog_read(void)
+{
+    const char *strs[] = {"ONE", "V001", "TWO #N and #M", "THREE#BSECOND",
+                          "FOUR", "FIVE", "SIX", "LA", "LB", "CA", "CB"};
+    const char *strs2[] = {"OTHER", "X"};
+    uint32_t ops[16];
+    tbuf bodies[16];
+    int n, i, k;
+    uint8_t *scw_msg, *scw_msg2, *scw_long, *scw_choice, *pak;
+    size_t l1, l2, l3, l4, lpak;
+    pak_entry_in entries[5];
+    uint8_t *sysg012;
+    size_t lsysg;
+    const uint8_t *text;
+    size_t len;
+    int x, y, w, h;
+
+    memset(bodies, 0, sizeof(bodies));
+    n = 0;
+    for (i = 0; i < 5; i++) {
+        static const int idx[5] = {0, 2, 3, 4, 5};
+        ops[n] = 103; tb32(&bodies[n], (uint32_t)idx[i]);
+        tb32(&bodies[n], i == 0 ? 1u : 0xFFFFFFFFu); n++;
+    }
+    ops[n] = 2; n++;
+    scw_msg = make_scw(ops, bodies, n, strs, 11, &l1);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0;
+    ops[n] = 103; tb32(&bodies[n], 0); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_msg2 = make_scw(ops, bodies, n, strs2, 2, &l2);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; ops[n] = 2; n++;
+    scw_long = make_scw(ops, bodies, n, strs2, 2, &l3);
+    /* 选择肢 2 肢 */
+    n = 0;
+    ops[n] = 146; n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 9);
+    tb32(&bodies[n], 1); tb_node(&bodies[n], 32, 7); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 10);
+    tb32(&bodies[n], 1); tb_node(&bodies[n], 32, 8); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 147; n++;
+    ops[n] = 2; n++;
+    scw_choice = make_scw(ops, bodies, n, strs, 11, &l4);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+    entries[0] = (pak_entry_in){"RBMSG", scw_msg, l1};
+    entries[1] = (pak_entry_in){"RBMSG2", scw_msg2, l2};
+    entries[2] = (pak_entry_in){"RBVERYLONGSCRIPT", scw_long, l3};
+    entries[3] = (pak_entry_in){"RBCHOICE", scw_choice, l4};
+    sysg012 = make_grp_solid(80, 420, 32, 0, 255, 0, 255, &lsysg);
+    entries[4] = (pak_entry_in){"SYSG012", sysg012, lsysg};
+    pak = make_pak(entries, 5, &lpak);
+
+    /* backlog 预处理/顺序/滚动/退出 + 已读标记时机 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_player_names(e, "ALICE", "BOB");
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        CHECK(ogs2_engine_command(e, 5) == 0); /* <2 条不进 */
+        for (k = 0; k < 4; k++) {
+            ogs2_engine_tap(e, 400, 300);
+            ogs2_engine_update(e, 16);
+        }
+        CHECK(ogs2_engine_backlog_count(e) == 5);
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        CHECK(ogs2_engine_backlog_active(e));
+        /* 上旧下新：[THREE..., FOUR, FIVE]，#B 展开为换行拼接 */
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len));
+        CHECK(len == strlen("THREE\nSECOND") &&
+              memcmp(text, "THREE\nSECOND", len) == 0);
+        CHECK(ogs2_engine_backlog_entry(e, 2, &text, &len));
+        CHECK(len == 4 && memcmp(text, "FIVE", 4) == 0);
+        ogs2_engine_backlog_rect(e, 1, &x, &y, &w, &h);
+        CHECK(x == 210 && y == 168 && w == 528 && h == 104);
+        /* 左键点条目不退出；无语音条目不悬停 */
+        ogs2_engine_hover(e, 300, 64 + 104 + 10);
+        CHECK(ogs2_engine_backlog_hover(e) == -1);
+        ogs2_engine_tap(e, 300, 200);
+        CHECK(ogs2_engine_backlog_active(e));
+        /* 滚轮向旧逐条：[TWO ALICE and BOB, THREE, FOUR] */
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len));
+        CHECK(len == strlen("TWO ALICE and BOB") &&
+              memcmp(text, "TWO ALICE and BOB", len) == 0);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len));
+        CHECK(len == 3 && memcmp(text, "ONE", 3) == 0);
+        /* 有语音条目悬停 */
+        ogs2_engine_hover(e, 300, 74);
+        CHECK(ogs2_engine_backlog_hover(e) == 0);
+        ogs2_engine_wheel(e, -1, 400, 300); /* 已最旧不动 */
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) && len == 3);
+        /* 箭头向新 + 最新处滚轮下不退出 */
+        ogs2_engine_tap(e, 767, 360);
+        ogs2_engine_wheel(e, 1, 400, 300);
+        ogs2_engine_wheel(e, 1, 400, 300);
+        CHECK(ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_backlog_entry(e, 2, &text, &len) && len == 4);
+        /* SYSG012 箭头按原版图名绘制（759,77 17x17） */
+        {
+            const ogs2_fb *fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 767, 85) == ogs2_rgb565(0, 255, 0));
+        }
+        /* 右键取消退出 */
+        ogs2_engine_cancel(e, 400, 300);
+        CHECK(!ogs2_engine_backlog_active(e));
+        ogs2_engine_free(e);
+    }
+    /* 已读分表：标记在推进完成时、跨脚本隔离、MSRF 往返 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        size_t need = 0;
+        uint8_t *buf;
+        free(test_msrf_data); test_msrf_data = NULL; test_msrf_len = 0;
+        test_msrf_write_count = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_msrf_cb(e, test_msrf_load, test_msrf_write, NULL);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
+        ogs2_engine_update(e, 16); /* MSG ONE 到达，未推进 */
+        CHECK(ogs2_engine_msrf_save(e, NULL, 0, &need) == OGS2_OK);
+        buf = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_msrf_save(e, buf, need, &need) == OGS2_OK);
+        /* 头 {1,8} + 条目 RBMSG 长 ceil(11/8)=2 偏移0 + bitset 全零 */
+        CHECK(trd32(buf) == 1 && trd32(buf + 4) == 8);
+        CHECK(memcmp(buf + 8, "RBMSG\0\0\0\0\0\0\0\0\0\0\0", 16) == 0);
+        CHECK(trd32(buf + 24) == 2 && trd32(buf + 28) == 0);
+        CHECK(buf[32] == 0 && buf[33] == 0); /* 到达不标记 */
+        free(buf);
+        ogs2_engine_tap(e, 400, 300); /* 推进完成 ONE */
+        ogs2_engine_update(e, 16);    /* TWO 到达 */
+        CHECK(ogs2_engine_msrf_save(e, NULL, 0, &need) == OGS2_OK);
+        buf = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_msrf_save(e, buf, need, &need) == OGS2_OK);
+        CHECK(buf[32] == 0x01); /* idx0 已标记，idx2 未标记 */
+        free(buf);
+        /* 普通 skip + cfg12 开：已读 ONE 不停、未读 TWO 停。
+           重启脚本（backlog 清、已读表保留） */
+        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
+        ogs2_engine_toggle_skip(e);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_skip_mode(e) == 1); /* ONE 已读不停 */
+        CHECK(ogs2_engine_msg_active(e));
+        ogs2_engine_tap(e, 400, 300); /* skip 中点按停 skip+补全 */
+        CHECK(ogs2_engine_skip_mode(e) == 0);
+        ogs2_engine_tap(e, 400, 300); /* 推进到 TWO */
+        ogs2_engine_toggle_skip(e);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_skip_mode(e) == 0); /* TWO 未读停住 */
+        /* 跨脚本隔离：RBMSG2 idx0 与 RBMSG idx0 独立 */
+        CHECK(ogs2_engine_start_script(e, "RBMSG2") == OGS2_OK);
+        CHECK(test_msrf_write_count > 0); /* 切表落盘 */
+        ogs2_engine_toggle_skip(e);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_skip_mode(e) == 0); /* OTHER 未读停 */
+        /* 长脚本名截断 16B 入表 */
+        CHECK(ogs2_engine_start_script(e, "RBVERYLONGSCRIPTNAME") ==
+              OGS2_OK);
+        CHECK(ogs2_engine_msrf_save(e, NULL, 0, &need) == OGS2_OK);
+        buf = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_msrf_save(e, buf, need, &need) == OGS2_OK);
+        CHECK(trd32(buf) == 3);
+        CHECK(memcmp(buf + 8 + 48, "RBVERYLONGSCRIPT", 16) == 0);
+        /* MSRF 往返：新引擎载入后 ONE 已读 */
+        {
+            ogs2_engine *e2 = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e2, OGS2_PAK_OTHER, pak, lpak) ==
+                  OGS2_OK);
+            CHECK(ogs2_engine_msrf_load(e2, buf, need) == OGS2_OK);
+            ogs2_engine_settings(e2)->text_speed_level = 0;
+            CHECK(ogs2_engine_start_script(e2, "RBMSG") == OGS2_OK);
+            ogs2_engine_toggle_skip(e2);
+            ogs2_engine_update(e2, 16);
+            CHECK(ogs2_engine_skip_mode(e2) == 1);
+            /* 尺寸不符整表丢弃：RBMSG 条目长改 9（补足字节使
+               文件结构合法），载入后切表时整表清零 */
+            {
+                uint8_t *buf2 = (uint8_t *)calloc(1, need + 16);
+                memcpy(buf2, buf, need);
+                buf2[24] = 9;
+                CHECK(ogs2_engine_msrf_load(e2, buf2, need + 16) ==
+                      OGS2_OK);
+                free(buf2);
+            }
+            CHECK(ogs2_engine_start_script(e2, "RBMSG2") == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e2, "RBMSG") == OGS2_OK);
+            ogs2_engine_toggle_skip(e2);
+            ogs2_engine_update(e2, 16);
+            CHECK(ogs2_engine_skip_mode(e2) == 0); /* 表已丢弃，ONE 未读 */
+            ogs2_engine_free(e2);
+        }
+        free(buf);
+        ogs2_engine_free(e);
+    }
+    /* 选择肢入场 32tick/glow 不钳制曲线 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        int peak = 0, trough = 999;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "RBCHOICE") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_choice_count(e) == 2);
+        CHECK(ogs2_engine_choice_factor(e, 0) == 8); /* 入场初值 */
+        for (k = 0; k < 30; k++)
+            ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_factor(e, 0) == 248);
+        ogs2_engine_update(e, 20); /* 第 31 tick 到 256（共 32 帧） */
+        CHECK(ogs2_engine_choice_factor(e, 0) == 256);
+        /* 首悬停步长 +4：44 tick 到 176，再 tick 冲 180 转 -2 */
+        ogs2_engine_choice_move(e, 1); /* hover=1 */
+        CHECK(ogs2_engine_choice_hover(e) == 1);
+        for (k = 0; k < 44; k++)
+            ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 176);
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 180);
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 178); /* 步长 -2 */
+        /* 谷：178 以 -2 落到 80，alpha<81 即转步长 +2（不钳制，
+           只是偶数步长恰落 80） */
+        for (k = 0; k < 49; k++)
+            ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 80);
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 82); /* 步长已 +2 */
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 84);
+        /* 峰不钳制：80 以 +2 升，180 转向，峰值恰 180；
+           衰减：移开 hover，-4/帧到 0 后步长重置 +2 */
+        for (k = 0; k < 60; k++) {
+            int g;
+            ogs2_engine_update(e, 20);
+            g = ogs2_engine_choice_glow(e, 1);
+            if (g > peak) peak = g;
+            if (g < trough) trough = g;
+        }
+        CHECK(peak == 180 && trough >= 80);
+        ogs2_engine_choice_move(e, 1); /* hover=0，肢1 衰减 */
+        for (k = 0; k < 60; k++)
+            ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 0);
+        ogs2_engine_choice_move(e, 1); /* 回 hover=1，步长 +2 */
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_choice_glow(e, 1) == 2);
+        ogs2_engine_free(e);
+    }
+    /* 环形 200 条覆盖最旧 + 文本截断 384 + 读档首条去重 */
+    {
+        static uint32_t ops2[210];
+        static tbuf bodies2[210];
+        const char *strs3[206];
+        char *owned[205];
+        uint8_t *scw_many, *pak2;
+        size_t lm, lp2;
+        pak_entry_in ent2[1];
+        ogs2_engine *e;
+        int j;
+        memset(bodies2, 0, sizeof(bodies2));
+        for (j = 0; j < 205; j++) {
+            char tmp[16];
+            snprintf(tmp, sizeof(tmp), "M%d", j);
+            owned[j] = (char *)malloc(strlen(tmp) + 1);
+            strcpy(owned[j], tmp);
+            strs3[j] = owned[j];
+            ops2[j] = 103; tb32(&bodies2[j], (uint32_t)j);
+            tb32(&bodies2[j], 0xFFFFFFFFu);
+        }
+        strs3[205] = "END";
+        ops2[205] = 2;
+        scw_many = make_scw(ops2, bodies2, 206, strs3, 206, &lm);
+        for (j = 0; j < 206; j++) free(bodies2[j].d);
+        ent2[0] = (pak_entry_in){"RBMANY", scw_many, lm};
+        pak2 = make_pak(ent2, 1, &lp2);
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak2, lp2) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBMANY") == OGS2_OK);
+        for (j = 0; j < 205; j++) {
+            ogs2_engine_update(e, 16);
+            ogs2_engine_tap(e, 400, 300);
+        }
+        CHECK(ogs2_engine_backlog_count(e) == 200);
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        CHECK(ogs2_engine_backlog_entry(e, 2, &text, &len));
+        CHECK(len == 4 && memcmp(text, "M204", 4) == 0); /* 最新 */
+        for (j = 0; j < 197; j++)
+            ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len));
+        CHECK(len == 2 && memcmp(text, "M5", 2) == 0); /* 最旧保留 */
+        ogs2_engine_free(e);
+        free(scw_many); free(pak2);
+        for (j = 0; j < 205; j++) free(owned[j]);
+    }
+    {
+        /* 同文本同索引连发：正常加两条；读档后首条去重只加一条 */
+        const char *strs4[] = {"SAME"};
+        uint32_t ops3[4];
+        tbuf bodies3[4];
+        uint8_t *scw_same, *pak3;
+        size_t ls, lp3, need = 0;
+        pak_entry_in ent3[1];
+        ogs2_engine *e;
+        uint8_t *buf;
+        memset(bodies3, 0, sizeof(bodies3));
+        ops3[0] = 103; tb32(&bodies3[0], 0); tb32(&bodies3[0], 0xFFFFFFFFu);
+        ops3[1] = 103; tb32(&bodies3[1], 0); tb32(&bodies3[1], 0xFFFFFFFFu);
+        ops3[2] = 2;
+        scw_same = make_scw(ops3, bodies3, 3, strs4, 1, &ls);
+        for (i = 0; i < 3; i++) free(bodies3[i].d);
+        ent3[0] = (pak_entry_in){"RBSAME", scw_same, ls};
+        pak3 = make_pak(ent3, 1, &lp3);
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak3, lp3) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBSAME") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        CHECK(ogs2_engine_save(e, NULL, 0, &need) == OGS2_OK);
+        buf = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_save(e, buf, need, &need) == OGS2_OK);
+        CHECK(ogs2_engine_load(e, buf, need) == OGS2_OK);
+        free(buf);
+        ogs2_engine_tap(e, 400, 300); /* 推进恢复的 SAME */
+        ogs2_engine_update(e, 16);    /* 第二条 SAME：去重不加 */
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        ogs2_engine_free(e);
+        free(scw_same); free(pak3);
+    }
+    free(scw_msg); free(scw_msg2); free(scw_long); free(scw_choice);
+    free(sysg012);
+    free(pak);
+}
+
 int main(int argc, char **argv)
 {
     test_text();
@@ -1685,6 +2052,7 @@ int main(int argc, char **argv)
     test_ghidra();
     test_button_effects();
     test_anim_effect();
+    test_backlog_read();
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "rb");
         long size;

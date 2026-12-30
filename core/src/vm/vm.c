@@ -1491,6 +1491,15 @@ const char *ogs2_vm_script_name(const ogs2_vm *vm)
     return vm->frames[vm->frame_count - 1].name;
 }
 
+uint32_t ogs2_vm_string_count(const ogs2_vm *vm)
+{
+    const ogs2_frame *f;
+    if (!vm || vm->frame_count == 0)
+        return 0;
+    f = &vm->frames[vm->frame_count - 1];
+    return f->scw ? f->scw->string_count : 0;
+}
+
 /* ---------- 存读档（自定格式 v1，小端） ----------
    "OGS2SAVE" + ver u32 + rng u32 + sys_flag i32 + done/collecting/pending u8x3+pad
    V/G 稀疏变量：count u32 + (idx u32, val i32)*
