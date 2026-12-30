@@ -4366,8 +4366,11 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
 {
     if (!eng)
         return 0;
-    if (cmd == 7) { /* 重播 logo：壳层功能，原版无此命令，保持立即 */
-        ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 只清 G70，不清 G100 等 */
+    if (cmd == 7 || cmd == 15) { /* 重播 logo/首运行重置：壳层功能，
+                                    原版无此命令，保持立即 */
+        ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 7 只清 G70，不清 G100 等 */
+        if (cmd == 15)
+            ogs2_vm_set_var(eng->vm, 8, 100, 0); /* 首运行：logo+OP 都重演 */
         engine_reset_run(eng);
         if (ogs2_vm_start(eng->vm, "TITLE") != OGS2_OK)
             return 0;
