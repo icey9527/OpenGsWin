@@ -733,7 +733,15 @@ int main(int argc, char **argv)
             }
             CHECK(ogs2_engine_menu_active(e1));
             CHECK(ogs2_engine_menu_visible(e1));
-            CHECK(ogs2_engine_menu_chip_count(e1) >= 4);
+            CHECK(ogs2_engine_menu_chip_count(e1) == 4); /* 锁定态恰好4 */
+            ogs2_engine_command(e1, 3); /* F3 设置 */
+            CHECK(ogs2_engine_title_active(e1) == 2);
+            ogs2_engine_cancel(e1, 400, 300); /* Esc 返回 */
+            CHECK(ogs2_engine_title_active(e1) == 0);
+            ogs2_engine_command(e1, 2); /* F2 读档 */
+            CHECK(ogs2_engine_title_active(e1) == 1);
+            ogs2_engine_cancel(e1, 400, 300);
+            CHECK(ogs2_engine_title_active(e1) == 0);
             {
                 int x, y, w, h, k;
                 ogs2_engine_menu_chip_rect(e1, 0, &x, &y, &w, &h);
@@ -746,6 +754,29 @@ int main(int argc, char **argv)
                 /* START -> MAINLOOP -> T001，200 帧内已离开 TITLE */
                 CHECK(strcmp(ogs2_engine_script_name(e1),
                              "TITLE") != 0);
+                /* PC 操作：推进数条后右键隐藏、点按恢复、滚轮上回想 */
+                for (k = 0; k < 4000; k++) {
+                    ogs2_engine_update(e1, 16);
+                    if (k % 20 == 0) ogs2_engine_tap(e1, 400, 300);
+                    if (ogs2_engine_msg_active(e1) && k > 500) break;
+                }
+                if (ogs2_engine_msg_active(e1)) {
+                    ogs2_engine_cancel(e1, 400, 300);
+                    CHECK(ogs2_engine_window_hidden(e1));
+                    CHECK(!ogs2_engine_msg_visible(e1));
+                    ogs2_engine_tap(e1, 400, 300);
+                    CHECK(!ogs2_engine_window_hidden(e1));
+                    ogs2_engine_wheel(e1, -1, 400, 300);
+                    if (ogs2_engine_backlog_active(e1)) {
+                        const uint8_t *bt; size_t bl;
+                        CHECK(ogs2_engine_backlog_entry(e1, 0, &bt, &bl));
+                        ogs2_engine_cancel(e1, 400, 300);
+                        CHECK(!ogs2_engine_backlog_active(e1));
+                    }
+                    ogs2_engine_toggle_auto(e1);
+                    CHECK(ogs2_engine_auto_mode(e1));
+                    ogs2_engine_toggle_auto(e1);
+                }
             }
             ogs2_engine_free(e1);
         }

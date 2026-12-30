@@ -38,6 +38,10 @@
     NSMutableArray *_saveSlotButtons;
     NSMutableArray *_loadSlotButtons;
     NSMutableArray *_choiceButtons;
+    NSMutableArray *_choiceLabels;
+    NSMutableArray *_backlogLabels;
+    BOOL _started;
+    int _lastEncoding;
     CADisplayLink *_link;
     CFTimeInterval _lastTime;
     uint32_t *_rgba;
@@ -348,6 +352,8 @@ static int save_write_cb(void *user, int slot,
     [[self view] setBackgroundColor:[UIColor blackColor]];
     _pakData = [[NSMutableArray alloc] init];
     _choiceButtons = [[NSMutableArray alloc] init];
+    _choiceLabels = [[NSMutableArray alloc] init];
+    _backlogLabels = [[NSMutableArray alloc] init];
     _menuButtons = [[NSMutableArray alloc] init];
     _saveSlotButtons = [[NSMutableArray alloc] init];
     _loadSlotButtons = [[NSMutableArray alloc] init];
@@ -373,10 +379,15 @@ static int save_write_cb(void *user, int slot,
         NSData *sysData = [NSData dataWithContentsOfFile:sysPath];
         if (sysData &&
             ogs2_engine_system_load(_engine, [sysData bytes],
-                                    [sysData length]) != OGS2_OK)
-            NSLog(@"System.sav 格式不符（非本移植格式），按首运行处理");
+                                    [sysData length]) != OGS2_OK) {
+            /* 原版 Windows System.sav：改名备份，绝不覆盖销毁 */
+            NSString *bak = [sysPath stringByAppendingString:@".orig.bak"];
+            [[NSFileManager defaultManager] moveItemAtPath:sysPath
+                                                    toPath:bak error:NULL];
+            NSLog(@"System.sav 非本移植格式，已备份为 System.sav.orig.bak");
+        }
     }
-    ogs2_engine_start(_engine);
+    _started = (ogs2_engine_start(_engine) == OGS2_OK);
     ogs2_engine_apply_volume(_engine);
 
     _imageView = [[UIImageView alloc] initWithFrame:[[self view] bounds]];
@@ -433,6 +444,32 @@ static int save_write_cb(void *user, int slot,
     [tap setCancelsTouchesInView:NO]; /* 否则左上角菜单按钮收不到 TouchUpInside */
     [[self view] addGestureRecognizer:tap];
     [tap release];
+    /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
+       下滑=滚轮下(推进) */
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(onCancel:)];
+    [lp setMinimumPressDuration:0.45];
+    [[self view] addGestureRecognizer:lp];
+    [lp release];
+    UITapGestureRecognizer *twoTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(onCancel:)];
+    [twoTap setNumberOfTouchesRequired:2];
+    [[self view] addGestureRecognizer:twoTap];
+    [twoTap release];
+    UISwipeGestureRecognizer *swUp =
+        [[UISwipeGestureRecognizer alloc] initWithTarget:self
+                                                  action:@selector(onSwipeUp:)];
+    [swUp setDirection:UISwipeGestureRecognizerDirectionUp];
+    [[self view] addGestureRecognizer:swUp];
+    [swUp release];
+    UISwipeGestureRecognizer *swDown =
+        [[UISwipeGestureRecognizer alloc] initWithTarget:self
+                                                  action:@selector(onSwipeDown:)];
+    [swDown setDirection:UISwipeGestureRecognizerDirectionDown];
+    [[self view] addGestureRecognizer:swDown];
+    [swDown release];
 
     /* iOS 后台/杀进程不走 viewWillDisappear/dealloc：System.sav 必须
        在 resign/background/terminate 时落盘，否则 G[70]/G[100] 每次
@@ -463,8 +500,8 @@ static int save_write_cb(void *user, int slot,
 - (void)saveSystem
 {
     size_t size = 0;
-    if (!_engine || !_docsDir)
-        return;
+    if (!_engine || !_docsDir || !_started)
+        return; /* 启动失败/无数据不写默认 System.sav */
     if (ogs2_engine_system_save(_engine, NULL, 0, &size) != OGS2_OK)
         return;
     NSMutableData *data = [NSMutableData dataWithLength:size];
@@ -592,13 +629,18 @@ static int save_write_cb(void *user, int slot,
     const ogs2_fb *fb = ogs2_engine_frame(_engine);
     uint32_t gen = ogs2_engine_frame_gen(_engine);
     CGSize bounds = [[self view] bounds].size;
+    if (_flashMessage && CACurrentMediaTime() >= _flashUntil) {
+        [_flashMessage release]; _flashMessage = nil;
+    }
     if (gen == _lastGen && gen != 0 &&
         CGSizeEqualToSize(bounds, _lastBounds) && !_flashMessage &&
+        (int)ogs2_engine_settings(_engine)->encoding == _lastEncoding &&
         (int)ogs2_engine_settings(_engine)->scale == _lastScale)
         return; /* 静止画面：零转换、零贴屏 */
     _lastGen = gen;
     _lastBounds = bounds;
     _lastScale = (int)ogs2_engine_settings(_engine)->scale;
+    _lastEncoding = (int)ogs2_engine_settings(_engine)->encoding;
     [[self view] bringSubviewToFront:_menuBtn];
     if (_menuPanel && ![_menuPanel isHidden])
         [[self view] bringSubviewToFront:_menuPanel];
@@ -627,7 +669,7 @@ static int save_write_cb(void *user, int slot,
     CGColorSpaceRelease(cs);
 
     /* 原生文字叠加（核心占位字形之上的可读层） */
-    if (ogs2_engine_msg_active(_engine) && !_atlas.data) { /* 有图集核心已画字，UILabel 不双写 */
+    if (ogs2_engine_msg_visible(_engine) && !_atlas.data) { /* 有图集核心已画字，UILabel 不双写 */
         size_t len;
         const uint8_t *text = ogs2_engine_msg_text(_engine, &len);
         NSString *full = [self cleanText:[self decodeText:text length:len]];
@@ -741,8 +783,7 @@ static int save_write_cb(void *user, int slot,
     if (_flashMessage && CACurrentMediaTime() < _flashUntil) {
         [_statusLabel setText:_flashMessage];
         [_statusLabel setHidden:NO];
-    } else if (ogs2_engine_done(_engine) ||
-        strcmp(ogs2_engine_status(_engine), "running") != 0) {
+    } else if (ogs2_engine_done(_engine) || !_started) {
         [_statusLabel setText:[NSString stringWithUTF8String:
                                    ogs2_engine_status(_engine)]];
         [_statusLabel setHidden:NO];
@@ -754,12 +795,59 @@ static int save_write_cb(void *user, int slot,
 
 - (void)refreshChoices:(CGRect)gr scale:(CGFloat)scale
 {
-    /* 选择肢由核心按原版 SYSG002 底图/SYSG003 光晕绘制，
-       不叠系统按钮；点按走 onTap 手势进引擎命中。 */
-    (void)gr; (void)scale;
-    while ([_choiceButtons count] > 0) {
-        [[_choiceButtons lastObject] removeFromSuperview];
-        [_choiceButtons removeLastObject];
+    /* 选择肢底图/光晕核心绘制；无字形图集时壳层叠文字标签，
+       否则只有底图没有字（真机 bug）。点按走 onTap 进引擎命中。 */
+    uint32_t i, count = ogs2_engine_choice_count(_engine);
+    while ([_choiceLabels count] < count) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+        [l setBackgroundColor:[UIColor clearColor]];
+        [l setTextAlignment:NSTextAlignmentCenter];
+        [[self view] addSubview:l];
+        [_choiceLabels addObject:l];
+        [l release];
+    }
+    for (i = 0; i < [_choiceLabels count]; i++) {
+        UILabel *l = [_choiceLabels objectAtIndex:i];
+        if (i >= count || _atlas.data) { [l setHidden:YES]; continue; }
+        int x, y, w, h; const uint8_t *text; size_t len;
+        ogs2_engine_choice_rect(_engine, i, &x, &y, &w, &h);
+        if (ogs2_engine_choice_text(_engine, i, &text, &len) != OGS2_OK) {
+            [l setHidden:YES]; continue;
+        }
+        [l setFont:[UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
+        [l setTextColor:[UIColor colorWithWhite:0.95 alpha:1]];
+        [l setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
+        [l setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
+        [l setText:[self cleanText:[self decodeText:text length:len]]];
+        [l setFrame:CGRectMake(gr.origin.x + x * scale,
+                               gr.origin.y + (y + (h - OGS2_MSG_FONT_PX) / 2) * scale,
+                               w * scale, OGS2_MSG_FONT_PX * scale)];
+        [l setHidden:NO];
+    }
+    /* backlog 文字（无图集时叠标签，每页 3 条） */
+    while ([_backlogLabels count] < 3) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+        [l setBackgroundColor:[UIColor clearColor]];
+        [l setNumberOfLines:0];
+        [[self view] addSubview:l];
+        [_backlogLabels addObject:l];
+        [l release];
+    }
+    for (i = 0; i < 3; i++) {
+        UILabel *l = [_backlogLabels objectAtIndex:i];
+        const uint8_t *text; size_t len;
+        if (_atlas.data ||
+            !ogs2_engine_backlog_entry(_engine, (int)i, &text, &len)) {
+            [l setHidden:YES]; continue;
+        }
+        [l setFont:[UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
+        [l setTextColor:[UIColor colorWithWhite:0.95 alpha:1]];
+        [l setText:[self wrapText:[self cleanText:
+            [self decodeText:text length:len]]]];
+        [l setFrame:CGRectMake(gr.origin.x + 70 * scale,
+                               gr.origin.y + (80 + (int)i * 160) * scale,
+                               660 * scale, 140 * scale)];
+        [l setHidden:NO];
     }
 }
 
@@ -771,7 +859,8 @@ static int save_write_cb(void *user, int slot,
     _lastTime = now;
     if (dt > 100)
         dt = 100;
-    ogs2_engine_update(_engine, dt);
+    if (!_menuPanel || [_menuPanel isHidden])
+        ogs2_engine_update(_engine, dt); /* 折叠菜单打开时暂停引擎 */
     _frameCount++;
     if (_frameCount == 120 || _frameCount % 600 == 0)
         [self saveSystem]; /* 首运行 G[70]/G[100] 尽早落盘，防杀进程重演 logo */
@@ -795,6 +884,35 @@ static int save_write_cb(void *user, int slot,
                     (int)((p.y - gr.origin.y) / scale));
 }
 
+- (void)onCancel:(UIGestureRecognizer *)g
+{
+    if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        [g state] != UIGestureRecognizerStateBegan)
+        return;
+    CGPoint p = [g locationInView:[self view]];
+    CGRect gr = [self gameRect];
+    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    if (!CGRectContainsPoint(gr, p))
+        return;
+    ogs2_engine_cancel(_engine, (int)((p.x - gr.origin.x) / scale),
+                       (int)((p.y - gr.origin.y) / scale));
+}
+- (void)onSwipeUp:(UISwipeGestureRecognizer *)g
+{
+    CGPoint p = [g locationInView:[self view]];
+    CGRect gr = [self gameRect];
+    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    ogs2_engine_wheel(_engine, -1, (int)((p.x - gr.origin.x) / scale),
+                      (int)((p.y - gr.origin.y) / scale));
+}
+- (void)onSwipeDown:(UISwipeGestureRecognizer *)g
+{
+    CGPoint p = [g locationInView:[self view]];
+    CGRect gr = [self gameRect];
+    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    ogs2_engine_wheel(_engine, 1, (int)((p.x - gr.origin.x) / scale),
+                      (int)((p.y - gr.origin.y) / scale));
+}
 /* 触摸按下/移动即 hover（菜单说明文/chip 悬停态），抬起由 tap 手势点选 */
 - (void)hoverAt:(CGPoint)p
 {
@@ -815,6 +933,16 @@ static int save_write_cb(void *user, int slot,
 {
     [self hoverAt:[[touches anyObject] locationInView:[self view]]];
     [super touchesMoved:touches withEvent:event];
+}
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
+{
+    ogs2_engine_hover(_engine, -1, -1); /* 抬手释放 hover/说明文 */
+    [super touchesEnded:touches withEvent:event];
+}
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
+{
+    ogs2_engine_hover(_engine, -1, -1);
+    [super touchesCancelled:touches withEvent:event];
 }
 
 - (void)onChoice:(UIButton *)btn
@@ -885,7 +1013,7 @@ static int save_write_cb(void *user, int slot,
     if (created) {
         int i;
         UIButton *btn;
-        _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 240, 300)];
+        _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(10, 40, 240, 560)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
         btn = [self menuButton:@"" y:6 action:@selector(menuEncoding)];
@@ -910,7 +1038,39 @@ static int save_write_cb(void *user, int slot,
             [_menuPanel addSubview:btn];
             [_loadSlotButtons addObject:btn];
         }
-        btn = [self menuButton:@"" y:258 action:@selector(toggleMenu)];
+        /* 原版菜单栏/顶部条/F键命令（折叠菜单加齐） */
+        {
+            NSArray *cmds = [NSArray arrayWithObjects:
+                @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
+                @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
+                @"快进(K)", @"回标题(T)", nil];
+            SEL acts[8] = { @selector(cmdSave), @selector(cmdLoad),
+                @selector(cmdConfig), @selector(cmdBacklog),
+                @selector(cmdHide), @selector(cmdAuto),
+                @selector(cmdSkip), @selector(cmdTitle) };
+            int ci;
+            for (ci = 0; ci < 8; ci++) {
+                UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+                [cb setTitle:[cmds objectAtIndex:ci]
+                    forState:UIControlStateNormal];
+                [cb setFrame:CGRectMake(10 + (ci % 2) * 115,
+                                        258 + (ci / 2) * 42, 110, 36)];
+                [cb addTarget:self action:acts[ci]
+             forControlEvents:UIControlEventTouchUpInside];
+                [_menuPanel addSubview:cb];
+            }
+            UIButton *hold = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+            [hold setTitle:@"按住快进(Ctrl)" forState:UIControlStateNormal];
+            [hold setFrame:CGRectMake(10, 426, 220, 36)];
+            [hold addTarget:self action:@selector(ctrlDown)
+           forControlEvents:UIControlEventTouchDown];
+            [hold addTarget:self action:@selector(ctrlUp)
+           forControlEvents:UIControlEventTouchUpInside |
+                            UIControlEventTouchUpOutside |
+                            UIControlEventTouchCancel];
+            [_menuPanel addSubview:hold];
+        }
+        btn = [self menuButton:@"" y:468 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
@@ -920,6 +1080,17 @@ static int save_write_cb(void *user, int slot,
     [self refreshMenuTitles];
 }
 
+- (void)runCommand:(int)cmd { ogs2_engine_command(_engine, cmd); [_menuPanel setHidden:YES]; }
+- (void)cmdSave { [self runCommand:1]; }
+- (void)cmdLoad { [self runCommand:2]; }
+- (void)cmdConfig { [self runCommand:3]; }
+- (void)cmdTitle { [self runCommand:4]; }
+- (void)cmdBacklog { [self runCommand:5]; }
+- (void)cmdHide { [self runCommand:6]; }
+- (void)cmdAuto { ogs2_engine_toggle_auto(_engine); [_menuPanel setHidden:YES]; }
+- (void)cmdSkip { ogs2_engine_toggle_skip(_engine); [_menuPanel setHidden:YES]; }
+- (void)ctrlDown { ogs2_engine_set_ctrl_skip(_engine, 1); }
+- (void)ctrlUp { ogs2_engine_set_ctrl_skip(_engine, 0); }
 - (void)menuEncoding
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);

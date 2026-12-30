@@ -185,6 +185,11 @@ struct ogs2_engine {
     uint8_t *backlog[200];
     size_t backlog_len[200];
     int backlog_count;
+    int backlog_active; int backlog_page; /* 0=最新页 */
+    char backlog_voice[200][64];
+    int window_hidden; /* 右键/Esc 隐藏对话框 */
+    int title_save_mode; /* TITLE_A 作存档画面(F1) */
+    int ctrl_skip; /* Ctrl 按住快进 */
     int64_t onkey_start_ms;
     int64_t onkey_idle_ms;
     int movie_active;
@@ -209,6 +214,7 @@ struct ogs2_engine {
     char status[128];
 };
 
+void ogs2_engine_choice_move(ogs2_engine *eng, int dir);
 static void set_status(ogs2_engine *eng, const char *s)
 {
     snprintf(eng->status, sizeof(eng->status), "%s", s);
@@ -487,8 +493,6 @@ static int load_image(ogs2_engine *eng, ogs2_image *dst,
         eng->image_fail_count++;
         snprintf(eng->image_fail_name, sizeof(eng->image_fail_name),
                  "%s", buf);
-        snprintf(eng->status, sizeof(eng->status),
-                 "image not found: %s", buf);
         return 0;
     }
     memset(&img, 0, sizeof(img));
@@ -496,8 +500,6 @@ static int load_image(ogs2_engine *eng, ogs2_image *dst,
         eng->image_fail_count++;
         snprintf(eng->image_fail_name, sizeof(eng->image_fail_name),
                  "%s", buf);
-        snprintf(eng->status, sizeof(eng->status),
-                 "image decode failed: %s", buf);
         return 0;
     }
     ogs2_image_free(dst);
@@ -634,7 +636,7 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
     eng->effect_opt2 = opt2;
     if (effect_is_instant(type)) {
         eng->effect_type = -1;
-        if (flag != 1 && type == 0) {
+        if (flag != 1) {
             /* 瞬时切图同样按 flag 处理窗口；MENU_RUN 传 flag=-1 例外。 */
             if (flag >= 0) {
                 eng->window_visible = 0;
@@ -968,8 +970,10 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = '\0';
-        if (eng->has_chara && strcmp(buf, eng->chara_name) == 0)
+        if (eng->has_chara && strcmp(buf, eng->chara_name) == 0) {
+            eng->chara_visible = arg_or(ev, 1, 1) != 0; /* 同名不重载但更新 visible */
             break;
+        }
         if (load_image(eng, &eng->chara, ev->text, ev->text_len,
                        eng->chara_name)) {
             eng->has_chara = 1;
@@ -1276,12 +1280,13 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 int pt = eng->pending_effect_type;
                 int pf = eng->pending_effect_flag;
                 eng->pending_effect_type = 0;
+                /* 先以第一段终值(alpha=128)合成快照，再升终值起第二段，
+                   否则第二段是最终画面->最终画面的假转场 */
+                eng->frame_dirty = 1;
+                (void)ogs2_engine_frame(eng);
                 eng->overlay_alpha = eng->pending_overlay_alpha
                     ? eng->pending_overlay_alpha : 255;
                 eng->pending_overlay_alpha = 0;
-                /* 快照当前帧再起第二段 */
-                eng->frame_dirty = 1;
-                (void)ogs2_engine_frame(eng);
                 start_effect(eng, pt, pf);
                 return;
             }
@@ -1289,7 +1294,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return; /* 转场阻塞 VM（原版 e34=0） */
         }
     }
-    if (eng->waiting_msg) {
+    if (eng->waiting_msg && eng->ctrl_skip && !eng->backlog_active &&
+        !eng->window_hidden) { /* Ctrl 按住快速推进（原版 flag 0x100） */
+        eng->waiting_msg = 0;
+        ogs2_audio_stop(eng->audio, OGS2_AUDIO_VOICE, 0);
+    } else if (eng->waiting_msg) {
         int speed = eng->auto_mode ? 40 : eng->settings.text_speed;
         if (eng->skip_mode == 1)
             speed = 0;
@@ -1439,6 +1448,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                     if (eng->backlog[bi]) {
                         memcpy(eng->backlog[bi], ev.text, ev.text_len);
                         eng->backlog_len[bi] = ev.text_len;
+                    if (ev.aux && ev.aux_len < 64) { memcpy(eng->backlog_voice[bi], ev.aux, ev.aux_len); eng->backlog_voice[bi][ev.aux_len]='\0'; } else eng->backlog_voice[bi][0]='\0';
                     }
                 }
                 eng->msg_has_voice = ev.aux != NULL;
@@ -1575,7 +1585,17 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
 {
     int i;
     if (eng->title_confirm_slot >= 0) {
-        if (in_rect(x, y, 316, 290, 60, 27)) { /* 确认读档 */
+        if (in_rect(x, y, 316, 290, 60, 27) && eng->title_save_mode) {
+            int slot = eng->title_confirm_slot; size_t sz = 0;
+            eng->title_confirm_slot = -1;
+            if (eng->save_write_cb &&
+                ogs2_engine_save(eng, NULL, 0, &sz) == OGS2_OK) {
+                uint8_t *buf = (uint8_t *)malloc(sz);
+                if (buf) { if (ogs2_engine_save(eng, buf, sz, &sz) == OGS2_OK)
+                    eng->save_write_cb(eng->save_user, slot, buf, sz); free(buf); }
+            }
+            eng->waiting_title = 0; eng->title_save_mode = 0;
+        } else if (in_rect(x, y, 316, 290, 60, 27)) { /* 确认读档 */
             int slot = eng->title_confirm_slot;
             const uint8_t *data = NULL;
             size_t size = 0;
@@ -1613,7 +1633,9 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
             continue;
         memset(&info, 0, sizeof(info));
         info.chapter = -1;
-        if (eng->save_info_cb &&
+        if (eng->title_save_mode)
+            eng->title_confirm_slot = eng->title_page * 20 + i;
+        else if (eng->save_info_cb &&
             eng->save_info_cb(eng->save_user, eng->title_page * 20 + i,
                               &info) && info.exists)
             eng->title_confirm_slot = eng->title_page * 20 + i;
@@ -1720,12 +1742,12 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
 static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
 {
     int sx, sy;
-    if (x <= c->x || x >= c->x + c->w || y <= c->y || y >= c->y + c->h)
-        return 0;
+    if (x < c->x - 8 || x >= c->x + c->w + 8 || y < c->y - 8 || y >= c->y + c->h + 8)
+        return 0; /* 触屏命中扩张，alpha 判定仍按原矩形内坐标钳制 */
     if ((eng->menu_flags & 0x20000000) && eng->has_menu_atlas &&
         eng->menu_atlas.alpha) {
-        sx = c->src_x[0] + (x - c->x);
-        sy = c->src_y[0] + (y - c->y);
+        sx = c->src_x[0] + (x - c->x); if (sx < c->src_x[0]) sx = c->src_x[0]; if (sx >= c->src_x[0]+c->w) sx = c->src_x[0]+c->w-1;
+        sy = c->src_y[0] + (y - c->y); if (sy < c->src_y[0]) sy = c->src_y[0]; if (sy >= c->src_y[0]+c->h) sy = c->src_y[0]+c->h-1;
         if (sx < 0 || sy < 0 || sx >= eng->menu_atlas.width ||
             sy >= eng->menu_atlas.height)
             return 0;
@@ -1783,7 +1805,7 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
             replay_deferred(eng);
         break;
     case 3:
-        set_status(eng, "backlog"); /* 历史已记录，呈现未逆完 */
+        if (eng->backlog_count > 0) { eng->backlog_active = 1; eng->backlog_page = 0; }
         break;
     case 4:
         if (!eng->has_sysg400 &&
@@ -1815,6 +1837,7 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
         break;
     }
     }
+    if (btn != 1 && btn != 2 && btn != 4) eng->win_btn_state[btn] = 0;
     eng->frame_dirty = 1;
     return 1;
 }
@@ -1824,6 +1847,27 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 if (!eng || eng->done)
 return;
 eng->frame_dirty = 1;
+if (eng->backlog_active) {
+int shown;
+if (x >= 750 && x < 790 && y >= 60 && y < 110) { /* 滚动条上 */
+int maxp = (eng->backlog_count - 1) / 3;
+if (eng->backlog_page < maxp) eng->backlog_page++;
+return;
+}
+if (x >= 750 && x < 790 && y >= 340 && y < 390) {
+if (eng->backlog_page > 0) eng->backlog_page--;
+return;
+}
+for (shown = 0; shown < 3; shown++) {
+int bi = eng->backlog_count - 1 - eng->backlog_page * 3 - shown;
+if (bi >= 0 && y >= 60 + shown * 160 && y < 220 + shown * 160 &&
+    eng->backlog_voice[bi][0])
+play_audio(eng, OGS2_AUDIO_VOICE, (const uint8_t *)eng->backlog_voice[bi],
+           strlen(eng->backlog_voice[bi]), 0);
+}
+return; /* 左键不退出 backlog（原版） */
+}
+if (eng->window_hidden) { eng->window_hidden = 0; return; }
 eng->onkey_idle_ms = eng->elapsed_ms;
 if (eng->onkey_active && eng->onkey_kind == 0) {
 eng->onkey_active = 0;
@@ -1901,6 +1945,8 @@ if (eng->waiting_title == 2) {
 title_b_tap(eng, x, y);
 return;
 }
+if (!eng->waiting_choice && win_btn_tap(eng, x, y))
+return;
 if (eng->waiting_pause) {
 eng->waiting_pause = 0;
 return;
@@ -1926,8 +1972,6 @@ eng->sysg400_active = 0;
 eng->win_btn_state[4] = 0;
 return;
 }
-if (eng->waiting_msg && win_btn_tap(eng, x, y))
-return;
 if (eng->waiting_msg) {
 if (eng->skip_mode || eng->auto_mode) {
 eng->skip_mode = 0;
@@ -1948,6 +1992,101 @@ if (eng->waiting_se) {
 ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, eng->waiting_se_chan);
 eng->waiting_se = 0;
 }
+}
+
+/* 右键/Esc 取消（原版 bit1）：正文隐藏窗口、backlog 退出、系统画面返回、
+   chip 菜单 flags bit0 选 chip0、选择肢无效。长按/双指点按映射到此。 */
+void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
+{
+    (void)x; (void)y;
+    if (!eng || eng->done) return;
+    eng->frame_dirty = 1;
+    if (eng->backlog_active) { eng->backlog_active = 0; return; }
+    if (eng->window_hidden) { eng->window_hidden = 0; return; }
+    if (eng->waiting_title) { eng->waiting_title = 0; eng->title_confirm_slot = -1; return; }
+    if (eng->waiting_book) { eng->waiting_book = 0; return; }
+    if (eng->waiting_menu) {
+        if ((eng->menu_flags & 1) && eng->chip_count > 0) {
+            eng->waiting_menu = 0; eng->menu_visible = 0; eng->hover_chip = -1;
+            ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->chips[0].label,
+                               strlen(eng->chips[0].label));
+        }
+        return;
+    }
+    if (eng->waiting_choice) return; /* 原版选择肢右键无效 */
+    if (eng->waiting_msg || eng->window_visible) eng->window_hidden = 1;
+}
+/* 滚轮：dir>0 下=推进/向新翻页/光标下，dir<0 上=进 backlog/向旧/光标上。
+   上下滑动手势映射到此（方向与原版一致）。 */
+void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
+{
+    if (!eng || eng->done || dir == 0) return;
+    eng->frame_dirty = 1;
+    if (eng->backlog_active) {
+        int maxp = eng->backlog_count > 0 ? (eng->backlog_count - 1) / 3 : 0;
+        if (dir < 0 && eng->backlog_page < maxp) eng->backlog_page++;
+        if (dir > 0 && eng->backlog_page > 0) eng->backlog_page--;
+        return;
+    }
+    if (eng->waiting_choice) { ogs2_engine_choice_move(eng, dir > 0 ? 1 : -1); return; }
+    if (eng->waiting_menu && eng->chip_count > 0) {
+        int n = eng->hover_chip + (dir > 0 ? 1 : -1);
+        if (n < 0) n = eng->chip_count - 1;
+        if (n >= eng->chip_count) n = 0;
+        eng->hover_chip = n;
+        return;
+    }
+    if (dir < 0) {
+        if (eng->backlog_count >= 2 && !eng->waiting_title &&
+            !eng->waiting_book && !eng->waiting_menu) {
+            eng->backlog_active = 1; eng->backlog_page = 0;
+        }
+        return;
+    }
+    ogs2_engine_tap(eng, x, y); /* 滚轮下推进正文/等待 */
+}
+int ogs2_engine_backlog_active(const ogs2_engine *eng){ return eng ? eng->backlog_active : 0; }
+int ogs2_engine_window_hidden(const ogs2_engine *eng){ return eng ? eng->window_hidden : 0; }
+int ogs2_engine_msg_visible(const ogs2_engine *eng){
+    return eng && eng->box.visible && eng->box.text && !eng->window_hidden &&
+           !eng->waiting_title && !eng->waiting_book && !eng->waiting_menu &&
+           !eng->backlog_active;
+}
+int ogs2_engine_auto_mode(const ogs2_engine *eng){ return eng ? eng->auto_mode : 0; }
+int ogs2_engine_skip_mode(const ogs2_engine *eng){ return eng ? eng->skip_mode : 0; }
+void ogs2_engine_toggle_auto(ogs2_engine *eng){ if(eng){eng->auto_mode=!eng->auto_mode; if(eng->auto_mode){eng->skip_mode=0;} eng->frame_dirty=1;} }
+void ogs2_engine_toggle_skip(ogs2_engine *eng){ if(eng){eng->skip_mode=eng->skip_mode?0:1; ogs2_vm_set_var(eng->vm,8,50,eng->skip_mode!=0); if(!eng->skip_mode) replay_deferred(eng); eng->frame_dirty=1;} }
+void ogs2_engine_set_ctrl_skip(ogs2_engine *eng,int on){ if(eng) eng->ctrl_skip=on; }
+/* 折叠菜单命令（原版菜单栏/全屏顶部条/F键）：1存档画面 2读档画面 3设置 4回标题 5回想 6隐藏窗口 */
+void ogs2_engine_command(ogs2_engine *eng, int cmd)
+{
+    if (!eng || eng->done) return;
+    eng->frame_dirty = 1;
+    switch (cmd) {
+    case 1: eng->waiting_title = 1; eng->title_save_mode = 1; eng->title_page = 0; eng->title_confirm_slot = -1; break;
+    case 2: eng->waiting_title = 1; eng->title_save_mode = 0; eng->title_page = 0; eng->title_confirm_slot = -1; break;
+    case 3: eng->waiting_title = 2; break;
+    case 4:
+        eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
+        eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
+        eng->backlog_active = 0; eng->window_hidden = 0; eng->effect_type = -1;
+        ogs2_vm_start(eng->vm, "TITLE");
+        break;
+    case 5: if (eng->backlog_count > 0) { eng->backlog_active = 1; eng->backlog_page = 0; } break;
+    case 6: eng->window_hidden = !eng->window_hidden; break;
+    }
+}
+/* backlog 当前页条目（壳层无图集时叠文字）：index 0..2 自上而下 */
+int ogs2_engine_backlog_entry(const ogs2_engine *eng, int index,
+                              const uint8_t **ptr, size_t *len)
+{
+    int bi;
+    if (!eng || !eng->backlog_active || index < 0 || index > 2) return 0;
+    bi = eng->backlog_count - 1 - eng->backlog_page * 3 - index;
+    if (bi < 0) return 0;
+    if (ptr) *ptr = eng->backlog[bi];
+    if (len) *len = eng->backlog_len[bi];
+    return 1;
 }
 
 /* 画一段文本（原版：18pt=24px、步进全角24/半角12、行高26、
@@ -2284,7 +2423,8 @@ draw_title_b(eng);
 /* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底。
    WIN_CLR 后框图保留（window_visible），系统画面/菜单不画。 */
 if ((eng->window_visible || eng->waiting_msg || eng->box.text) &&
-!eng->waiting_title && !eng->waiting_book) {
+!eng->waiting_title && !eng->waiting_book && !eng->window_hidden &&
+!eng->waiting_menu && !eng->backlog_active) {
 int drew_win = 0;
 if (eng->win_state == 0) {
 ogs2_pak_entry entry;
@@ -2311,10 +2451,10 @@ eng->fb.px[yy * OGS2_LOGICAL_W + xx] =
 }
 }
 if (eng->has_chara && eng->chara_visible &&
-!eng->waiting_title && !eng->waiting_book) /* 脸图左下贴底，框图之上 */
+!eng->waiting_title && !eng->waiting_book && !eng->waiting_menu && !eng->backlog_active) /* 脸图左下贴底，框图之上 */
 ogs2_fb_blit_alpha(&eng->fb, &eng->chara, 0,
 OGS2_LOGICAL_H - eng->chara.height, 255);
-if (eng->box.visible && eng->box.text) {
+if (eng->box.visible && eng->box.text && !eng->window_hidden && !eng->waiting_menu && !eng->backlog_active) {
 int x0 = ogs2_engine_msg_text_x(eng);
 uint32_t argb = ogs2_engine_msg_color(eng);
 uint16_t color = ogs2_rgb565((argb >> 16) & 255, (argb >> 8) & 255, argb & 255);
@@ -2359,7 +2499,7 @@ TEXT_Y2, color2);
 }
 }
 }
-if (eng->waiting_msg && eng->box.shown_chars >= eng->box.total_chars) {
+if (eng->waiting_msg && !eng->window_hidden && !eng->backlog_active && eng->box.shown_chars >= eng->box.total_chars) {
 /* 等待光标 SYSG013：(690,540) 25x25，4 帧每 6 tick（120ms）一帧 */
 if (eng->cursor_state == 0) {
 ogs2_pak_entry entry;
@@ -2375,7 +2515,7 @@ ogs2_fb_blit_rect(&eng->fb, &eng->cursor_img, 690, 540,
 eng->frame_dirty = 1; /* 光标动画需持续重绘 */
 }
 }
-if (eng->window_visible && !eng->waiting_title && !eng->waiting_book) {
+if (eng->window_visible && !eng->waiting_title && !eng->waiting_book && !eng->window_hidden && !eng->waiting_menu && !eng->backlog_active) {
 if (eng->cursor_state == 0) {
 ogs2_pak_entry entry;
 eng->cursor_state = 2;
@@ -2449,6 +2589,12 @@ rx + (rw - tw) / 2, ry + (rh - 24) / 2,
 ogs2_rgb565((col >> 16) & 255, (col >> 8) & 255, col & 255));
 }
 }
+}
+if (eng->backlog_active) {
+int bi, shown = 0;
+ogs2_fb_fill_rect(&eng->fb, 40, 40, 720, 520, ogs2_rgb565(10,10,30));
+for (bi = eng->backlog_count - 1 - eng->backlog_page * 3; bi >= 0 && shown < 3; bi--, shown++)
+draw_text_run(eng, eng->backlog[bi], eng->backlog_len[bi], (size_t)-1, 70, 80 + shown * 160, ogs2_rgb565(240,240,230));
 }
 if (eng->effect_type >= 0) {
 int t = eng->effect_progress;
@@ -2941,6 +3087,17 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     eng->waiting_menu = 0;
     eng->menu_visible = 0;
     eng->effect_type = -1;
+    /* 读档复位全部瞬时状态，旧场景动画/覆盖/悬停不得带入新场景 */
+    eng->waiting_pause = 0; eng->pause_ms = -1;
+    eng->anim_active = 0; eng->movie_active = 0; eng->onkey_active = 0;
+    eng->wait_until_ms = -1; eng->pending_effect_type = 0;
+    eng->hover_chip = -1; eng->choice_hover = -1; eng->choice_progress = 256;
+    eng->win_btn_hover = 0; memset(eng->win_btn_state, 0, sizeof(eng->win_btn_state));
+    eng->sysg400_active = 0; eng->thumb_count = 0;
+    eng->bg_alpha = 255; eng->bg_black = 0; eng->anim_black_mask = 0;
+    eng->flicker_active = 0; eng->backlog_active = 0; eng->window_hidden = 0;
+    eng->title_save_mode = 0; eng->title_confirm_slot = -1;
+    set_status(eng, "running");
     if (version >= 2) {
         uint32_t ext[16];
         for (i = 0; i < 16; i++)

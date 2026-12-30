@@ -22,6 +22,9 @@ ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   platform/ios/GameViewController.m \
   -o "$APP/OpenGsWin"
 cp platform/ios/Info.plist "$APP/Info.plist"
+# 版本号注入 commit，真机可核对装的是哪一版
+REV=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $REV" "$APP/Info.plist" 2>/dev/null || true
 if [ -n "${BUNDLE_GAME_DIR:-}" ]; then
   mkdir -p "$APP/game"
   cp -R "$BUNDLE_GAME_DIR"/. "$APP/game/"

@@ -91,6 +91,21 @@ void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms);
 /* 点按（逻辑坐标）：推进文字/剧情，或点选选择肢。 */
 void ogs2_engine_tap(ogs2_engine *eng, int x, int y);
+/* 右键/Esc 取消、滚轮（dir>0 下推进 dir<0 上回想）、折叠菜单命令。
+   触屏映射：长按/双指点按=取消，上下滑=滚轮，折叠菜单按钮=command。 */
+void ogs2_engine_cancel(ogs2_engine *eng, int x, int y);
+void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
+void ogs2_engine_command(ogs2_engine *eng, int cmd);
+int ogs2_engine_backlog_active(const ogs2_engine *eng);
+int ogs2_engine_backlog_entry(const ogs2_engine *eng, int index,
+                              const uint8_t **ptr, size_t *len);
+int ogs2_engine_window_hidden(const ogs2_engine *eng);
+int ogs2_engine_msg_visible(const ogs2_engine *eng);
+int ogs2_engine_auto_mode(const ogs2_engine *eng);
+int ogs2_engine_skip_mode(const ogs2_engine *eng);
+void ogs2_engine_toggle_auto(ogs2_engine *eng);
+void ogs2_engine_toggle_skip(ogs2_engine *eng);
+void ogs2_engine_set_ctrl_skip(ogs2_engine *eng, int on);
 /* 合成当前帧到内部帧缓冲并返回（800x600 RGB565）。
    画面无变化时直接返回上一帧（零合成成本）。 */
 const ogs2_fb *ogs2_engine_frame(ogs2_engine *eng);

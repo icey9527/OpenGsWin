@@ -436,7 +436,9 @@ static int action_cancel(shell *sh)
         sh->force_draw = 1;
         return 0;
     }
-    return 1;
+    ogs2_engine_cancel(sh->eng, 400, 300); /* Esc/右键/B: 隐藏窗口/返回 */
+    sh->force_draw = 1;
+    return 0;
 }
 
 static void action_move(shell *sh, int dir)
@@ -652,6 +654,14 @@ int main(int argc, char **argv)
                 case SDLK_RIGHT:
                     if (sh.menu_open && menu_adjust(&sh, 1)) running = 0;
                     break;
+                case SDLK_LCTRL: case SDLK_RCTRL:
+                    ogs2_engine_set_ctrl_skip(sh.eng, 1); break;
+                case SDLK_F1: ogs2_engine_command(sh.eng, 1); break;
+                case SDLK_F2: ogs2_engine_command(sh.eng, 2); break;
+                case SDLK_F3: ogs2_engine_command(sh.eng, 3); break;
+                case SDLK_a: ogs2_engine_toggle_auto(sh.eng); break;
+                case SDLK_k: ogs2_engine_toggle_skip(sh.eng); break;
+                case SDLK_t: ogs2_engine_command(sh.eng, 4); break;
                 case SDLK_m: case SDLK_TAB:
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
@@ -659,6 +669,21 @@ int main(int argc, char **argv)
                     running = 0;
                     break;
                 default: break;
+                }
+                break;
+            case SDL_KEYUP:
+                if (ev.key.keysym.sym == SDLK_LCTRL ||
+                    ev.key.keysym.sym == SDLK_RCTRL)
+                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                break;
+            case SDL_MOUSEWHEEL:
+                if (!sh.menu_open && ev.wheel.y != 0) {
+                    int mx, my;
+                    SDL_GetMouseState(&mx, &my);
+                    ogs2_engine_wheel(sh.eng, ev.wheel.y < 0 ? 1 : -1,
+                        dst_w ? (mx - dst_x) * OGS2_LOGICAL_W / dst_w : 400,
+                        dst_h ? (my - dst_y) * OGS2_LOGICAL_H / dst_h : 300);
+                    sh.force_draw = 1;
                 }
                 break;
             case SDL_CONTROLLERBUTTONDOWN:
@@ -708,7 +733,11 @@ int main(int argc, char **argv)
                     ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (lx >= 0 && lx < OGS2_LOGICAL_W && ly >= 0 &&
                         ly < OGS2_LOGICAL_H && !sh.menu_open) {
-                        ogs2_engine_tap(sh.eng, lx, ly);
+                        if (ev.type == SDL_MOUSEBUTTONDOWN &&
+                            ev.button.button == SDL_BUTTON_RIGHT)
+                            ogs2_engine_cancel(sh.eng, lx, ly);
+                        else
+                            ogs2_engine_tap(sh.eng, lx, ly);
                         sh.force_draw = 1;
                     }
                 }
