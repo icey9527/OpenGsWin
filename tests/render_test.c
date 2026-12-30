@@ -265,6 +265,41 @@ static void test_key_add(void)
     ogs2_image_free(&img);
 }
 
+static void test_blur(void)
+{
+    /* ANIM 水平盒模糊：5x1 黑黑白黑黑，r=1 窗口3、边缘复制 */
+    ogs2_image img;
+    ogs2_fb fb;
+    int i;
+    memset(&img, 0, sizeof(img));
+    img.width = 5; img.height = 1; img.has_alpha = 1;
+    img.px = (uint16_t *)malloc(5 * 2 + 5);
+    img.alpha = (uint8_t *)(img.px + 5);
+    for (i = 0; i < 5; i++) { img.px[i] = 0; img.alpha[i] = 255; }
+    img.px[2] = 0xFFFF;
+    CHECK(ogs2_fb_init(&fb, 5, 1) == OGS2_OK);
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
+    CHECK(fb.px[0] == 0); /* 边缘复制：窗口全黑 */
+    CHECK(fb.px[1] == ogs2_rgb565(85, 85, 85));
+    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
+    CHECK(fb.px[3] == ogs2_rgb565(85, 85, 85));
+    CHECK(fb.px[4] == 0);
+    /* alpha 通道同滤：白图 alpha 0,0,255,0,0 -> 中心 alpha 85 */
+    for (i = 0; i < 5; i++) { img.px[i] = 0xFFFF; img.alpha[i] = 0; }
+    img.alpha[2] = 255;
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
+    CHECK(fb.px[0] == 0);
+    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
+    /* r=0 等价普通 alpha 贴图 */
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 0);
+    CHECK(fb.px[2] == 0xFFFF && fb.px[1] == 0);
+    ogs2_fb_free(&fb);
+    ogs2_image_free(&img);
+}
+
 int main(void)
 {
     test_grp_32();
@@ -273,6 +308,7 @@ int main(void)
     test_blit();
     test_fade();
     test_key_add();
+    test_blur();
     printf("render tests: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

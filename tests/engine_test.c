@@ -1448,12 +1448,243 @@ static void test_button_effects(void)
     free(bg); free(bg2); free(atlas); free(pak);
 }
 
+/* ---------- ANIM 模糊闪烁 + EFFECT 逐类型（fix/anim-effect） ---------- */
+static void test_anim_effect(void)
+{
+    const char *strs[] = {"BGIMG", "BG2", "WHITE", "STRIPE"};
+    uint32_t ops[32];
+    tbuf bodies[32];
+    int n, i, k;
+    uint8_t *scw[8];
+    size_t ls[8];
+    uint8_t *bg, *bg2, *white, *stripe, *pak;
+    size_t lbg, lbg2, lwhite, lstripe, lpak;
+    pak_entry_in entries[12];
+
+    memset(bodies, 0, sizeof(bodies));
+#define RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
+    bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
+#define OP_BG(si) do { ops[n] = 118; tb_arg_str(&bodies[n], si); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++; } while (0)
+#define OP_EFFECT(ty, fl) do { ops[n] = 126; tb_arg_int(&bodies[n], ty); \
+    tb_arg_int(&bodies[n], fl); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); n++; } while (0)
+#define OP_PAUSE() do { ops[n] = 89; n++; } while (0)
+#define OP_END() do { ops[n] = 2; n++; } while (0)
+
+    /* A0 快照旧面+停黑+BG清hold: BG蓝 PAUSE BG绿 EFFECT11 PAUSE BG绿 */
+    n = 0; OP_BG(0); OP_PAUSE(); OP_BG(1); OP_EFFECT(11, 0);
+    OP_PAUSE(); OP_BG(1); OP_END();
+    scw[0] = make_scw(ops, bodies, n, strs, 4, &ls[0]); RESET();
+    /* A1 82时长20帧+停压暗, 85解除: BG蓝 EFFECT82 PAUSE EFFECT85 */
+    OP_BG(0); OP_EFFECT(82, 1); OP_PAUSE(); OP_EFFECT(85, 1); OP_END();
+    scw[1] = make_scw(ops, bodies, n, strs, 4, &ls[1]); RESET();
+    /* A2 震动106 / A3 震动100 */
+    OP_BG(0); OP_EFFECT(106, 1); OP_END();
+    scw[2] = make_scw(ops, bodies, n, strs, 4, &ls[2]); RESET();
+    OP_BG(0); OP_EFFECT(100, 1); OP_END();
+    scw[3] = make_scw(ops, bodies, n, strs, 4, &ls[3]); RESET();
+    /* A4 闪烁后台: BG蓝 SPRITE7白 ANIM(1,1) PAUSE */
+    OP_BG(0);
+    ops[n] = 119; tb_arg_int(&bodies[n], 7); tb_arg_str(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    OP_PAUSE(); OP_END();
+    scw[4] = make_scw(ops, bodies, n, strs, 4, &ls[4]); RESET();
+    /* A5 ANIM模糊: BG蓝 SPRITE1条纹 ANIM(3,0,1,1) */
+    OP_BG(0);
+    ops[n] = 119; tb_arg_int(&bodies[n], 1); tb_arg_str(&bodies[n], 3);
+    tb_arg_int(&bodies[n], 300); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 3); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 1); n++;
+    OP_END();
+    scw[5] = make_scw(ops, bodies, n, strs, 4, &ls[5]); RESET();
+    /* A6 即时flag1恢复窗口: BG蓝 EFFECT11 PAUSE EFFECT6,1 PAUSE */
+    OP_BG(0); OP_EFFECT(11, 0); OP_PAUSE(); OP_EFFECT(6, 1);
+    OP_PAUSE(); OP_END();
+    scw[6] = make_scw(ops, bodies, n, strs, 4, &ls[6]); RESET();
+    /* A7 90时长90帧: BG蓝 EFFECT90 PAUSE BG绿 */
+    OP_BG(0); OP_EFFECT(90, 1); OP_PAUSE(); OP_BG(1); OP_END();
+    scw[7] = make_scw(ops, bodies, n, strs, 4, &ls[7]); RESET();
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
+    white = make_grp_solid(100, 100, 32, 255, 255, 255, 255, &lwhite);
+    stripe = make_grp_solid(100, 50, 32, 255, 255, 255, 255, &lstripe);
+    /* 条纹右半改黑 */
+    { int x, y; for (y = 0; y < 50; y++) for (x = 50; x < 100; x++) {
+        uint8_t *p = stripe + 40 + (y * 100 + x) * 4;
+        p[0] = p[1] = p[2] = 0; } }
+    entries[0] = (pak_entry_in){"A0", scw[0], ls[0]};
+    entries[1] = (pak_entry_in){"A1", scw[1], ls[1]};
+    entries[2] = (pak_entry_in){"A2", scw[2], ls[2]};
+    entries[3] = (pak_entry_in){"A3", scw[3], ls[3]};
+    entries[4] = (pak_entry_in){"A4", scw[4], ls[4]};
+    entries[5] = (pak_entry_in){"A5", scw[5], ls[5]};
+    entries[6] = (pak_entry_in){"A6", scw[6], ls[6]};
+    entries[7] = (pak_entry_in){"A7", scw[7], ls[7]};
+    entries[8] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[9] = (pak_entry_in){"BG2", bg2, lbg2};
+    entries[10] = (pak_entry_in){"WHITE", white, lwhite};
+    entries[11] = (pak_entry_in){"STRIPE", stripe, lstripe};
+    pak = make_pak(entries, 12, &lpak);
+
+    {   /* A0: 快照应为旧蓝面（非新绿），终态停黑，BG 后恢复 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A0") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_tap(e, 400, 100); /* PAUSE 推进 */
+        ogs2_engine_update(e, 25);    /* BG绿+EFFECT11 启动 cur=0 */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255)); /* 旧面 */
+        for (k = 0; k < 80; k++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == 0); /* 终态停黑不恢复全亮 */
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0)); /* BG清hold */
+        ogs2_engine_free(e);
+    }
+    {   /* A1: 82 共20帧（旧实现32帧），停压暗160，85解除回全亮 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int b;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A1") == OGS2_OK);
+        ogs2_engine_update(e, 25); /* 启动 */
+        for (k = 0; k < 18; k++) ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* 未满20帧：tap 只跳特效 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        b = px_at(fb, 400, 100) & 31;
+        CHECK(b >= 18 && b <= 20); /* 停压暗 160/255 */
+        CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 255, 0));
+        ogs2_engine_tap(e, 400, 100); /* PAUSE 推进 -> EFFECT85 */
+        for (k = 0; k < 40; k++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255)); /* 解除 */
+        ogs2_engine_free(e);
+        /* 时长直测：不点按，22 次 update 内应已到 PAUSE（tap 直达85） */
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A1") == OGS2_OK);
+        for (k = 0; k < 22; k++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        b = px_at(fb, 400, 100) & 31;
+        CHECK(b >= 18 && b <= 20); /* 已停压暗（32帧旧实现此时未满） */
+        ogs2_engine_free(e);
+    }
+    for (i = 0; i < 2; i++) { /* A2/A3 震动振幅 128 vs 32 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int maxrun = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, i ? "A3" : "A2") == OGS2_OK);
+        for (k = 0; k < 40; k++) {
+            int run = 0;
+            ogs2_engine_update(e, 25);
+            fb = ogs2_engine_frame(e);
+            while (run < 800 && px_at(fb, run, 100) == 0) run++;
+            if (run > maxrun) maxrun = run;
+        }
+        if (i == 0) CHECK(maxrun > 32);  /* 106 振幅128 */
+        else CHECK(maxrun <= 32);        /* 100 振幅32 */
+        ogs2_engine_free(e);
+    }
+    {   /* A4 闪烁表 [8,24,16,8,24,16] 加色：G 增量只取 {1,3,5} */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int seen[64] = {0}, distinct = 0, mx = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A4") == OGS2_OK);
+        for (k = 0; k < 60; k++) {
+            int g;
+            ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            g = (px_at(fb, 50, 50) >> 5) & 63;
+            if (!seen[g]) { seen[g] = 1; distinct++; }
+            if (g > mx) mx = g;
+            CHECK(g == 1 || g == 3 || g == 5);
+        }
+        CHECK(distinct >= 2 && mx == 5); /* 表值24出现 */
+        ogs2_engine_free(e);
+    }
+    {   /* A5 ANIM type3 模糊：边界亮度渐变（无模糊则阶跃） */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int r1, r2, r3;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A5") == OGS2_OK);
+        ogs2_engine_update(e, 20); /* 启动 t=252 */
+        for (k = 0; k < 32; k++) ogs2_engine_update(e, 20); /* t=124 */
+        fb = ogs2_engine_frame(e);
+        r1 = (px_at(fb, 310, 120) >> 11) & 31;
+        r2 = (px_at(fb, 340, 120) >> 11) & 31;
+        r3 = (px_at(fb, 370, 120) >> 11) & 31;
+        CHECK(r1 > r2 && r2 > r3); /* 水平盒模糊跨边界渐变 */
+        ogs2_engine_free(e);
+    }
+    {   /* A6 即时 type6 flag=1 恢复窗口（停黑被清+窗口底栏出现） */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A6") == OGS2_OK);
+        for (k = 0; k < 80; k++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == 0); /* 停黑 */
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255)); /* hold清 */
+        CHECK(px_at(fb, 400, 550) != ogs2_rgb565(0, 0, 255)); /* 窗口恢复 */
+        ogs2_engine_free(e);
+    }
+    {   /* A7 type90 共90帧：80帧未完（tap只跳特效），100帧已完 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A7") == OGS2_OK);
+        for (k = 0; k < 80; k++) ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 255, 0));
+        ogs2_engine_free(e);
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "A7") == OGS2_OK);
+        for (k = 0; k < 100; k++) ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
+        ogs2_engine_free(e);
+    }
+    for (i = 0; i < 8; i++) free(scw[i]);
+    free(bg); free(bg2); free(white); free(stripe); free(pak);
+#undef RESET
+#undef OP_BG
+#undef OP_EFFECT
+#undef OP_PAUSE
+#undef OP_END
+}
+
 int main(int argc, char **argv)
 {
     test_text();
     test_layers();
     test_ghidra();
     test_button_effects();
+    test_anim_effect();
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "rb");
         long size;

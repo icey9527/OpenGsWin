@@ -82,6 +82,7 @@ typedef struct sprite {
     int has;      /* SPRITE 已加载（原版只加载不绘制） */
     int visible;  /* ANIM 已使其显示 */
     int alpha;    /* ANIM 全局 alpha 0..255 */
+    int blur;     /* ANIM type2/3/5 水平盒模糊半径，alpha+2r=256 */
     int dst_x, dst_y;
     int src_x, src_y;
     char name[64];
@@ -180,8 +181,10 @@ struct ogs2_engine {
     int64_t wait_until_ms;    /* WAIT 绝对等待终点，-1 无 */
     int effect_type;          /* -1 无特效 */
     int effect_flag;          /* EFFECT flag：1 转场后恢复窗口 */
-    int effect_progress;      /* 0..256 */
-    int effect_step;
+    int effect_progress;      /* 原版 cur：量程随 type（0..256/160/90/360…） */
+    int effect_end;           /* 原版 end */
+    int effect_step;          /* 原版 step（带符号） */
+    int effect_hold;          /* 终态保留：0无 1停黑 2停白 3停压暗160 4停压暗128 */
     int effect_accum_ms;
     /* ANIM(244) 状态（handler sub_407770 / update sub_40be70） */
     int anim_active;        /* 阻塞 VM 的动画进行中 */
@@ -191,7 +194,10 @@ struct ogs2_engine {
     int bg_alpha;           /* ANIM type1/4/10 的 BG 全局 alpha */
     int bg_black;           /* type10 黑填 BG rect */
     int flicker_active;     /* type1 闪烁层（slot7）后台持续 */
-    int flicker_frame;
+    int flicker_mode;       /* 原版 +0x39420：1后台 2淡出 4淡入，0关 */
+    int flicker_t;          /* 原版 +0x39440：BG alpha 0..256 */
+    int flicker_frame;      /* 原版 DAT_0046cb98 帧计数，表索引每4帧进1 */
+    int flicker_accum_ms;
     char onkey_label[64];
     int onkey_active;
     int onkey_kind;
@@ -749,7 +755,8 @@ static void engine_reset_run(ogs2_engine *eng)
     eng->effect_type = -1; eng->pending_effect_type = 0;
     eng->pending_overlay_alpha = 0; eng->overlay_alpha = 255;
     eng->anim_active = eng->movie_active = eng->onkey_active = 0;
-    eng->flicker_active = 0; eng->anim_black_mask = 0;
+    eng->flicker_active = 0; eng->flicker_mode = 0;
+    eng->effect_hold = 0; eng->anim_black_mask = 0;
     eng->bg_alpha = 255; eng->bg_black = 0;
     eng->wait_ms = 0; eng->wait_until_ms = -1;
     eng->chip_count = 0; eng->hover_chip = -1; eng->thumb_count = 0;
@@ -888,53 +895,134 @@ static void replay_deferred(ogs2_engine *eng)
         }
 }
 
-/* EFFECT 步长：40fps，慢 4/帧、快 8/帧（原版 sub_420690 速度表）。 */
-static int effect_step_for(int type)
+/* EFFECT 量程/步长表（原版 FUN_00420690，40fps）：cur/end/step。
+   base=速度表 DAT_00460704[idx]，idx=1（opt3 非 2/3）时由慢/快
+   档 4/8 反推 base=2；opt3=2/3 的表值不在伪C，现 x2/x4 猜测
+   保留（仅作用于 base 派生步长；固定步长 type 不缩放，22/23
+   改 end 50/40/34 与原版一致）。返回 0=即时/未知（原版 return
+   0/4 不启动动画）。 */
+static int effect_range_for(int type, int opt3, int *cur, int *end,
+                            int *step)
 {
-    /* 10/11/14/15 步长4，12/13/16/17 步长8（logo 1.6s=64帧@40fps）；
-       其余慢档4（19/21/89）、快档8（18/20/88）。 */
+    int base = 2 * (opt3 == 2 ? 2 : opt3 == 3 ? 4 : 1);
+    *cur = 0; *end = 256; *step = 2 * base;
     switch (type) {
-    case 10: case 11: case 14: case 15:
-    case 19: case 21: case 88:
-        return 4;
+    case 10: case 14:            /* 黑/白 -> 新画面，慢 */
+        *cur = 256; *end = 0; *step = -2 * base; return 1;
+    case 12: case 16:            /* 黑/白 -> 新画面，快 */
+        *cur = 256; *end = 0; *step = -4 * base; return 1;
+    case 11: case 15:            /* 旧显示 -> 黑/白，慢 */
+        *step = 2 * base; return 1;
+    case 13: case 17:            /* 旧显示 -> 黑/白，快 */
+        *step = 4 * base; return 1;
+    case 18: case 20: case 26: case 48: case 50: case 52: case 54:
+        *step = 4 * base; return 1;   /* 快档交叉（18/20 快于 19/21） */
+    case 19: case 21: case 24: case 49: case 51: case 53: case 55:
+        *step = 2 * base; return 1;   /* 慢档交叉 */
+    case 25: case 27:            /* 反向交叉 256->0 */
+        *cur = 256; *end = 0;
+        *step = (type == 25 ? -2 : -4) * base; return 1;
+    case 22: case 23:            /* 0->50/40/34 步长1（opt3 定 end） */
+        *end = opt3 == 3 ? 34 : opt3 == 2 ? 40 : 50; *step = 1;
+        return 1;
+    case 28:                     /* 128->0 步长-2，64帧 */
+        *cur = 128; *end = 0; *step = -2; return 1;
+    case 29:                     /* 0->128 步长2，64帧 */
+        *end = 128; *step = 2; return 1;
+    case 30: case 32:            /* 128->0 步长-4，32帧 */
+        *cur = 128; *end = 0; *step = -4; return 1;
+    case 31:                     /* 0->128 步长4，32帧 */
+        *end = 128; *step = 4; return 1;
+    case 33: case 35: case 37:   /* 64->0 步长-2，32帧（35/37 先快照） */
+        *cur = 64; *end = 0; *step = -2; return 1;
+    case 34: case 36:            /* 0->64 步长2，32帧（36 先快照） */
+        *end = 64; *step = 2; return 1;
+    case 38: case 40: case 42:   /* 模糊 256->0 步长-2，128帧 */
+        *cur = 256; *end = 0; *step = -2; return 1;
+    case 39: case 41:            /* 模糊 0->256 步长2，128帧 */
+        *step = 2; return 1;
+    case 43: case 69:            /* 0->256 步长4，64帧（69 先快照） */
+        *step = 4; return 1;
+    case 60: case 62: case 64: case 66:
+        *cur = 256; *end = 0; *step = -2 * base; return 1;
+    case 61: case 63: case 65: case 67:
+        *step = 2 * base; return 1;
+    case 68:                     /* 256->0 步长-4，64帧 */
+        *cur = 256; *end = 0; *step = -4; return 1;
+    case 82: case 83:            /* 压暗 0->160 步长8，20帧 */
+        *end = 160; *step = 8; return 1;
+    case 84:                     /* 压暗 0->128 步长8，16帧 */
+        *end = 128; *step = 8; return 1;
+    case 85: case 86:            /* 解除压暗 160->0 步长-8，20帧 */
+        *cur = 160; *end = 0; *step = -8; return 1;
+    case 87:                     /* 解除压暗 128->0 步长-16，8帧 */
+        *cur = 128; *end = 0; *step = -16; return 1;
+    case 88:                     /* 旧显示 -> 黑，慢 */
+        *cur = 256; *end = 0; *step = -2 * base; return 1;
+    case 89:                     /* 旧显示 -> 黑，快 */
+        *cur = 256; *end = 0; *step = -4 * base; return 1;
+    case 90:                     /* 90->0 步长-1，90帧 */
+        *cur = 90; *end = 0; *step = -1; return 1;
+    case 91:                     /* 0->90 步长1，90帧 */
+        *end = 90; *step = 1; return 1;
+    case 92:                     /* 掩膜交叉 0->256 步长2，128帧 */
+        *step = 2; return 1;
+    case 93:                     /* 360->0 步长-9，40帧 */
+        *cur = 360; *end = 0; *step = -9; return 1;
+    case 100: case 101: case 102: /* 震动振幅32（cur=振幅，步长未确证） */
+        *cur = 32; *end = 0; *step = -1; return 1;
+    case 103: case 104: case 105: /* 震动振幅64 */
+        *cur = 64; *end = 0; *step = -2; return 1;
+    case 106:                    /* 震动振幅128 */
+        *cur = 128; *end = 0; *step = -4; return 1;
     default:
-        return 8;
+        return 0; /* 0-9/44-47/56-59/70-81/94-99/未知：即时 */
     }
 }
 
 static int effect_is_shake(int type)
 {
-    return type >= 100 && type <= 105;
+    return type >= 100 && type <= 106;
 }
 
-/* 开始转场：快照当前显示帧（prev_fb）。type=0/未知瞬时不阻塞。
-   flag=1 转场后恢复窗口，其余隐藏窗口并清文字（原版 sub_4075e0）。 */
-static int effect_is_instant(int type)
+/* 终态保留（原版 bypass 路径 LAB_00421375 同表）：11/13/88/89
+   停黑、15/17 停白、82/83 停压暗160、84 停压暗128；其余终态
+   为新画面全亮不保留。BG/新 EFFECT 时清除。 */
+static int effect_hold_for(int type)
 {
-    if (type <= 0 || type > 106) return 1;
-    if (type >= 1 && type <= 9) return 1; /* 原版1/4/5/6/7即时blit 2/3返回 */
-    if (type >= 44 && type <= 47) return 1;
-    if (type >= 56 && type <= 59) return 1;
-    if (type >= 70 && type <= 81) return 1;
-    if (type >= 94 && type <= 99) return 1;
+    if (type == 11 || type == 13 || type == 88 || type == 89) return 1;
+    if (type == 15 || type == 17) return 2;
+    if (type == 82 || type == 83) return 3;
+    if (type == 84) return 4;
     return 0;
 }
 
+/* 开始转场：快照旧显示面（prev_fb=fb 现有像素，不先合成新画面；
+   原版各 snapshot case 把显示面 DAT+0x1bc 拷到 DAT+0x2c4）。
+   已有特效进行中再起返回 2 不启动（FUN_00420690 首行）。
+   flag=1 转场后恢复窗口，其余隐藏窗口并清文字（FUN_004075e0）。 */
 static void start_effect_opt(ogs2_engine *eng, int type, int flag,
                              int opt2, int opt3)
 {
+    int cur, end, step;
+    if (eng->effect_type >= 0)
+        return; /* 原版 return 2：不启动、不改窗口/终态 */
     eng->effect_flag = flag;
     eng->effect_opt2 = opt2;
-    if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip) {
-        /* 字节5关 / skip / Ctrl：入口瞬时 bypass */
-        /* 字节5 关：转场即时，pending 两段一并落终态 */
+    eng->effect_hold = 0;
+    if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip ||
+        !effect_range_for(type, opt3, &cur, &end, &step)) {
+        /* 字节5关/skip/Ctrl/即时 type：入口瞬时 bypass，落终态 */
         eng->effect_type = -1;
-        eng->pending_effect_type = 0;
-        if (eng->pending_overlay_alpha)
-            eng->overlay_alpha = eng->pending_overlay_alpha;
-        eng->pending_overlay_alpha = 0;
+        if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip) {
+            eng->pending_effect_type = 0;
+            if (eng->pending_overlay_alpha)
+                eng->overlay_alpha = eng->pending_overlay_alpha;
+            eng->pending_overlay_alpha = 0;
+        }
+        eng->effect_hold = effect_hold_for(type);
         if (flag == 1)
-            eng->window_visible = 1;
+            eng->window_visible = 1; /* 即时 type flag=1 恢复窗口 */
         else if (flag >= 0) {
             eng->window_visible = 0;
             ogs2_textbox_clear(&eng->box);
@@ -942,35 +1030,23 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
         eng->frame_dirty = 1;
         return;
     }
-    if (effect_is_instant(type)) {
-        eng->effect_type = -1;
-        if (flag != 1) {
-            /* 瞬时切图同样按 flag 处理窗口；MENU_RUN 传 flag=-1 例外。 */
-            if (flag >= 0) {
-                eng->window_visible = 0;
-                ogs2_textbox_clear(&eng->box);
-            }
-        }
-        return;
-    }
-    if (type == 11 || type == 13 || type == 15 || type == 17) {
-        /* 新画面(prev)->黑/白：先合成新画面再快照 */
-        eng->effect_type = -1;
+    if (eng->frame_gen == 0) {
+        /* 尚无显示帧：先合成一帧作旧显示面 */
         eng->frame_dirty = 1;
         (void)ogs2_engine_frame(eng);
     }
     memcpy(eng->prev_fb.px, eng->fb.px,
            (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
     eng->effect_type = type;
-    eng->effect_progress = 0;
-    /* opt3 按 base 缩放：2=base*2，3=base*4，0/1=base */
-    eng->effect_step = effect_step_for(type) *
-        (opt3 == 2 ? 2 : opt3 == 3 ? 4 : 1);
+    eng->effect_progress = cur;
+    eng->effect_end = end;
+    eng->effect_step = step;
     eng->effect_accum_ms = 0;
     if (flag != 1 && flag >= 0) {
         eng->window_visible = 0;
         ogs2_textbox_clear(&eng->box);
     }
+    eng->frame_dirty = 1;
 }
 
 static void start_effect(ogs2_engine *eng, int type, int flag)
@@ -1001,8 +1077,17 @@ static int clamp255(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-/* ANIM 每帧按相位 t 设置各 slot alpha（模糊半径未实现，只做 alpha；
-   原版 alpha+盒式模糊 f1+2*f3=256）。 */
+/* ANIM type1 闪烁 alpha 表（原版 DAT_0045f2a0，FUN_00402fd0）：
+   slot7 加色贴图，表索引每 4 帧进 1、6 项循环。 */
+static const int flicker_table[6] = {8, 24, 16, 8, 24, 16};
+
+static int flicker_alpha_now(const ogs2_engine *eng)
+{
+    return flicker_table[(eng->flicker_frame >> 2) % 6];
+}
+
+/* ANIM 每帧按相位 t 设置各 slot alpha+模糊半径（原版
+   FUN_0040be70：alpha+2r=256，r=(256-alpha)/2 钳制 >=0）。 */
 static void anim_apply(ogs2_engine *eng)
 {
     int t = eng->anim_t, i;
@@ -1010,32 +1095,42 @@ static void anim_apply(ogs2_engine *eng)
     eng->bg_black = 0;
     switch (eng->anim_type) {
     case 1:
+        /* 闪烁淡出/淡入（FUN_00402fd0）：BG alpha=t；淡出 t>=96、
+           淡入 t>=160 时叠闪烁表值/2。 */
+        eng->bg_alpha = clamp255(t);
+        eng->flicker_t = t;
+        if (eng->sprites[7].has) {
+            int show = (eng->anim_p2 == 2 && t >= 96) ||
+                       (eng->anim_p2 == 4 && t >= 160);
+            eng->sprites[7].visible = show;
+            eng->sprites[7].alpha = show ? flicker_alpha_now(eng) / 2 : 0;
+            eng->sprites[7].blur = 0;
+        }
+        break;
     case 4:
     case 10:
+        /* type10 原版径向模糊（mode 0x400001）未确证，只做
+           黑底 alpha 淡入/淡出，不冒充径向。 */
         eng->bg_alpha = clamp255(t);
         eng->bg_black = eng->anim_type == 10;
-        if (eng->anim_type == 1 && eng->sprites[7].has &&
-            (eng->flicker_active || t <= 0xA0)) {
-            eng->sprites[7].visible = 1;
-            eng->sprites[7].alpha = 32 + (eng->flicker_frame % 6) * 12;
-        }
         break;
     case 2: {
         int maxn = eng->anim_p3 > eng->anim_p4 ? eng->anim_p3 : eng->anim_p4;
         for (i = 0; i < maxn && i < 3; i++)
             eng->anim_black_mask |= 1 << (1 + i);
         for (i = 0; i < eng->anim_p3 && 1 + i < 8; i++) {
-            int a_in = clamp255(256 - (t + 48 * i));
-            int a_out = clamp255(t + 48 * i);
+            int a_in = 256 - (t + 48 * i);
+            int a_out = t + 48 * i;
             int a = (eng->anim_p2 == 0 || eng->anim_p2 == 2) ? a_in : a_out;
             if (eng->anim_p2 == 4)
                 continue;
             eng->sprites[1 + i].visible = 1;
-            eng->sprites[1 + i].alpha = a;
+            eng->sprites[1 + i].alpha = clamp255(a);
+            eng->sprites[1 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
         for (i = 0; i < eng->anim_p4 && 4 + i < 8; i++) {
-            int a_in = clamp255(256 - (t + 48 * i));
-            int a_out = clamp255(t + 48 * i);
+            int a_in = 256 - (t + 48 * i);
+            int a_out = t + 48 * i;
             int a;
             if (eng->anim_p2 == 1)
                 a = a_in;
@@ -1044,12 +1139,22 @@ static void anim_apply(ogs2_engine *eng)
             else
                 continue;
             eng->sprites[4 + i].visible = 1;
-            eng->sprites[4 + i].alpha = a;
+            eng->sprites[4 + i].alpha = clamp255(a);
+            eng->sprites[4 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
         break;
     }
     case 3:
     case 5:
+        if (eng->anim_p2 != 0 && eng->anim_p2 != 1) {
+            if (eng->anim_type == 3)
+                for (i = 0; i < eng->anim_p4; i++) {
+                    int slot = eng->anim_p3 + i;
+                    if (slot >= 0 && slot < 8)
+                        eng->anim_black_mask |= 1 << slot;
+                }
+            break; /* 原版 p2 非 0/1 只黑填不贴图 */
+        }
         for (i = 0; i < eng->anim_p4; i++) {
             int slot = eng->anim_p3 + i;
             int a;
@@ -1057,10 +1162,10 @@ static void anim_apply(ogs2_engine *eng)
                 continue;
             if (eng->anim_type == 3)
                 eng->anim_black_mask |= 1 << slot;
-            a = eng->anim_p2 == 0 ? clamp255(256 - (t + 48 * i))
-                                  : clamp255(t + 48 * i);
+            a = eng->anim_p2 == 0 ? 256 - (t + 48 * i) : t + 48 * i;
             eng->sprites[slot].visible = 1;
-            eng->sprites[slot].alpha = a;
+            eng->sprites[slot].alpha = clamp255(a);
+            eng->sprites[slot].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
         break;
     default:
@@ -1073,6 +1178,7 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
 {
     if (type == -1) {
         eng->flicker_active = 0;
+        eng->flicker_mode = 0;
         if (eng->sprites[7].has)
             eng->sprites[7].visible = 0;
         eng->frame_dirty = 1;
@@ -1086,13 +1192,25 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
     eng->anim_active = 1;
     switch (type) {
     case 1:
+        eng->flicker_mode = p2;
+        eng->flicker_active = p2 == 1 || p2 == 2 || p2 == 4;
         if (p2 == 2) {
             eng->anim_t = 256; eng->anim_step = -4; eng->anim_end = 0;
         } else if (p2 == 4) {
             eng->anim_t = 0; eng->anim_step = 4; eng->anim_end = 256;
         } else {
+            /* p2=1 直呼后台闪烁（原版不设阻塞位）：BG 全亮 +
+               slot7 加色表值；其余 p2 后台空转等同关。 */
             eng->anim_active = 0;
-            eng->flicker_active = 0;
+            if (p2 == 1) {
+                eng->bg_alpha = 255;
+                if (eng->sprites[7].has) {
+                    eng->sprites[7].visible = 1;
+                    eng->sprites[7].alpha = flicker_alpha_now(eng);
+                    eng->sprites[7].blur = 0;
+                }
+            }
+            eng->frame_dirty = 1;
             return;
         }
         break;
@@ -1129,6 +1247,7 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
     }
     /* 原版执行当帧推进第一帧 */
     eng->anim_t += eng->anim_step;
+    eng->flicker_frame++;
     anim_apply(eng);
 }
 
@@ -1148,10 +1267,20 @@ static int anim_advance(ogs2_engine *eng, uint32_t dt_ms)
             eng->anim_t = eng->anim_end;
             anim_apply(eng);
             eng->anim_active = 0;
-            if (eng->anim_type == 1 && eng->anim_p2 == 2)
-                eng->flicker_active = 1; /* 淡出后闪烁后台持续 */
+            if (eng->anim_type == 1 && eng->anim_p2 == 2) {
+                /* 淡出后转后台闪烁：原版 BG 不透明重贴 + 表值全量 */
+                eng->flicker_mode = 1;
+                eng->flicker_active = 1;
+                eng->bg_alpha = 255;
+                if (eng->sprites[7].has) {
+                    eng->sprites[7].visible = 1;
+                    eng->sprites[7].alpha = flicker_alpha_now(eng);
+                }
+            }
             if (eng->anim_type == 1 && eng->anim_p2 == 4) {
                 eng->flicker_active = 0;
+                eng->flicker_mode = 0;
+                eng->bg_alpha = 255;
                 if (eng->sprites[7].has)
                     eng->sprites[7].visible = 0;
             }
@@ -1252,6 +1381,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->thumb_count = 0;
             eng->bg_alpha = 255;
             eng->bg_black = 0;
+            eng->effect_hold = 0; /* BG 清终态保留 */
             ogs2_image_free(&eng->bg);
             eng->bg = img;
             snprintf(eng->bg_name, sizeof(eng->bg_name), "%s", name);
@@ -1272,6 +1402,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->sprites[slot].has = 1;
             eng->sprites[slot].visible = 0;
             eng->sprites[slot].alpha = 255;
+            eng->sprites[slot].blur = 0;
             eng->sprites[slot].dst_x = arg_seq(ev, 2, 0);
             eng->sprites[slot].dst_y = arg_seq(ev, 3, 0);
             eng->sprites[slot].src_x = arg_seq(ev, 4, 0);
@@ -1866,11 +1997,19 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         anim_advance(eng, dt_ms);
         return; /* ANIM 阻塞 VM，点按不可跳过 */
     }
-    if (eng->flicker_active) {
-        eng->flicker_frame++;
+    if (eng->flicker_active && eng->flicker_mode == 1) {
+        /* 后台闪烁：50fps 帧计数，表索引每 4 帧进 1（原版
+           FUN_00402fd0 p2&1 路径，BG 不透明 + slot7 加色表值） */
+        eng->flicker_accum_ms += (int)dt_ms;
+        while (eng->flicker_accum_ms >= 20) {
+            eng->flicker_accum_ms -= 20;
+            eng->flicker_frame++;
+        }
+        eng->bg_alpha = 255;
         if (eng->sprites[7].has) {
             eng->sprites[7].visible = 1;
-            eng->sprites[7].alpha = 32 + (eng->flicker_frame % 6) * 12;
+            eng->sprites[7].alpha = flicker_alpha_now(eng);
+            eng->sprites[7].blur = 0;
         }
         eng->frame_dirty = 1;
     }
@@ -1881,9 +2020,13 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             eng->effect_accum_ms -= 25;
             eng->effect_progress += eng->effect_step;
         }
-        if (eng->effect_progress >= 256) {
+        if ((eng->effect_step > 0 &&
+             eng->effect_progress >= eng->effect_end) ||
+            (eng->effect_step < 0 &&
+             eng->effect_progress <= eng->effect_end)) {
+            eng->effect_hold = effect_hold_for(eng->effect_type);
             eng->effect_type = -1;
-            eng->effect_progress = 0;
+            eng->effect_progress = eng->effect_end;
             if (eng->effect_flag == 1)
                 eng->window_visible = 1;
             if (eng->pending_menu_hover0 && eng->waiting_menu &&
@@ -3218,8 +3361,9 @@ if (eng->waiting_menu) {
 if (eng->effect_type >= 0) {
 /* MENU_RUN 转场 tap：跳过转场并处理本次点选（触屏体感，
    只跳过会让真机点菜单像没反应） */
+eng->effect_hold = effect_hold_for(eng->effect_type);
 eng->effect_type = -1;
-eng->effect_progress = 0;
+eng->effect_progress = eng->effect_end;
 if (eng->pending_menu_hover0 && eng->chip_count > 0) {
 eng->hover_chip = 0;
 eng->chips[0].drawn = !eng->chips[0].dead;
@@ -3248,8 +3392,9 @@ if (eng->chips[i].drawn && !eng->chips[i].dead &&
 chip_hit(eng, &eng->chips[i], x, y)) return;
 }
 if (eng->effect_type >= 0) { /* 点按跳过转场 */
+eng->effect_hold = effect_hold_for(eng->effect_type);
 eng->effect_type = -1;
-eng->effect_progress = 0;
+eng->effect_progress = eng->effect_end;
 if (eng->effect_flag == 1)
 eng->window_visible = 1;
 if (eng->pending_menu_hover0 && eng->waiting_menu &&
@@ -3822,10 +3967,21 @@ s->img.width, s->img.height, 0);
 }
 for (i = 0; i < 8; i++) {
 sprite *s = &eng->sprites[i];
-if (s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained)
+if (s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
+if (i == 7 && eng->flicker_mode != 0)
+/* ANIM type1 闪烁：slot7 加色（原版 mode2） */
+ogs2_fb_blit_rect_add(&eng->fb, &s->img, s->dst_x, s->dst_y,
+s->src_x, s->src_y,
+s->img.width, s->img.height, s->alpha);
+else if (s->blur > 0)
+ogs2_fb_blit_rect_blur_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
+s->src_x, s->src_y,
+s->img.width, s->img.height, s->alpha, s->blur);
+else
 ogs2_fb_blit_rect_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha);
+}
 }
 if (eng->has_overlay && !eng->waiting_title && !eng->waiting_book && !eng->book_retained)
 ogs2_fb_blit_alpha(&eng->fb, &eng->overlay,
@@ -3937,6 +4093,15 @@ if (eng->waiting_title == 1)
 draw_title_a(eng);
 else if (eng->waiting_title == 2)
 draw_title_b(eng);
+/* EFFECT 终态保留（停黑/停白/停压暗）：只压画面层，窗口在其上。
+   BG/新 EFFECT 清除（start_effect_opt/BG handler）。 */
+if (eng->effect_type < 0 && eng->effect_hold &&
+!eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
+if (eng->effect_hold == 1) ogs2_fb_clear(&eng->fb, 0);
+else if (eng->effect_hold == 2) ogs2_fb_clear(&eng->fb, 0xFFFF);
+else ogs2_fb_blend_color(&eng->fb, &eng->fb, 0,
+eng->effect_hold == 3 ? 255 - 160 : 255 - 128);
+}
 /* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底。
    WIN_CLR 后框图保留（window_visible），系统画面/菜单不画。 */
 if ((eng->window_visible || eng->waiting_msg || eng->box.text) &&
@@ -4149,18 +4314,19 @@ for (bi = eng->backlog_count - 1 - eng->backlog_page; bi >= 0 && shown < 3; bi--
 draw_text_run(eng, eng->backlog[bi], eng->backlog_len[bi], 0, (size_t)-1, 70, 80 + shown * 160, ogs2_rgb565(240,240,230));
 }
 if (eng->effect_type >= 0) {
-int t = eng->effect_progress;
-if (t > 255)
-t = 255;
-if (effect_is_shake(eng->effect_type)) {
-int amp = 32 - t / 8;
+int cur = eng->effect_progress;
+int ty = eng->effect_type;
+if (effect_is_shake(ty)) {
+/* 震动振幅=cur（100-102:32/103-105:64/106:128），随 cur 衰减；
+   偏移波形原版 handler 未确证，水平锯齿近似。 */
+int amp = cur > 0 ? cur : 0;
 if (amp > 0) {
-int dx = (int)(eng->elapsed_ms / 25 % (uint32_t)(amp * 2)) - amp;
+int dx = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
+(uint32_t)(amp * 2 + 1)) - amp;
 ogs2_fb tmp = eng->prev_fb;
 memcpy(tmp.px, eng->fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
 ogs2_fb_clear(&eng->fb, 0);
-/* 整帧水平偏移：逐行 memcpy */
 {
 int yy, w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
 if (w > 0)
@@ -4170,42 +4336,49 @@ tmp.px + yy * OGS2_LOGICAL_W + (dx < 0 ? -dx : 0),
 (size_t)w * 2);
 }
 }
-} else if (eng->effect_type == 10 || eng->effect_type == 12) {
-/* 黑 -> 新画面 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 255 - t);
-} else if (eng->effect_type == 11 || eng->effect_type == 13) {
-/* 新画面(prev) -> 黑 */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, t);
-} else if (eng->effect_type == 14 || eng->effect_type == 16) {
+} else if (ty == 10 || ty == 12) {
+/* 黑 -> 新画面：cur 256->0 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, clamp255(cur));
+} else if (ty == 11 || ty == 13) {
+/* 旧显示(prev) -> 黑：cur 0->256 */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(cur));
+} else if (ty == 14 || ty == 16) {
 /* 白 -> 新画面 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0xFFFF, 255 - t);
-} else if (eng->effect_type == 15 || eng->effect_type == 17) {
-/* 新画面(prev) -> 白 */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, t);
-} else if (eng->effect_type == 88 || eng->effect_type == 89) {
-/* 淡出：快照 -> 黑 */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, t);
-} else if (eng->effect_type == 20 || eng->effect_type == 21) {
-/* 掩膜交叉：阈值公式见 ogs2_fb_mask_blend，软边默认64。
-   需新画面副本：借 prev_fb 旁的临时逻辑——先把新画面存回 fb 再混合
-   会自引用，故用静态分行混合（mask_blend 逐像素读 a/b 写 dst，
-   dst 与 b 同缓冲安全：每像素先读后写）。 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0xFFFF, clamp255(cur));
+} else if (ty == 15 || ty == 17) {
+/* 旧显示(prev) -> 白 */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
+} else if (ty == 88 || ty == 89) {
+/* 旧显示(prev) -> 黑：cur 256->0（88慢89快） */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(256 - cur));
+} else if (ty == 20 || ty == 21 || ty == 92) {
+/* 掩膜交叉：软边 opt2 仅 ==0 取 64（负值原样，render 钳制>=1）。
+   dst 与 b 同缓冲逐像素先读后写安全。 */
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
-eng->has_mask ? &eng->mask : NULL, t,
-eng->effect_opt2 > 0 ? eng->effect_opt2 : 64);
-} else if (eng->effect_type == 82 || eng->effect_type == 83) {
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, t * (255 - 160) / 255);
-} else if (eng->effect_type == 84) {
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, t * (255 - 128) / 255);
-} else if (eng->effect_type == 85 || eng->effect_type == 86) {
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, (255 - t) * (255 - 160) / 255);
-} else if (eng->effect_type == 87) {
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, (255 - t) * (255 - 128) / 255);
-} else if (eng->effect_type == 69) {
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, t);
+eng->has_mask ? &eng->mask : NULL, clamp255(cur),
+eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
+} else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
+/* 压暗/解除：cur 0<->160，终态亮度 160/255 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 160) / 160);
+} else if (ty == 84 || ty == 87) {
+/* 压暗/解除：cur 0<->128，终态亮度 128/255 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
+} else if (ty == 69) {
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
 } else {
-/* 交叉淡化 18/19/26 等：快照 -> 新画面 */
-ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, t);
+/* 其余交叉类（18/19/22-43/48-55/60-68/90/91/93）：按量程归一化
+   快照 -> 新画面。38-42 原版模糊、90/91/93 具体变换未确证，
+   时长/量程已按伪C，像素变换以交叉近似并标注。 */
+int span, done, t;
+if (eng->effect_step > 0) { span = eng->effect_end; done = cur; }
+else {
+span = (ty == 28 || ty == 30 || ty == 32) ? 128 :
+(ty == 33 || ty == 35 || ty == 37) ? 64 :
+ty == 90 ? 90 : ty == 93 ? 360 : 256;
+done = span - cur;
+}
+t = span > 0 ? done * 255 / span : 255;
+ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(t));
 }
 }
 return &eng->fb;
@@ -4674,7 +4847,8 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     memset(eng->win_btn_state, 0, sizeof(eng->win_btn_state));
     eng->sysg400_active = 0; eng->thumb_count = 0;
     eng->bg_alpha = 255; eng->bg_black = 0; eng->anim_black_mask = 0;
-    eng->flicker_active = 0; eng->backlog_active = 0; eng->window_hidden = 0;
+    eng->flicker_active = 0; eng->flicker_mode = 0;
+    eng->effect_hold = 0; eng->backlog_active = 0; eng->window_hidden = 0;
     eng->title_save_mode = 0; eng->title_confirm_slot = -1;
     eng->title_save_stay_until = 0;
     set_status(eng, "running");

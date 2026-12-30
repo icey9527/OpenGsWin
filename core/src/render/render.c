@@ -341,6 +341,84 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
     }
 }
 
+/* 水平盒模糊：逐行滑动窗口和，采样 x 钳制到源矩形 [sx,sx+w)
+   （边缘复制）。通道展开 8bit 求平均（四舍五入），alpha 无平面
+   时恒 255。原版 alpha+2r=256，r 最大 128，滑动和 O(w)。 */
+void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h, int global_alpha,
+                                  int blur_r)
+{
+    int xx, yy, win;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (blur_r <= 0) {
+        ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
+                                global_alpha);
+        return;
+    }
+    if (blur_r > 512)
+        blur_r = 512;
+    win = 2 * blur_r + 1;
+    for (yy = 0; yy < h; yy++) {
+        int ty = dy + yy, syy = sy + yy, k;
+        long sr = 0, sg = 0, sb = 0, sa = 0;
+        if (ty < 0 || ty >= fb->height || syy < 0 || syy >= img->height)
+            continue;
+        for (k = -blur_r; k <= blur_r; k++) {
+            int cx = k < 0 ? 0 : k >= w ? w - 1 : k;
+            size_t si = (size_t)syy * img->width + (sx + cx);
+            uint16_t p = (sx + cx >= 0 && sx + cx < img->width)
+                             ? img->px[si] : 0;
+            sr += ((p >> 11) & 31) << 3;
+            sg += ((p >> 5) & 63) << 2;
+            sb += (p & 31) << 3;
+            sa += img->alpha && sx + cx >= 0 && sx + cx < img->width
+                      ? img->alpha[si] : 255;
+        }
+        for (xx = 0; xx < w; xx++) {
+            int tx = dx + xx;
+            if (tx >= 0 && tx < fb->width) {
+                int a = div255((int)((sa + win / 2) / win) *
+                               global_alpha);
+                if (a > 0) {
+                    uint16_t src = ogs2_rgb565(
+                        (int)((sr + win / 2) / win),
+                        (int)((sg + win / 2) / win),
+                        (int)((sb + win / 2) / win));
+                    uint16_t *dst =
+                        &fb->px[(size_t)ty * fb->width + tx];
+                    *dst = a == 255 ? src : blend565(*dst, src, a);
+                }
+            }
+            if (xx + 1 < w) {
+                int ox = xx - blur_r, nx = xx + blur_r + 1, c;
+                size_t si;
+                uint16_t p;
+                c = ox < 0 ? 0 : ox;
+                si = (size_t)syy * img->width + (sx + c);
+                p = (sx + c >= 0 && sx + c < img->width) ? img->px[si] : 0;
+                sr -= ((p >> 11) & 31) << 3;
+                sg -= ((p >> 5) & 63) << 2;
+                sb -= (p & 31) << 3;
+                sa -= img->alpha && sx + c >= 0 && sx + c < img->width
+                          ? img->alpha[si] : 255;
+                c = nx >= w ? w - 1 : nx;
+                si = (size_t)syy * img->width + (sx + c);
+                p = (sx + c >= 0 && sx + c < img->width) ? img->px[si] : 0;
+                sr += ((p >> 11) & 31) << 3;
+                sg += ((p >> 5) & 63) << 2;
+                sb += (p & 31) << 3;
+                sa += img->alpha && sx + c >= 0 && sx + c < img->width
+                          ? img->alpha[si] : 255;
+            }
+        }
+    }
+}
+
 void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                                int dx, int dy, int dw, int dh,
                                int global_alpha)
