@@ -43,5 +43,9 @@
 	</array>
 	<key>UIRequiresFullScreen</key>
 	<true/>
+	<!-- LaunchScreen 字典（空）：系统空白启动屏 + 原生分辨率，
+	     不再走旧式兼容缩放；无 storyboard/asset catalog 依赖 -->
+	<key>UILaunchScreen</key>
+	<dict/>
 </dict>
 </plist>

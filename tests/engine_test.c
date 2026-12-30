@@ -1369,6 +1369,42 @@ static void test_button_effects(void)
             free(buf);
             CHECK(ogs2_engine_command(e, 7) == 1); /* 重播 logo 回 TITLE */
             CHECK(strcmp(ogs2_engine_script_name(e), "TITLE") == 0);
+            /* 首运行重置 cmd15：G70/G100 都置 1 后清零回 TITLE；
+               cmd7 只清 G70、保留 G100（对照组） */
+            {
+                size_t sys_size = 0, nsize = 0;
+                uint8_t *sys, *nsys;
+                CHECK(ogs2_engine_system_save(e, NULL, 0,
+                                              &sys_size) == OGS2_OK);
+                sys = (uint8_t *)malloc(sys_size);
+                CHECK(ogs2_engine_system_save(e, sys, sys_size,
+                                              &sys_size) == OGS2_OK);
+                nsys = sys_g_set(sys, sys_size, 70, 1, &nsize);
+                CHECK(nsys != NULL); free(sys); sys = nsys; sys_size = nsize;
+                nsys = sys_g_set(sys, sys_size, 100, 1, &nsize);
+                CHECK(nsys != NULL); free(sys); sys = nsys; sys_size = nsize;
+                CHECK(ogs2_engine_system_load(e, sys, sys_size) == OGS2_OK);
+                free(sys);
+                CHECK(ogs2_engine_command(e, 7) == 1);
+                CHECK(ogs2_engine_system_save(e, NULL, 0,
+                                              &sys_size) == OGS2_OK);
+                sys = (uint8_t *)malloc(sys_size);
+                CHECK(ogs2_engine_system_save(e, sys, sys_size,
+                                              &sys_size) == OGS2_OK);
+                CHECK(sys_g_get(sys, sys_size, 70) == 0 &&
+                      sys_g_get(sys, sys_size, 100) == 1);
+                free(sys);
+                CHECK(ogs2_engine_command(e, 15) == 1);
+                CHECK(strcmp(ogs2_engine_script_name(e), "TITLE") == 0);
+                CHECK(ogs2_engine_system_save(e, NULL, 0,
+                                              &sys_size) == OGS2_OK);
+                sys = (uint8_t *)malloc(sys_size);
+                CHECK(ogs2_engine_system_save(e, sys, sys_size,
+                                              &sys_size) == OGS2_OK);
+                CHECK(sys_g_get(sys, sys_size, 70) == 0 &&
+                      sys_g_get(sys, sys_size, 100) == 0);
+                free(sys);
+            }
             ogs2_engine_free(e);
         }
         /* SYSG400 鉴赏：合成 401 图集/402 索引图，V2539=1 解锁块7 */
