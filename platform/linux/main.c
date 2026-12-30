@@ -1416,7 +1416,7 @@ int main(int argc, char **argv)
             frame_count++;
             if (sh.started &&
                 (frame_count == 120 || frame_count % 600 == 0))
-                system_save(&sh); /* G[70]/G[100] 尽早落盘，防杀进程重演 logo */
+                system_save(&sh); /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播 */
         }
         SDL_Delay(16); /* 约 60fps 上限，变化才重绘 */
     }

@@ -517,9 +517,86 @@ void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
         return;
     for (yy = 0; yy < h; yy++) {
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa = img->alpha
+            ? img->alpha + (size_t)(sy + yy) * img->width + sx : NULL;
         uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
         for (xx = 0; xx < w; xx++)
-            if (src[xx] != img->colorkey)
+            /* 色键色或 alpha==0 均透明：混合图集里非色键色的
+               全透明像素也不能以原色盖住下层。 */
+            if (src[xx] != img->colorkey && (!sa || sa[xx] != 0))
+                dst[xx] = src[xx];
+    }
+}
+
+void ogs2_fb_blit_rect_global_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int sx, int sy,
+                                    int w, int h, int global_alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        if (global_alpha == 255) {
+            memcpy(dst, src, (size_t)w * 2);
+            continue;
+        }
+        for (xx = 0; xx < w; xx++)
+            dst[xx] = blend565(dst[xx], src[xx], global_alpha);
+    }
+}
+
+void ogs2_fb_blit_rect_global_add(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h, int global_alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++)
+            dst[xx] = add565(dst[xx], src[xx], global_alpha);
+    }
+}
+
+void ogs2_fb_blit_rect_alpha_test(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0)
+        return;
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
+        return;
+    if (!img->alpha) { /* 无 alpha 平面：全不透明 */
+        for (yy = 0; yy < h; yy++)
+            memcpy(fb->px + (size_t)(dy + yy) * fb->width + dx,
+                   img->px + (size_t)(sy + yy) * img->width + sx,
+                   (size_t)w * 2);
+        return;
+    }
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa = img->alpha + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++)
+            if (sa[xx] != 0)
                 dst[xx] = src[xx];
     }
 }

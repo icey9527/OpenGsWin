@@ -383,12 +383,14 @@ static void test_system_read(void)
     CHECK(s->volume == 75 && s->bgm_volume == 216 &&
           s->se_volume == 236 && s->voice_volume == 256);
 
-    /* 回写：未知字节/头尾/extra/G 全保留，且逐字节一致 */
+    /* 回写：未知字节/头尾/extra 逐字节保留；G 除读入清零的
+       G[70..79]（logo 每冷启动重播，原版 exe 初始化行为）外保留，
+       故整文件不再与读入前逐字节一致，头+extra 段一致 */
     CHECK(ogs2_engine_system_save(e, NULL, 0, &need) == OGS2_OK);
-    CHECK(need == total);
     sys2 = (uint8_t *)malloc(need);
     CHECK(ogs2_engine_system_save(e, sys2, need, &written) == OGS2_OK);
-    CHECK(written == total && memcmp(sys2, sys, total) == 0);
+    CHECK(written == need &&
+          memcmp(sys2, sys, 900 + sizeof(extra)) == 0);
     CHECK(sys2[0x10 + 40] == 0x5A && sys2[0x10 + 200] == 0xA5);
     CHECK((int32_t)rd32(sys2 + 0x10 + 272) == 777);
     CHECK((int32_t)rd32(sys2 + 0x10 + 408) == 3);
@@ -402,7 +404,8 @@ static void test_system_read(void)
         uint8_t *p2 = (uint8_t *)malloc(20000);
         dec_seg(sys2 + 900 + sizeof(extra), need - 900 - sizeof(extra), 1,
                 p2, 20000);
-        CHECK((int32_t)rd32(p2 + 70 * 4) == 1);
+        CHECK((int32_t)rd32(p2 + 70 * 4) == 0); /* 读入清 G70..79 */
+        CHECK((int32_t)rd32(p2 + 100 * 4) == 1); /* G100 首运行保留 */
         CHECK((int32_t)rd32(p2 + 4999 * 4) == -12345);
         free(p2);
     }

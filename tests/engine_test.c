@@ -2474,8 +2474,70 @@ static void test_input_audit(void)
     free(bg); free(atlas); free(pak); free(syspak);
 }
 
+/* logo 根因回归：System.sav 读入成功后清 G[70..79]（原版 exe
+   初始化行为），G[100] 首运行标志保留；读入后 update 不连写。
+   orig 与 legacy(OGS2SYS1) 两条读入路径都断言。 */
+static void test_logo_system_load(void)
+{
+    int i;
+    /* legacy 路径 */
+    {
+        size_t size = 8 + 18 * 4 + 5000 * 4;
+        uint8_t *buf = (uint8_t *)calloc(1, size);
+        ogs2_engine *e = ogs2_engine_new();
+        size_t sys_size = 0;
+        uint8_t *sys;
+        memcpy(buf, "OGS2SYS1", 8);
+        for (i = 70; i <= 79; i++)
+            buf[8 + 18 * 4 + i * 4] = (uint8_t)(i - 69); /* G70..79 非零 */
+        buf[8 + 18 * 4 + 100 * 4] = 1;                   /* G100=1 */
+        ogs2_engine_set_system_write_cb(e, test_system_write);
+        test_sys_write_count = 0;
+        CHECK(ogs2_engine_system_load(e, buf, size) == OGS2_OK);
+        free(buf);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sys_size) == OGS2_OK);
+        sys = (uint8_t *)malloc(sys_size);
+        CHECK(ogs2_engine_system_save(e, sys, sys_size, &sys_size) == OGS2_OK);
+        for (i = 70; i <= 79; i++)
+            CHECK(sys_g_get(sys, sys_size, i) == 0);
+        CHECK(sys_g_get(sys, sys_size, 100) == 1);
+        for (i = 0; i < 10; i++)
+            ogs2_engine_update(e, 16);
+        CHECK(test_sys_write_count == 0); /* 读入后不连写 */
+        ogs2_engine_free(e);
+
+        /* orig 路径：把 G70/71/79 写回非零再读入，仍清零 */
+        {
+            size_t nsize = 0;
+            uint8_t *nsys = sys_g_set(sys, sys_size, 70, 1, &nsize);
+            CHECK(nsys != NULL);
+            free(sys); sys = nsys; sys_size = nsize;
+            nsys = sys_g_set(sys, sys_size, 79, 9, &nsize);
+            CHECK(nsys != NULL);
+            free(sys); sys = nsys; sys_size = nsize;
+        }
+        e = ogs2_engine_new();
+        ogs2_engine_set_system_write_cb(e, test_system_write);
+        test_sys_write_count = 0;
+        CHECK(ogs2_engine_system_load(e, sys, sys_size) == OGS2_OK);
+        free(sys);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sys_size) == OGS2_OK);
+        sys = (uint8_t *)malloc(sys_size);
+        CHECK(ogs2_engine_system_save(e, sys, sys_size, &sys_size) == OGS2_OK);
+        CHECK(sys_g_get(sys, sys_size, 70) == 0);
+        CHECK(sys_g_get(sys, sys_size, 79) == 0);
+        CHECK(sys_g_get(sys, sys_size, 100) == 1);
+        free(sys);
+        for (i = 0; i < 10; i++)
+            ogs2_engine_update(e, 16);
+        CHECK(test_sys_write_count == 0);
+        ogs2_engine_free(e);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    test_logo_system_load();
     test_text();
     test_layers();
     test_ghidra();
@@ -2537,9 +2599,10 @@ int main(int argc, char **argv)
                ogs2_engine_done(eng), ogs2_engine_status(eng));
         CHECK(msgs > 0);
         CHECK(named > 0);
-        /* 首运行/二次运行：首运行 TITLE logo 后跳 MAINLOOP（不进菜单），
-           System.sav 落盘后二次运行直接主菜单 chip 可见可点。
-           真机 logo 三回根因是壳层没在后台/杀进程前保存 System.sav。 */
+        /* 首运行/二次运行：首运行 TITLE logo 后 G100==0 跳 MAINLOOP
+           进正篇（不进菜单）；System.sav 落盘（G70=1/G100=1）后
+           二次运行读入先清 G70..79，故先重播 logo、后进主菜单
+           chip 可见可点（logo 每冷启动都播，非仅首运行）。 */
         {
             ogs2_engine *e1 = ogs2_engine_new();
             size_t sys_size = 0;
@@ -2567,13 +2630,38 @@ int main(int argc, char **argv)
             e1 = ogs2_engine_new();
             CHECK(ogs2_engine_add_pak(e1, OGS2_PAK_SCR, data,
                                       (size_t)size) == OGS2_OK);
+            ogs2_engine_set_system_write_cb(e1, test_system_write);
+            test_sys_write_count = 0;
             CHECK(ogs2_engine_system_load(e1, sys, sys_size) == OGS2_OK);
             free(sys);
+            /* 读入清 G70..79、保留 G100：内存态再存出验证 */
+            CHECK(ogs2_engine_system_save(e1, NULL, 0, &sys_size) == OGS2_OK);
+            sys = (uint8_t *)malloc(sys_size);
+            CHECK(ogs2_engine_system_save(e1, sys, sys_size,
+                                          &sys_size) == OGS2_OK);
+            {
+                int gi;
+                for (gi = 70; gi <= 79; gi++)
+                    CHECK(sys_g_get(sys, sys_size, gi) == 0);
+            }
+            CHECK(sys_g_get(sys, sys_size, 100) == 1);
+            free(sys);
             CHECK(ogs2_engine_start(e1) == OGS2_OK);
-            for (j = 0; j < 20000 && !ogs2_engine_menu_active(e1); j++) {
-                ogs2_engine_update(e1, 16);
-                if (j % 30 == 0)
-                    ogs2_engine_tap(e1, 400, 300);
+            {
+                int logo_frames = 0;
+                /* 不点按：logo 全程（EFFECT+WAIT+EFFECT）播完才出菜单，
+                   帧数远大于无 logo 直达菜单的转场帧数 */
+                for (j = 0; j < 20000 && !ogs2_engine_menu_active(e1); j++) {
+                    ogs2_engine_update(e1, 16);
+                    if (!ogs2_engine_menu_active(e1) &&
+                        strcmp(ogs2_engine_script_name(e1), "TITLE") == 0)
+                        logo_frames++; /* 先 logo：TITLE 内菜单未出 */
+                }
+                printf("engine: second run logo_frames=%d sys_writes=%d\n",
+                       logo_frames, test_sys_write_count);
+                CHECK(logo_frames >= 200); /* logo 阶段在菜单之前 */
+                /* 读入不连写 + 脚本置 G70=1 落盘恰一次 */
+                CHECK(test_sys_write_count == 1);
             }
             CHECK(ogs2_engine_menu_active(e1));
             CHECK(ogs2_engine_menu_visible(e1));
@@ -2636,7 +2724,8 @@ int main(int argc, char **argv)
             CHECK(ogs2_engine_add_pak(e2, OGS2_PAK_SCR, data,
                                       (size_t)size) == OGS2_OK);
             {
-                /* System.sav G[100]=1：非首运行才进主菜单（首运行去 OP） */
+                /* System.sav G[100]=1：非首运行 logo 后进主菜单
+                   （首运行 G100==0 去 OP）；读入清 G70 重播 logo */
                 size_t sys_size = 0;
                 uint8_t *sys;
                 CHECK(ogs2_engine_system_save(e2, NULL, 0, &sys_size) == OGS2_OK);
