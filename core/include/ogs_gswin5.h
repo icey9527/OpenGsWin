@@ -163,6 +163,46 @@ ogs2_err ogs5_sysflag_build(const uint8_t header[0x40],
                             uint8_t key, uint8_t **out_data,
                             size_t *out_size);
 
+/* ---- SysEnv.dat（设置，无压缩；读 FUN_0040cdd4 / 写 FUN_0040d2eb /
+   默认 FUN_0040d1bd）----
+   头 0x40：magic "LILITH SysData"@0、配置项数 47@0x20、字体表长
+   0x4000@0x24；其后 47 个 i32 配置（0x40..0xFB）+ 字体名表
+   128 槽 x128B（0xFC..0x40FB），总长 16636。原版读时只查项数
+   ==47，不查 magic；不符则用默认配置（字体名默认 5 个由
+   FUN_0040dedf 填，字符串不在伪C，此处清零由壳层填）。 */
+#define OGS5_SYSENV_CONFIG 47
+#define OGS5_SYSENV_FONTS 0x4000
+#define OGS5_SYSENV_SIZE (0x40 + OGS5_SYSENV_CONFIG * 4 + OGS5_SYSENV_FONTS)
+typedef struct ogs5_sysenv {
+    uint8_t header[0x40]; /* 原样保留回写（magic/项数/表长重算） */
+    int32_t config[OGS5_SYSENV_CONFIG];
+    uint8_t fonts[OGS5_SYSENV_FONTS];
+} ogs5_sysenv;
+void ogs5_sysenv_defaults(ogs5_sysenv *env);
+/* 项数不符/文件过短：env 置默认并返回 OGS2_OK（原版行为）；
+   defaulted 非 NULL 时回填是否用了默认。 */
+ogs2_err ogs5_sysenv_parse(const uint8_t *data, size_t size,
+                           ogs5_sysenv *env, int *defaulted);
+ogs2_err ogs5_sysenv_build(const ogs5_sysenv *env, uint8_t *out,
+                           size_t cap, size_t *out_size);
+
+/* ---- SysMsgFlag.dat（已读分表，无压缩；写 FUN_0041721f /
+   读 FUN_00417444）----
+   头 0x18：char16 "MsgReadFlag" + u32 记录数 + u32 0；记录
+   {char32 脚本名, u32 bitset 字节长}；其后各 bitset 拼接
+   （尾随 u32 是 bitset 长，样本全 0=尚无已读数据）。 */
+typedef struct ogs5_msgflag_entry {
+    char name[33];
+    uint32_t bits_len;
+    const uint8_t *bits; /* parse 时指向输入缓冲；build 时指向调用方 */
+} ogs5_msgflag_entry;
+ogs2_err ogs5_msgflag_parse(const uint8_t *data, size_t size,
+                            ogs5_msgflag_entry *entries, uint32_t cap,
+                            uint32_t *out_count);
+ogs2_err ogs5_msgflag_build(const ogs5_msgflag_entry *entries,
+                            uint32_t count, uint8_t *out, size_t cap,
+                            size_t *out_size);
+
 /* ---- VM ----
    变量（CScVariantAnalyzer 0x44FEE0/0x450150/0x4501A0/0x450200）：
    kind2 / kind4 各 int[10000]，kind0x20 / kind0x40 各字符串[500][512]。

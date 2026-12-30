@@ -101,7 +101,10 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y);
    触屏映射：长按/双指点按=取消，上下滑=滚轮，折叠菜单按钮=command。 */
 void ogs2_engine_cancel(ogs2_engine *eng, int x, int y);
 void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
-/* 返回 1=已执行，0=被原版谓词挡下（壳层此时不要关面板）。cmd 8=自动 9=快进。 */
+/* 返回 1=已执行，0=被原版谓词挡下（壳层此时不要关面板）。
+   cmd 1存档 2读档 3设置 4回标题确认 5回想 6隐藏 7重播logo
+   8自动 9快进 10鉴赏 11退出确认。存/读/设置/确认可在系统
+   画面间直接切换（原版顶部菜单），存档需 BTN_EN 允许。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
 /* backlog 当前页 3 条（index 0 上=最旧，2 下=最新；原版
@@ -219,6 +222,11 @@ void ogs2_engine_book_rect(const ogs2_engine *eng, uint32_t index,
                            int *x, int *y, int *w, int *h);
 /* TITLE_A=1 / TITLE_B=2 系统画面等待中，0 无。 */
 int ogs2_engine_title_active(const ogs2_engine *eng);
+/* SYSG500 确认框：1 回标题 2 退出，0 无（command 4/11 打开，
+   是/否按钮 (316,290,60x27)/(418,290,70x27)，右键=否）。 */
+int ogs2_engine_confirm_active(const ogs2_engine *eng);
+/* 退出确认选是后置位，壳层据此结束进程（同时 done=1）。 */
+int ogs2_engine_exit_requested(const ogs2_engine *eng);
 int ogs2_engine_done(const ogs2_engine *eng);
 /* 图片加载失败计数与最近失败图名（失败不再静默，壳层可显示/记录）。 */
 uint32_t ogs2_engine_image_fail_count(const ogs2_engine *eng);

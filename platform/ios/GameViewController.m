@@ -1636,13 +1636,14 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
             NSArray *cmds = [NSArray arrayWithObjects:
                 @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
                 @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
-                @"快进(K)", @"回标题(T)", @"重播logo", nil];
-            SEL acts[9] = { @selector(cmdSave), @selector(cmdLoad),
+                @"快进(K)", @"回标题(T)", @"重播logo", @"退出游戏", nil];
+            SEL acts[10] = { @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
                 @selector(cmdHide), @selector(cmdAuto),
-                @selector(cmdSkip), @selector(cmdTitle), @selector(cmdLogo) };
+                @selector(cmdSkip), @selector(cmdTitle), @selector(cmdLogo),
+                @selector(cmdExit) };
             int ci;
-            for (ci = 0; ci < 9; ci++) {
+            for (ci = 0; ci < 10; ci++) {
                 UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
@@ -1677,7 +1678,8 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)cmdSave { [self runCommand:1]; }
 - (void)cmdLoad { [self runCommand:2]; }
 - (void)cmdConfig { [self runCommand:3]; }
-- (void)cmdTitle { [self runCommand:4]; }
+- (void)cmdTitle { [self runCommand:4]; } /* SYSG500 回标题确认 */
+- (void)cmdExit { [self runCommand:11]; } /* SYSG500 退出确认，是后 done */
 - (void)cmdLogo { if (ogs2_engine_command(_engine, 7)) { [_menuPanel setHidden:YES]; [self saveSystem]; } }
 - (void)cmdBacklog { [self runCommand:5]; }
 - (void)cmdHide { [self runCommand:6]; }

@@ -175,6 +175,61 @@ int main(int argc, char **argv)
         free(back);
     }
 
+    { /* SysEnv 默认/往返/项数不符默认/截断 */
+        static ogs5_sysenv env, env2;
+        static uint8_t buf[OGS5_SYSENV_SIZE];
+        size_t n = 0;
+        int defaulted = -1;
+        ogs5_sysenv_defaults(&env);
+        CHECK(env.config[0] == 1 && env.config[7] == 18 &&
+              env.config[8] == 168 && env.config[13] == 60 &&
+              env.config[29] == -21 && env.config[31] == -7 &&
+              env.config[37] == -1 && env.config[46] == 0);
+        env.config[3] = 12345;
+        memcpy(env.fonts, "FONT", 4);
+        CHECK(ogs5_sysenv_build(&env, buf, sizeof(buf), &n) == OGS2_OK);
+        CHECK(n == OGS5_SYSENV_SIZE);
+        CHECK(memcmp(buf, "LILITH SysData", 15) == 0);
+        CHECK(ogs5_sysenv_parse(buf, n, &env2, &defaulted) == OGS2_OK);
+        CHECK(defaulted == 0 && env2.config[3] == 12345 &&
+              memcmp(env2.fonts, "FONT", 4) == 0);
+        buf[0x20] = 46; /* 项数不符：原版用默认不报错 */
+        CHECK(ogs5_sysenv_parse(buf, n, &env2, &defaulted) == OGS2_OK);
+        CHECK(defaulted == 1 && env2.config[3] == 0);
+        buf[0x20] = 47;
+        CHECK(ogs5_sysenv_parse(buf, 100, &env2, &defaulted) ==
+              OGS2_ERR_TRUNCATED);
+        CHECK(ogs5_sysenv_parse(NULL, 0, &env2, &defaulted) == OGS2_OK);
+        CHECK(defaulted == 1);
+    }
+    { /* SysMsgFlag 多记录/bitset 拼接/空 bitset/坏格式 */
+        static const uint8_t bits_a[3] = {1, 2, 3};
+        static const uint8_t bits_b[2] = {9, 8};
+        ogs5_msgflag_entry in[3], out[3];
+        uint8_t buf[256];
+        size_t n = 0;
+        uint32_t count = 0;
+        memset(in, 0, sizeof(in));
+        strcpy(in[0].name, "SysTitle");
+        in[0].bits = bits_a; in[0].bits_len = 3;
+        strcpy(in[1].name, "choice");
+        in[1].bits = NULL; in[1].bits_len = 0;
+        strcpy(in[2].name, "SysSaveMode");
+        in[2].bits = bits_b; in[2].bits_len = 2;
+        CHECK(ogs5_msgflag_build(in, 3, buf, sizeof(buf), &n) == OGS2_OK);
+        CHECK(n == 0x18 + 3 * 36 + 5);
+        CHECK(ogs5_msgflag_parse(buf, n, out, 3, &count) == OGS2_OK);
+        CHECK(count == 3 && strcmp(out[0].name, "SysTitle") == 0 &&
+              out[0].bits_len == 3 && memcmp(out[0].bits, bits_a, 3) == 0);
+        CHECK(out[1].bits_len == 0);
+        CHECK(strcmp(out[2].name, "SysSaveMode") == 0 &&
+              out[2].bits_len == 2 && memcmp(out[2].bits, bits_b, 2) == 0);
+        CHECK(ogs5_msgflag_parse(buf, n - 1, out, 3, &count) ==
+              OGS2_ERR_TRUNCATED);
+        buf[0] = 'X';
+        CHECK(ogs5_msgflag_parse(buf, n, out, 3, &count) == OGS2_ERR_FORMAT);
+    }
+
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
         FILE *f = fopen(argv[1], "rb");
         uint8_t *data;

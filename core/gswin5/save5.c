@@ -247,3 +247,136 @@ ogs2_err ogs5_sysflag_build(const uint8_t header[0x40],
     *out_size = SYSFLAG_HDR + payload_len;
     return OGS2_OK;
 }
+
+/* SysEnv.dat / SysMsgFlag.dat（无压缩，格式见 ogs_gswin5.h）。 */
+void ogs5_sysenv_defaults(ogs5_sysenv *env)
+{
+    /* FUN_0040d1bd 默认配置（索引=(偏移-0xdc)/4，未列=0） */
+    static const int32_t def[OGS5_SYSENV_CONFIG] = {
+        1, 1, 1, 0, 1, 2, 2, 18, 168, 1,   /* 0..9 */
+        0, 1, 0, 60, 0, 0, 1, 1, 0, 0,     /* 10..19 */
+        0, 1, 1, 1, 1, 1, 0, 0, 0, -21,    /* 20..29 */
+        0, -7, 0, 1, 1, 3, 0, -1, -1, 1,   /* 30..39 */
+        0, 1, 1, 0, 0, 0, 0                 /* 40..46 */
+    };
+    if (!env)
+        return;
+    memset(env, 0, sizeof(*env));
+    memcpy(env->header, "LILITH SysData", 15);
+    wr32(env->header + 0x20, OGS5_SYSENV_CONFIG);
+    wr32(env->header + 0x24, OGS5_SYSENV_FONTS);
+    memcpy(env->config, def, sizeof(def));
+    /* 字体名默认 5 个（FUN_0040dedf）字符串不在伪C，清零待壳层填 */
+}
+
+ogs2_err ogs5_sysenv_parse(const uint8_t *data, size_t size,
+                           ogs5_sysenv *env, int *defaulted)
+{
+    int i;
+    if (!env)
+        return OGS2_ERR_INVAL;
+    ogs5_sysenv_defaults(env);
+    if (defaulted)
+        *defaulted = 1;
+    if (!data || size < 0x40 ||
+        ogs2_rd32(data + 0x20) != OGS5_SYSENV_CONFIG)
+        return OGS2_OK; /* 原版：项数不符用默认，不报错 */
+    if (size < OGS5_SYSENV_SIZE)
+        return OGS2_ERR_TRUNCATED;
+    memcpy(env->header, data, 0x40);
+    for (i = 0; i < OGS5_SYSENV_CONFIG; i++)
+        env->config[i] = (int32_t)ogs2_rd32(data + 0x40 + i * 4);
+    memcpy(env->fonts, data + 0x40 + OGS5_SYSENV_CONFIG * 4,
+           OGS5_SYSENV_FONTS);
+    if (defaulted)
+        *defaulted = 0;
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_sysenv_build(const ogs5_sysenv *env, uint8_t *out,
+                           size_t cap, size_t *out_size)
+{
+    int i;
+    if (!env || !out_size)
+        return OGS2_ERR_INVAL;
+    *out_size = OGS5_SYSENV_SIZE;
+    if (!out || cap < OGS5_SYSENV_SIZE)
+        return OGS2_ERR_RANGE;
+    memcpy(out, env->header, 0x40);
+    memset(out, 0, 32);
+    memcpy(out, "LILITH SysData", 15);
+    wr32(out + 0x20, OGS5_SYSENV_CONFIG);
+    wr32(out + 0x24, OGS5_SYSENV_FONTS);
+    for (i = 0; i < OGS5_SYSENV_CONFIG; i++)
+        wr32(out + 0x40 + i * 4, (uint32_t)env->config[i]);
+    memcpy(out + 0x40 + OGS5_SYSENV_CONFIG * 4, env->fonts,
+           OGS5_SYSENV_FONTS);
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_msgflag_parse(const uint8_t *data, size_t size,
+                            ogs5_msgflag_entry *entries, uint32_t cap,
+                            uint32_t *out_count)
+{
+    uint32_t count, i;
+    size_t off, bits_off;
+    if (!data || !out_count || (cap && !entries))
+        return OGS2_ERR_INVAL;
+    if (size < 0x18)
+        return OGS2_ERR_TRUNCATED;
+    if (memcmp(data, "MsgReadFlag", 11) != 0)
+        return OGS2_ERR_FORMAT;
+    count = ogs2_rd32(data + 0x10);
+    if (count > cap)
+        return OGS2_ERR_RANGE;
+    off = 0x18;
+    if (size < off + (size_t)count * 36)
+        return OGS2_ERR_TRUNCATED;
+    bits_off = off + (size_t)count * 36;
+    for (i = 0; i < count; i++) {
+        const uint8_t *rec = data + off + (size_t)i * 36;
+        memcpy(entries[i].name, rec, 32);
+        entries[i].name[32] = 0;
+        entries[i].bits_len = ogs2_rd32(rec + 32);
+        if (bits_off + entries[i].bits_len > size)
+            return OGS2_ERR_TRUNCATED;
+        entries[i].bits = data + bits_off;
+        bits_off += entries[i].bits_len;
+    }
+    *out_count = count;
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_msgflag_build(const ogs5_msgflag_entry *entries,
+                            uint32_t count, uint8_t *out, size_t cap,
+                            size_t *out_size)
+{
+    uint32_t i;
+    size_t need = 0x18 + (size_t)count * 36, off;
+    if (!out_size || (count && !entries))
+        return OGS2_ERR_INVAL;
+    for (i = 0; i < count; i++)
+        need += entries[i].bits_len;
+    *out_size = need;
+    if (!out || cap < need)
+        return OGS2_ERR_RANGE;
+    memset(out, 0, need);
+    memcpy(out, "MsgReadFlag", 11);
+    wr32(out + 0x10, count);
+    off = 0x18 + (size_t)count * 36;
+    for (i = 0; i < count; i++) {
+        uint8_t *rec = out + 0x18 + (size_t)i * 36;
+        size_t nl = strlen(entries[i].name);
+        if (nl > 32)
+            nl = 32;
+        memcpy(rec, entries[i].name, nl);
+        wr32(rec + 32, entries[i].bits_len);
+        if (entries[i].bits_len) {
+            if (!entries[i].bits)
+                return OGS2_ERR_INVAL;
+            memcpy(out + off, entries[i].bits, entries[i].bits_len);
+            off += entries[i].bits_len;
+        }
+    }
+    return OGS2_OK;
+}

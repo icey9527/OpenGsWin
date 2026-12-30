@@ -1130,7 +1130,11 @@ int main(int argc, char **argv)
             }
             switch (ev.type) {
             case SDL_QUIT:
-                running = 0;
+                /* 原版 WM_CLOSE 先开退出确认框，已在框内再关才直退 */
+                if (ogs2_engine_confirm_active(sh.eng) == 2 ||
+                    !ogs2_engine_command(sh.eng, 11))
+                    running = 0;
+                sh.force_draw = 1;
                 break;
             case SDL_KEYDOWN:
                 if (ev.key.repeat)
@@ -1269,6 +1273,8 @@ int main(int argc, char **argv)
 
         if (sh.started && !sh.menu_open)
             ogs2_engine_update(sh.eng, dt);
+        if (ogs2_engine_exit_requested(sh.eng))
+            running = 0; /* 退出确认选是 */
 
         {
             const ogs2_fb *fb = ogs2_engine_frame(sh.eng);

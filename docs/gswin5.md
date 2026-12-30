@@ -47,6 +47,11 @@ data%03d.sav 头 0x40+段数*4+0x1C0（magic/段数/key/原始长/
 10080、图层 808120、kind4 变量 40000、kind0x40 字符串
 256000、150532、调用栈（可变）、2176。SysFlag.dat 头 0x40
 同式加密压缩；SysEnv.dat/SysMsgFlag.dat 无压缩。
+2026-12-31：SysEnv（47 配置+0x4000 字体表，总长 16636，项数
+不符用默认）与 SysMsgFlag（记录尾随 u32 确证为 bitset 字节长）
+解析/构建已实现（ogs5_sysenv_*/ogs5_msgflag_*，见
+docs/ui-menu-save-audit.md）；字体名默认 5 个字符串不在伪C，
+清零待壳层填，未硬编码样本值。
 真实 PC 档验证：8 个 data*.sav + SysFlag.dat 解密解压恰好
 消费全部载荷、输出恰为原始大小，同 key 重压回写与原文件
 逐字节一致。

@@ -39,7 +39,7 @@ BOOK_SEL SYSG610/600 与 chip/源矩形表、MSG 颜色
   序列不同未确证）；光晕面 alpha 平面置 255（色表已含缩放，
   原版 mode2 是否再乘 alpha 未确证）；书3 背景恢复源差异
   （FUN_0041eb30 用 SYSG610）因全帧重合成不适用，未做。
-  选中后 stage2 画面（FUN_0041e2e0 状态2）未做。
+  FUN_0041e2e0 状态2 伪C从未置位，判不可达/dead，未做且不应做。
 - EFFECT 交叉/掩膜阈值（软边64）/淡入黑白/淡出/压暗/震动。
 
 未实现/近似（逐项）：
@@ -68,3 +68,9 @@ BOOK_SEL SYSG610/600 与 chip/源矩形表、MSG 颜色
 - EFFECT 26/30/31/68/85/86 像素模式近似；ANIM 阻塞/alpha/黑填
   已按 exe 实现，模糊半径与 type10 视觉未做（alpha 近似）。
 - MOVIE(186) BG 平移、THUMB(245) 缩略图已实现；选择肢按 0x45FB40 坐标表 x170、SYSG002 底图/SYSG003 光晕呼吸、命中内缩、选中 sse001。
+
+- SYSG500 回标题/退出确认、系统画面互切、存档 BTN_EN gate、
+  backlog 快照背景修正：见 docs/ui-menu-save-audit.md（2026-12-31）。
+  顶部菜单条本体未做（dst rect 表不在伪C，折叠菜单替代）；
+  回标题 SYSG900 转场未做，reset+TITLE 近似；缺 SYSG500 立即
+  执行为移植降级（原版载图失败不进入）。

@@ -762,7 +762,7 @@ static void test_ghidra(void)
         size_t lbg, latlas, lstrip;
         uint8_t *pak;
         size_t lpak;
-        pak_entry_in entries[13];
+        pak_entry_in entries[14];
 
         /* MENU flags=0x10000000（矩形命中，TITLE 恒带）：chip 必须可见 */
         memset(bodies, 0, sizeof(bodies));
@@ -795,6 +795,7 @@ static void test_ghidra(void)
         for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
 
         n = 0;
+        ops[n] = 83; tb_arg_int(&bodies[n], 1); n++; /* BTN_EN 1 */
         ops[n] = 103; tb32(&bodies[n], 5); tb32(&bodies[n], 0xFFFFFFFFu); n++;
         ops[n] = 2; n++;
         scw_hello = make_scw(ops, bodies, n, strs, 9, &lh);
@@ -830,7 +831,8 @@ static void test_ghidra(void)
         entries[10] = (pak_entry_in){"SYSG103", strip, lstrip};
         entries[11] = (pak_entry_in){"SYSG301", atlas, latlas};
         entries[12] = (pak_entry_in){"SYSG300", bg, lbg};
-        pak = make_pak(entries, 13, &lpak);
+        entries[13] = (pak_entry_in){"SYSG500", atlas, latlas};
+        pak = make_pak(entries, 14, &lpak);
 
         /* 菜单 chip 可见（抑制位修复主回归） */
         {
@@ -875,6 +877,51 @@ static void test_ghidra(void)
             CHECK(st->auto_speed_level == 3);
             CHECK(st->text_speed_level == 3);
             CHECK(st->text_speed == 60);          /* tick 表派生 */
+            ogs2_engine_free(e);
+        }
+        /* SYSG500 回标题/退出确认 + 系统画面间切换 + 存档 BTN_EN gate */
+        {
+            ogs2_engine *e = ogs2_engine_new();
+            const ogs2_fb *fb;
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "GMSG") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            CHECK(ogs2_engine_command(e, 1) == 0); /* BTN_EN 未置 */
+            ogs2_engine_free(e);
+            e = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "GHELLO") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            CHECK(ogs2_engine_command(e, 4) == 1);
+            CHECK(ogs2_engine_confirm_active(e) == 1);
+            CHECK(ogs2_engine_command(e, 4) == 0);
+            fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 220, 170) == ogs2_rgb565(255, 0, 255));
+            ogs2_engine_tap(e, 100, 100);
+            CHECK(ogs2_engine_confirm_active(e) == 1);
+            ogs2_engine_cancel(e, 400, 300);
+            CHECK(ogs2_engine_confirm_active(e) == 0);
+            CHECK(ogs2_engine_command(e, 3) == 1);
+            CHECK(ogs2_engine_title_active(e) == 2);
+            CHECK(ogs2_engine_command(e, 3) == 0);
+            CHECK(ogs2_engine_command(e, 4) == 1);
+            ogs2_engine_tap(e, 453, 303); /* 否：底层设置保留 */
+            CHECK(ogs2_engine_confirm_active(e) == 0);
+            CHECK(ogs2_engine_title_active(e) == 2);
+            CHECK(ogs2_engine_command(e, 2) == 1);
+            CHECK(ogs2_engine_title_active(e) == 1);
+            CHECK(ogs2_engine_command(e, 2) == 0);
+            CHECK(ogs2_engine_command(e, 1) == 1);
+            CHECK(ogs2_engine_command(e, 1) == 0);
+            CHECK(ogs2_engine_command(e, 11) == 1);
+            CHECK(ogs2_engine_confirm_active(e) == 2);
+            ogs2_engine_tap(e, 453, 303);
+            CHECK(ogs2_engine_confirm_active(e) == 0);
+            CHECK(!ogs2_engine_exit_requested(e));
+            CHECK(ogs2_engine_command(e, 11) == 1);
+            ogs2_engine_tap(e, 346, 303); /* 是 */
+            CHECK(ogs2_engine_exit_requested(e));
+            CHECK(ogs2_engine_done(e));
             ogs2_engine_free(e);
         }
         /* TITLE_A 空槽存档直存不确认；有档槽先确认 */
@@ -1814,6 +1861,9 @@ static void test_backlog_read(void)
         {
             const ogs2_fb *fb = ogs2_engine_frame(e);
             CHECK(px_at(fb, 767, 85) == ogs2_rgb565(0, 255, 0));
+            /* 原版 backlog：SYSG012 整图 (685,40)，背景不压深蓝 */
+            CHECK(px_at(fb, 700, 50) == ogs2_rgb565(0, 255, 0));
+            CHECK(px_at(fb, 100, 100) != ogs2_rgb565(16, 24, 64));
         }
         /* 右键取消退出 */
         ogs2_engine_cancel(e, 400, 300);

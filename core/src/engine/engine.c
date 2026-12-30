@@ -18,6 +18,7 @@
 #define SYSG_TITLE_A_STRIP "SYSG103"
 #define SYSG_TITLE_B "SYSG300"    /* TITLE_B 设置背景（301 图集） */
 #define SYSG_TITLE_B_ATLAS "SYSG301"
+#define SYSG_CONFIRM "SYSG500" /* 回标题/退出确认框（状态 0xe2/0xe3） */
 #define SYSG_BOOK_BG "SYSG610"    /* BOOK_SEL 背景 */
 #define SYSG_BOOK_ATLAS "SYSG600" /* BOOK_SEL 图集；chip 矩形表 0x460350 见 book_rects */
 #define SYSG_BACKLOG "SYSG012"    /* backlog 图集：滚动条/箭头（伪C 0x4018xx 装载，
@@ -154,7 +155,12 @@ struct ogs2_engine {
     int has_book_glow;
     struct { int alpha, delay, state, x, y, vy, draw_alpha; }
         book_part[6][16];   /* 每书16粒子，x/y/vy 为 16.16 定点 */
-    int waiting_title;      /* 1=TITLE_A 2=TITLE_B */
+    int waiting_title;      /* 1=TITLE_A 2=TITLE_B（确认框叠在其上） */
+    int confirm_kind;       /* SYSG500 确认框：0 无 1 回标题(0xe2) 2 退出(0xe3) */
+    int confirm_hover;      /* 0 是 1 否，-1 无 */
+    ogs2_image confirm_img; /* SYSG500 */
+    int has_confirm_img;
+    int exit_requested;     /* 退出确认是：壳层据此结束（原版 WM_CLOSE） */
     int title_page;         /* TITLE_A 页 0..4，config 持久化（System 尾部） */
     ogs2_settings title_staged; /* TITLE_B 暂存设置，确认才应用 */
     int title_staged_valid;
@@ -361,6 +367,10 @@ static void engine_reset_run(ogs2_engine *eng);
 static void book_step(ogs2_engine *eng);
 static void book_glow_gen(ogs2_engine *eng);
 static void sysg400_step(ogs2_engine *eng);
+static int open_confirm(ogs2_engine *eng, int kind);
+static void confirm_tap(ogs2_engine *eng, int x, int y);
+static void draw_confirm(ogs2_engine *eng);
+static int in_rect(int x, int y, int rx, int ry, int rw, int rh);
 static void set_status(ogs2_engine *eng, const char *s)
 {
     snprintf(eng->status, sizeof(eng->status), "%s", s);
@@ -640,6 +650,7 @@ static void clear_blocking(ogs2_engine *eng)
 {
     eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
     eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
+    eng->confirm_kind = 0; eng->confirm_hover = -1;
     eng->waiting_se = 0;
     eng->title_save_mode = 0;
     eng->title_confirm_slot = -1;
@@ -734,6 +745,7 @@ ogs2_engine *ogs2_engine_new(void)
     eng->choice_hover = -1;
     eng->book_hover = -1;
     eng->title_confirm_slot = -1;
+    eng->confirm_hover = -1;
     eng->title_hover = -1;
     eng->slider_drag = -1;
     eng->overlay_alpha = 255;
@@ -793,6 +805,7 @@ void ogs2_engine_free(ogs2_engine *eng)
     for (i = 0; i < eng->read_table_count; i++)
         free(eng->read_tables[i].bits);
     free(eng->read_tables);
+    ogs2_image_free(&eng->confirm_img);
     ogs2_image_free(&eng->title_atlas);
     ogs2_image_free(&eng->title_strip);
     ogs2_image_free(&eng->win_img);
@@ -1003,6 +1016,7 @@ static void engine_reset_run(ogs2_engine *eng)
     eng->waiting_menu = eng->menu_visible = eng->waiting_book = 0;
     eng->book_retained = 0; eng->book_fade_until = 0; eng->book_hover = -1;
     eng->waiting_title = eng->title_save_mode = 0;
+    eng->confirm_kind = 0; eng->confirm_hover = -1;
     eng->title_save_stay_until = 0;
     eng->waiting_pause = eng->waiting_se = 0;
     eng->backlog_active = eng->window_hidden = eng->window_visible = 0;
@@ -1625,6 +1639,78 @@ static void apply_title_b(ogs2_engine *eng)
                             strlen(eng->se_name), 0, 0, 0, 0);
     }
     eng->title_staged_valid = 0;
+}
+/* SYSG500 确认框（伪C FUN_00419c70 回标题 0xe2 / FUN_0041a240 退出
+   0xe3，绘制 FUN_0041a010/41a5e0，更新 FUN_00419f20/41a4f0）：
+   面板 dst(216,160) src(0,0,368,196)；文字条回标题 src(0,250,228,27)
+   dst(289,214)、退出 src(0,277,248,26) dst(281,214)；是/否按钮
+   dst(316,290,60x27)/(418,290,70x27)，源 x=0/72、y=306 普通/330 悬停
+   （与 TITLE_A 确认框同矩形，SYSG102 内嵌同图 x+600）。
+   是：回标题 SSE001 后回 TITLE（原版 FUN_0040f530 SYSG900 转场，
+   此处 reset+TITLE 近似，见 docs/ui-menu-save-audit.md）；退出无 SE，
+   置 exit_requested+done 由壳层结束（原版 vtable 0x40e/WM_CLOSE）。
+   否/右键：SSE002 关框，底层系统画面保留（原版 FUN_00417760 返回
+   上一画面）。框外左键无动作。返回 1 已开、0 已在该框、-1 缺图
+   （原版载图失败不进入；移植降级由调用方立即执行，触屏不卡死）。 */
+static int open_confirm(ogs2_engine *eng, int kind)
+{
+    if (eng->confirm_kind == kind)
+        return 0;
+    eng->has_confirm_img = load_image(eng, &eng->confirm_img,
+        (const uint8_t *)SYSG_CONFIRM, 7, NULL);
+    if (!eng->has_confirm_img)
+        return -1;
+    eng->confirm_kind = kind;
+    eng->confirm_hover = -1;
+    eng->frame_dirty = 1;
+    return 1;
+}
+static void confirm_tap(ogs2_engine *eng, int x, int y)
+{
+    if (in_rect(x, y, 418, 290, 70, 27)) { /* 否 */
+        play_ui_se(eng, "SSE002");
+        eng->confirm_kind = 0;
+        eng->confirm_hover = -1;
+        return;
+    }
+    if (!in_rect(x, y, 316, 290, 60, 27))
+        return; /* 框外无动作 */
+    if (eng->confirm_kind == 1) { /* 是：回标题 */
+        play_ui_se(eng, "SSE001");
+        eng->confirm_kind = 0;
+        eng->confirm_hover = -1;
+        eng->waiting_title = 0;
+        eng->title_save_mode = 0;
+        eng->title_staged_valid = 0;
+        engine_reset_run(eng);
+        if (ogs2_vm_start(eng->vm, "TITLE") == OGS2_OK)
+            snprintf(eng->prev_script, sizeof(eng->prev_script), "TITLE");
+    } else { /* 是：退出 */
+        eng->confirm_kind = 0;
+        eng->confirm_hover = -1;
+        eng->exit_requested = 1;
+        ogs2_audio_stop_all(eng->audio);
+        eng->done = 1;
+        set_status(eng, "ended");
+    }
+    eng->frame_dirty = 1;
+}
+static void draw_confirm(ogs2_engine *eng)
+{
+    if (!eng->confirm_kind || !eng->has_confirm_img)
+        return;
+    blit_rect_trans(&eng->fb, &eng->confirm_img, 216, 160,
+                      0, 0, 368, 196);
+    if (eng->confirm_kind == 1)
+        blit_rect_trans(&eng->fb, &eng->confirm_img, 289, 214,
+                          0, 250, 228, 27);
+    else
+        blit_rect_trans(&eng->fb, &eng->confirm_img, 281, 214,
+                          0, 277, 248, 26);
+    blit_rect_trans(&eng->fb, &eng->confirm_img, 316, 290,
+                      0, eng->confirm_hover == 0 ? 330 : 306, 60, 27);
+    blit_rect_trans(&eng->fb, &eng->confirm_img, 418, 290,
+                      72, eng->confirm_hover == 1 ? 330 : 306, 70, 27);
 }
 static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
@@ -2385,7 +2471,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
         return;
     }
-    if (eng->waiting_title || eng->backlog_active)
+    if (eng->waiting_title || eng->confirm_kind || eng->backlog_active)
         return;
     if (eng->movie_active) {
         int distx = eng->movie_x1 - eng->movie_x0;
@@ -3702,6 +3788,7 @@ if (!eng || eng->done)
 return;
 eng->frame_dirty = 1;
 eng->onkey_idle_ms = eng->elapsed_ms;
+if (eng->confirm_kind) { confirm_tap(eng, x, y); return; }
 /* ONKEY kind0 只由 confirm 触发，提到全部 overlay 之前，
    触发清全部阻塞态 */
 if (eng->onkey_active && eng->onkey_kind == 0) {
@@ -3884,6 +3971,12 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
     (void)x; (void)y;
     if (!eng || eng->done) return;
     eng->frame_dirty = 1;
+    if (eng->confirm_kind) { /* 右键=否（原版 bit1） */
+        play_ui_se(eng, "SSE002");
+        eng->confirm_kind = 0;
+        eng->confirm_hover = -1;
+        return;
+    }
     if (eng->sysg400_active) {
         if (eng->effect_type < 0)
             sysg400_close(eng); /* 右键退出 + SSE002 + effect18 */
@@ -3932,7 +4025,7 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
     (void)x; (void)y;
     if (!eng || eng->done || dir == 0) return;
     eng->frame_dirty = 1;
-    if (eng->waiting_title || eng->sysg400_active)
+    if (eng->waiting_title || eng->confirm_kind || eng->sysg400_active)
         return; /* 系统画面冻结 */
     if (eng->backlog_active) {
         backlog_scroll(eng, dir); /* 最新处滚轮下不退出 */
@@ -3988,8 +4081,8 @@ static int command_blocked(ogs2_engine *eng)
 {
     int32_t g70 = 1;
     if (eng->done || eng->effect_type >= 0 || eng->waiting_choice ||
-        eng->waiting_book || eng->waiting_title || eng->sysg400_active ||
-        eng->backlog_active)
+        eng->waiting_book || eng->waiting_title || eng->confirm_kind ||
+        eng->sysg400_active || eng->backlog_active)
         return 1;
     ogs2_vm_get_var(eng->vm, 8, 70, &g70);
     if (g70 == 0 && strcmp(ogs2_vm_script_name(eng->vm), "TITLE") == 0 &&
@@ -4022,15 +4115,18 @@ int ogs2_engine_toggle_skip(ogs2_engine *eng)
     return 1;
 }
 void ogs2_engine_set_ctrl_skip(ogs2_engine *eng,int on){ if(eng) eng->ctrl_skip=on; }
-/* 折叠菜单命令：1存档 2读档 3设置 4回标题 5回想 6隐藏 7重播logo 8自动 9快进。
-   返回 0=被挡（壳层不关面板）。 */
+/* 折叠菜单命令：1存档 2读档 3设置 4回标题确认 5回想 6隐藏 7重播logo
+   8自动 9快进 10鉴赏 11退出确认。返回 0=被挡（壳层不关面板）。
+   原版顶部菜单五项（FUN_0040dc10/40e000：存/读/设置/回标题/退出）
+   在系统画面间可直接切换，谓词 FUN_0040fea0/fec0/e1b0/df90：
+   存档需 BTN_EN(83) 允许且不在存档画面、读档不在读档画面、
+   设置不在设置画面、回标题/退出不在各自确认框。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd)
 {
     if (!eng)
         return 0;
-    if (cmd == 4 || cmd == 7) {
-        if (cmd == 7)
-            ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 只清 G70，不清 G100 等 */
+    if (cmd == 7) { /* 重播 logo：壳层功能，原版无此命令，保持立即 */
+        ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 只清 G70，不清 G100 等 */
         engine_reset_run(eng);
         if (ogs2_vm_start(eng->vm, "TITLE") != OGS2_OK)
             return 0;
@@ -4043,13 +4139,48 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
             sysg400_close(eng);
         return 1;
     }
+    if ((cmd >= 1 && cmd <= 4) || cmd == 11) {
+        int kind = cmd == 4 ? 1 : cmd == 11 ? 2 : 0;
+        int ok;
+        /* 系统画面/确认框内可切换；其余阻塞态同 command_blocked */
+        if (eng->done || eng->effect_type >= 0 || eng->waiting_choice ||
+            eng->waiting_book || eng->sysg400_active || eng->backlog_active)
+            return 0;
+        if (!eng->waiting_title && !eng->confirm_kind &&
+            command_blocked(eng))
+            return 0; /* logo 中等 */
+        if (cmd == 1 && ((eng->waiting_title == 1 && eng->title_save_mode) ||
+                         !eng->btn_enabled))
+            return 0; /* FUN_0040fea0 */
+        if (cmd == 2 && eng->waiting_title == 1 && !eng->title_save_mode)
+            return 0; /* FUN_0040fec0 */
+        if (cmd == 3 && eng->waiting_title == 2)
+            return 0; /* FUN_0040e1b0 */
+        if (kind) {
+            ok = open_confirm(eng, kind);
+            if (ok > 0)
+                return 1;
+            if (ok == 0)
+                return 0; /* 已在该确认框 */
+            /* 缺 SYSG500 降级立即执行（原版载图失败不进入） */
+            eng->confirm_kind = kind;
+            confirm_tap(eng, 346, 303); /* 是按钮中心 */
+            return 1;
+        }
+        ok = cmd == 1 ? open_title_a(eng, 1)
+             : cmd == 2 ? open_title_a(eng, 0)
+                        : open_title_b(eng);
+        if (ok) {
+            eng->confirm_kind = 0;
+            eng->confirm_hover = -1;
+            eng->frame_dirty = 1;
+        }
+        return ok;
+    }
     if (command_blocked(eng))
         return 0;
     eng->frame_dirty = 1;
     switch (cmd) {
-    case 1: return open_title_a(eng, 1);
-    case 2: return open_title_a(eng, 0);
-    case 3: return open_title_b(eng);
     case 5:
         if (!eng->waiting_menu)
             return backlog_open(eng);
@@ -4776,12 +4907,12 @@ alpha);
 }
 if (eng->backlog_active) {
 /* backlog 呈现（伪C FUN_0040d1d0/d4b0/d7d0/cd70/d010/d090）：
-   深蓝底（原版为画面快照+SYSG012 面板，面板整图位置未确证，
-   缺图/未确证保留深蓝底）；条目 x=150/210、y=64+104i、3 条，
-   上旧下新，悬停色 0xffff6262、常色白；SYSG012 按原版图名
-   加载，滚动条拇指/上下箭头源矩形逐伪C。 */
+   原版不压暗/不换底：当前画面快照上直接画条目（d740 恢复条目
+   矩形快照后 d7d0 画字），SYSG012 整图贴 dst(685,40)（d1d0，
+   右侧滚动条面板，源矩形右下在伪C 未确证，按整图贴），其上
+   滚动条拇指/上下箭头源矩形逐伪C。条目 x=150/210、y=64+104i、
+   3 条上旧下新，悬停色 0xffff6262、常色白。 */
 int shown, x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
-ogs2_fb_fill_rect(&eng->fb, 40, 40, 720, 520, ogs2_rgb565(10,10,30));
 if (eng->backlog_img_state == 0) {
 ogs2_pak_entry entry;
 eng->backlog_img_state = 2;
@@ -4789,6 +4920,8 @@ if (find_entry(eng, OGS2_PAK_GRP, SYSG_BACKLOG, &entry) == OGS2_OK &&
 ogs2_grp_decode(entry.data, entry.size, &eng->backlog_img) == OGS2_OK)
 eng->backlog_img_state = 1;
 }
+if (eng->backlog_img_state == 1)
+blit_trans(&eng->fb, &eng->backlog_img, 685, 40);
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
 uint16_t col;
@@ -4818,6 +4951,8 @@ blit_rect_trans(&eng->fb, &eng->backlog_img, 758, ty,
 }
 }
 }
+if (eng->confirm_kind)
+draw_confirm(eng);
 if (eng->effect_type >= 0) {
 int cur = eng->effect_progress;
 int ty = eng->effect_type;
@@ -5159,6 +5294,14 @@ int ogs2_engine_title_active(const ogs2_engine *eng)
 {
     return eng ? eng->waiting_title : 0;
 }
+int ogs2_engine_confirm_active(const ogs2_engine *eng)
+{
+    return eng ? eng->confirm_kind : 0;
+}
+int ogs2_engine_exit_requested(const ogs2_engine *eng)
+{
+    return eng ? eng->exit_requested : 0;
+}
 
 /* ---------- 存读档信息解析 + 旧自定格式迁移读取 ----------
    新写走原版格式（文件末尾 orig_*）；OGS2ENG1/2/3 只读。 */
@@ -5355,6 +5498,7 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     eng->flicker_active = 0; eng->flicker_mode = 0;
     eng->effect_hold = 0; eng->backlog_active = 0; eng->window_hidden = 0;
     eng->title_save_mode = 0; eng->title_confirm_slot = -1;
+    eng->confirm_kind = 0; eng->confirm_hover = -1;
     eng->title_save_stay_until = 0;
     set_status(eng, "running");
     if (version >= 2) {
@@ -5583,6 +5727,15 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
     else if (eng->slider_drag >= 0 && eng->waiting_title == 2)
         title_slider_set(eng, eng->slider_drag, x);
     eng->onkey_idle_ms = eng->elapsed_ms;
+    if (eng->confirm_kind) {
+        int hov = in_rect(x, y, 316, 290, 60, 27) ? 0
+                : in_rect(x, y, 418, 290, 70, 27) ? 1 : -1;
+        if (hov != eng->confirm_hover) {
+            eng->confirm_hover = hov;
+            eng->frame_dirty = 1;
+        }
+        return;
+    }
     if (eng->backlog_active) {
         int x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
         if (x < 0 || y < 0) {

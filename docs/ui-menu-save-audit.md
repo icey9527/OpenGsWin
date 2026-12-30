@@ -1,0 +1,126 @@
+# 菜单/存档/设置/BOOK/backlog/选择肢/UI 全函数对账（2026-12-31）
+
+伪 C：GsWin2 `OpenGsWin2-re/decomp.c`（1450 函数）、GsWin5
+`OpenGsWin5-re/decomp.c`（1824 函数）。本轮只改 UI/菜单/存档范围；
+未真机验证，合成测试绿不等于真机完成。游戏数据未提交。
+
+## GsWin2
+
+### 系统画面状态机与顶部菜单
+
+- 确证：`this+4` 0=游戏/1=系统画面；`this+0xe44` 状态
+  0xdf 存档、0xe0 读档、0xe1 设置、0xe2 回标题确认、0xe3 退出确认、
+  0xe8 恢复转场、0xef 转场中。分发 FUN_00417820，顶部菜单更新
+  FUN_0040dc10，命令入口 FUN_0040e000。
+- 确证：顶部菜单五项 存档/读档/设置/回标题/退出；打开 FUN_0040d9d0
+  （TITLE 脚本中不开，顶部条 800x28，图 SYSG006），关闭 FUN_0040dab0。
+  系统画面间可经顶部菜单直接切换——旧移植 `waiting_title` 全挡是差距，
+  本轮已改：command 1/2/3/4/11 可互切。
+- 确证谓词：存档 FUN_0040fea0（已在存档画面挡，否则 `this+0x14`）；
+  `this+0x14` 由 opcode 83 BTN_EN 的 FUN_0040fa80 设置，同时 gate
+  窗口按钮 4/6。本轮 command 1 已加 BTN_EN gate。读档 FUN_0040fec0、
+  设置 FUN_0040e1b0、回标题/退出 FUN_0040df90 case 3/4 均为
+  “不在自身画面才允许”，本轮已按此实现。
+- 未做：顶部菜单条本体。hover 源 y=56..84、按下源 x 公式可读，但
+  dst rect 表 DAT_0045f7b0 数值不在伪 C；现有折叠菜单为触屏替代。
+- SYSG700M：FUN_00401580 装载，除析构外未见使用，判 dead/残留，不画。
+
+### SYSG500 回标题/退出确认（本轮新增）
+
+- 确证：进入 FUN_00419c70（回标题，0xe2）/FUN_0041a240（退出，0xe3），
+  图 SYSG500，载图失败原版不进入并报错。绘制 FUN_0041a010/41a5e0：
+  面板 dst (216,160) src (0,0,368,196)；回标题文字条 src
+  (0,250,228,27) dst (289,214)；退出文字条 src (0,277,248,26)
+  dst (281,214)；是 dst (316,290,60x27) src x=0，否 dst
+  (418,290,70x27) src x=72，按钮 src y=306 普通/330 悬停。
+  与 TITLE_A 确认框同矩形（SYSG102 内嵌同图，src x+600）。
+- 确证更新：回标题 FUN_00419f20 是=SSE001+FUN_0040f530，否/右键=
+  SSE002+FUN_00417760 返回上一系统画面；退出 FUN_0041a4f0 是无 SE
+  直接退出，否/右键同上；框外左键无动作。本轮已实现（含悬停态、
+  确认框冻结 update/wheel、否保留底层系统画面）。
+- WM_CLOSE：FUN_00425c50 先开退出确认，已在退出确认再关直接退出。
+  Linux 壳 SDL_QUIT 已按此接；command 11 为退出确认，iOS 折叠菜单
+  新增「退出游戏」。iOS 选是只进 done 状态，不程序化杀进程（未做，
+  平台不宜）。
+- 降级：缺 SYSG500 时移植立即执行（原版不进入）；为触屏不卡死，
+  与原版不同，标注于此。
+- 未做：回标题转场 FUN_0040f530 随机二选一图名（DAT_0045f82c/
+  45f824 内容不在伪 C）、装载 SYSG900、effect 0x17/0x15、状态 0x74。
+  现 reset+TITLE 为近似。
+
+### 存档/读档/设置（既有实现复核）
+
+- TITLE_A SYSG101/102/103、5 页×20 槽、确认框、System/data/MSRF
+  存档格式此前已对账（docs/ui-audit.md、backlog-read.md），本轮未改
+  格式；只补系统画面互切与存档 BTN_EN gate。
+- 未确证：设置画面切走再切回时 staged 设置是否保留（原版 config
+  对象暂存未确证）；现实现切回重置暂存。
+
+### backlog（本轮修正背景）
+
+- 确证：进入 FUN_0040d1d0、绘制 FUN_0040d4b0/d7d0、条目恢复
+  FUN_0040d740、退出 FUN_0040d430。原版不压暗、不换深蓝底：当前
+  画面快照上直接画条目，条目矩形先从快照恢复。旧移植深蓝矩形
+  (40,40,720,520) 已删。
+- 确证：SYSG012 整图贴 dst (685,40) 为右侧滚动条面板；源矩形右下
+  在伪 C 未确证，现整图贴，裁剪可能与原版有差，需真机/真实 GRP
+  尺寸验证（不提交游戏数据）。
+- 条目 x=150(EV)/210、y=64+104i、每页 3 条、悬停色 0xffff6262、
+  箭头 dst (759,77)/(759,352)、拇指 x=758、
+  y=316-page*204/(count-3)：此前已对，本轮回归覆盖。
+
+### BOOK / SYSG400 / 选择肢 / 窗口按钮
+
+- BOOK：FUN_0041e2e0 状态 2 在伪 C 从未被置位（只置 0/1），
+  判不可达/dead，未做且不应做（修正旧文档“stage2 未做”）。
+  说明条 alpha ±8/帧既有实现已对。
+- SYSG400 鉴赏、选择肢、窗口 6 按钮此前已对账实现
+  （docs/ui-audit.md），本轮未改；确认框/系统画面期间 command
+  仍被 book/sysg400/backlog/choice/effect 挡，与原版分发一致。
+
+## GsWin5
+
+### UI 形态
+
+- 确证：菜单/设置/鉴赏/存读主要脚本驱动，脚本名 SysTitle、
+  SysConfigMode、SysCGMode、SysLoadMode、SysSaveMode、choice 等；
+  opcode 含 MENU_*、SAVE_DRAW 0x28b、LOAD_UI 0x28c、CFG_UI 0x28d、
+  LOAD_RUN 0x28e、BGM_UI 0x292、SEL_*、CFG_*、TITLE_OPT。
+- 调度器 FUN_0041d1b5 为 jump-table 归一化 case，case 号不等于
+  opcode，不能简单提取对账；逐 opcode 接线属并行 backend/menu/vm
+  路，本轮不碰其范围。未做：渲染/音频/菜单事件接线、存档段与
+  VM 状态互转（见 docs/gswin5.md）。
+
+### SysEnv.dat（本轮新增代码）
+
+- 确证：读 FUN_0040cdd4、写 FUN_0040d2eb、默认 FUN_0040d1bd。
+  头 0x40：magic "LILITH SysData"、配置项数 47 @0x20、字体表长
+  0x4000 @0x24；47 个 i32 配置 0x40..0xFB；字体名表 128 槽×128B
+  0xFC..0x40FB；总长 16636。原版读时只查项数==47，不查 magic；
+  不符用默认不报错。`ogs5_sysenv_defaults/parse/build` 已实现，
+  默认 47 项按索引 (偏移-0xdc)/4 算出。
+- 未确证：字体名默认 5 个（FUN_0040dedf）字符串不在伪 C；样本槽0
+  GBK「黑体」、1-4 CP932「デフォルト１」-「デフォルト４」不硬编码，
+  代码清零待壳层填。
+
+### SysMsgFlag.dat（本轮新增代码，修正旧报告）
+
+- 确证：写 FUN_0041721f、读 FUN_00417444。头 0x18：char16
+  "MsgReadFlag" + u32 记录数 + u32 0；记录 {char32 脚本名,
+  u32 bitset 字节长}；其后各 bitset 拼接。旧报告“尾随 u32 含义
+  未定”修正为 bitset 字节长（样本全 0 = 尚无已读数据）。
+  `ogs5_msgflag_parse/build` 已实现并回归（多记录/空 bitset/
+  截断/坏 magic）。
+
+### data/SysFlag
+
+- data%03d.sav 与 SysFlag.dat 此前已实现并真实档逐字节验证
+  （docs/gswin5.md），本轮未改。
+
+## 回归
+
+- tests/engine_test.c：SYSG500 确认开/关/框外/右键、系统画面互切、
+  同画面挡、BTN_EN=0 存档挡、退出是 exit+done、backlog SYSG012
+  @(685,40) 且无深蓝底。
+- tests/gswin5_test.c：SysEnv 默认关键值/往返/项数不符默认/截断；
+  SysMsgFlag 多记录/bitset 拼接/空 bitset/截断/坏 magic。
