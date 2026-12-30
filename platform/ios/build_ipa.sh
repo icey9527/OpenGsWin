@@ -15,7 +15,7 @@ ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   -O2 -std=c99 -Wall -Wextra -Icore/include \
   core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c core/src/pak/inflate.c \
   core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \
-  core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c \
+  core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c core/common/backend.c core/gswin2/backend.c core/gswin5/backend.c \
   -fno-objc-arc -framework UIKit -framework Foundation \
   -framework CoreGraphics -framework QuartzCore \
   -framework AudioToolbox -framework AVFoundation \
