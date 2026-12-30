@@ -281,8 +281,8 @@ const char *ogs2_opcode_name(uint32_t opcode)
     case 158: return "SE_STOP";
     case 159: return "SE_WAIT";
     case 160: return "SE_PLAY";
-    case 169: return "BGM_FADE";
-    case 171: return "SE_FADE";
+    case 169: return "SE_VOL_FADE";
+    case 171: return "BGM_VOL_FADE";
     case 172: return "MENU_INIT";
     case 173: return "MENU_FREE";
     case 174: return "MENU_RUN";

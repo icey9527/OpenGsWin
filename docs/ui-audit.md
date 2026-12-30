@@ -39,4 +39,4 @@ BOOK_SEL SYSG610/600 与 chip/源矩形表、MSG 颜色
   按钮功能（存读/设置/自动等）未逆，不臆造。
 - EFFECT 26/30/31/68/85/86 像素模式近似；ANIM 阻塞/alpha/黑填
   已按 exe 实现，模糊半径与 type10 视觉未做（alpha 近似）。
-- MOVIE/THUMB：打桩。
+- MOVIE(186) BG 平移、THUMB(245) 缩略图已实现；选择肢按 0x45FB40 坐标表 x170、SYSG002 底图/SYSG003 光晕呼吸、命中内缩、选中 sse001。

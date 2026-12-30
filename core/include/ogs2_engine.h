@@ -51,6 +51,11 @@ void ogs2_engine_apply_volume(ogs2_engine *eng);
 ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                           size_t *out_size);
 ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size);
+/* System.sav 等价：G 变量全量 + 设置（原版 config+G，退出/存档时写）。 */
+ogs2_err ogs2_engine_system_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
+                                 size_t *out_size);
+ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
+                                 size_t size);
 /* TITLE_A 读档画面存档槽回调：slot 0..99（原版 5 页×20）。
    info 填存在/章节/日期（chapter<0 表示未知，不画章节条）；
    load 给出存档字节（回调返回后引擎不再引用，可释放）。 */
@@ -103,6 +108,8 @@ uint32_t ogs2_engine_choice_count(const ogs2_engine *eng);
 ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
                                  const uint8_t **ptr, size_t *len);
 /* 选择肢矩形（逻辑坐标），壳层画按钮/判定点选用同一布局。 */
+int ogs2_engine_choice_hover(const ogs2_engine *eng);
+void ogs2_engine_choice_move(ogs2_engine *eng, int dir);
 void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
                              int *x, int *y, int *w, int *h);
 /* 菜单/书本选择状态（壳层画按钮、测试验证用）。 */
@@ -122,6 +129,7 @@ int ogs2_engine_msg_text_x(const ogs2_engine *eng);
    chip 的 MENU_BTN 说明（flags 0x1000 时原版显示），无则 NULL。 */
 void ogs2_engine_hover(ogs2_engine *eng, int x, int y);
 const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len);
+void ogs2_engine_menu_desc_pos(const ogs2_engine *eng, int *x, int *y);
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);
 void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
                                 int *x, int *y, int *w, int *h);
@@ -136,6 +144,7 @@ int ogs2_engine_done(const ogs2_engine *eng);
 uint32_t ogs2_engine_image_fail_count(const ogs2_engine *eng);
 const char *ogs2_engine_image_fail_name(const ogs2_engine *eng);
 const char *ogs2_engine_status(const ogs2_engine *eng);
+void ogs2_engine_debug_state(const ogs2_engine *eng, char *buf, size_t cap);
 
 #ifdef __cplusplus
 }

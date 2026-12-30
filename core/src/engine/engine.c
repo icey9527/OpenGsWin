@@ -43,11 +43,12 @@ typedef struct script_slot {
 
 typedef struct chip {
     int x, y, w, h;
-    int src_x[3], src_y[3];
+    int src_x[10], src_y[10];
     int states;
     char label[64];
     const uint8_t *desc;
     size_t desc_len;
+    char desc_buf[256]; /* 读档恢复的说明文自有副本 */
 } chip;
 
 typedef struct sprite {
@@ -57,6 +58,7 @@ typedef struct sprite {
     int alpha;    /* ANIM 全局 alpha 0..255 */
     int dst_x, dst_y;
     int src_x, src_y;
+    char name[64];
 } sprite;
 
 struct ogs2_engine {
@@ -82,6 +84,8 @@ struct ogs2_engine {
     int overlay_alpha;    /* 首次覆盖（slot3 空）原版压暗 128，后续 255 */
     ogs2_image mask;      /* slot5 掩膜，不直接绘制 */
     int has_mask;
+    char mask_name[64];
+    char menu_atlas_name[64];
     sprite sprites[8];    /* SPRITE slot 0..7（原版越界照写，移植开 8） */
     ogs2_image menu_atlas;
     int has_menu_atlas;
@@ -142,7 +146,47 @@ struct ogs2_engine {
     int flicker_frame;
     char onkey_label[64];
     int onkey_active;
+    int onkey_kind;
+    int32_t onkey_arg;
+    /* 模式系统（原版 flags this+8：0x1 skip / 0x10 高速skip / auto） */
+    int skip_mode; /* 0 关 1 瞬显等点击 2 MSG不阻塞 */
+    int auto_mode;
+    int btn_enabled;
+    int msg_has_voice;
+    int32_t msg_auto_ms;
+    int32_t pause_ms; /* PAUSE auto 定时，-1 等点按 */
+    char bgm_name[64];
+    char se_name[64];
+    int desc_mode; /* MENU 说明文 mode0/1 坐标 */
     int waiting_se;
+    int waiting_se_chan;
+    int effect_opt2;
+    int pending_effect_type;
+    int pending_effect_flag;
+    int pending_overlay_alpha;
+    ogs2_image title_bg;
+    int has_title_bg;
+    ogs2_image book_atlas;
+    int has_book_atlas;
+    ogs2_image choice_bg;
+    int choice_bg_state;
+    ogs2_image choice_glow;
+    int choice_glow_state;
+    int choice_hover;
+    int choice_glow_alpha;
+    int choice_glow_dir;
+    int choice_progress;
+    int64_t onkey_start_ms;
+    int64_t onkey_idle_ms;
+    int movie_active;
+    int movie_x0, movie_y0, movie_dx, movie_dy, movie_x1, movie_y1;
+    int movie_click_skip;
+    int movie_t_ms;
+    struct { int x,y,w,h,sx,sy; } thumbs[64];
+    int thumb_count;
+    char deferred_bgm[2][64];
+    char deferred_se[5][64];
+    int deferred_se_loop[5];
     int done;
     int frame_dirty;          /* 画面状态变化才重合成，静止帧零成本 */
     uint32_t frame_gen;       /* 每合成一帧 +1，壳层据此跳过贴屏 */
@@ -272,6 +316,10 @@ void ogs2_engine_free(ogs2_engine *eng)
     ogs2_image_free(&eng->overlay);
     ogs2_image_free(&eng->mask);
     ogs2_image_free(&eng->menu_atlas);
+    ogs2_image_free(&eng->title_bg);
+    ogs2_image_free(&eng->book_atlas);
+    ogs2_image_free(&eng->choice_bg);
+    ogs2_image_free(&eng->choice_glow);
     ogs2_image_free(&eng->title_atlas);
     ogs2_image_free(&eng->title_strip);
     ogs2_image_free(&eng->win_img);
@@ -455,8 +503,9 @@ static void set_image(ogs2_engine *eng, ogs2_image *dst, int *has,
 }
 
 /* 按类别+名字找音频字节：CHS 包 > 同类包 > 散文件回调。 */
-static void play_audio(ogs2_engine *eng, ogs2_audio_kind kind,
-                       const uint8_t *name, size_t name_len, int loop)
+static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
+                            const uint8_t *name, size_t name_len, int loop,
+                            int vol_atten, int pan, int32_t loop_point)
 {
     char buf[64];
     ogs2_pak_entry entry;
@@ -467,26 +516,67 @@ static void play_audio(ogs2_engine *eng, ogs2_audio_kind kind,
         return;
     memcpy(buf, name, name_len);
     buf[name_len] = '\0';
+    if (kind == OGS2_AUDIO_BGM && chan >= 0 && chan < 2)
+        snprintf(eng->bgm_name, sizeof(eng->bgm_name), "%s", buf);
+    else if (kind == OGS2_AUDIO_SE)
+        snprintf(eng->se_name, sizeof(eng->se_name), "%s", buf);
+    /* skip 高速(0x10)：BGM/SE 只登记延迟补播，语音不播 */
+    if (eng->skip_mode == 2 && kind != OGS2_AUDIO_VOICE) {
+        if (kind == OGS2_AUDIO_BGM && chan >= 0 && chan < 2)
+            snprintf(eng->deferred_bgm[chan], 64, "%s", buf);
+        if (kind == OGS2_AUDIO_SE && chan >= 0 && chan < 5) {
+            snprintf(eng->deferred_se[chan], 64, "%s", buf);
+            eng->deferred_se_loop[chan] = loop;
+        }
+        return;
+    }
+    if ((eng->skip_mode == 1 || eng->auto_mode) &&
+        kind == OGS2_AUDIO_SE && !loop)
+        return; /* 0x1111 一次性 SE 不播 */
     if (find_entry(eng, pk, buf, &entry) == OGS2_OK) {
-        ogs2_audio_play(eng->audio, kind, entry.data, entry.size, loop, 0);
+        ogs2_audio_play_chan(eng->audio, kind, chan, entry.data, entry.size,
+                             loop, vol_atten, pan, loop_point);
         return;
     }
     if (eng->file_cb) {
         const uint8_t *data = NULL;
         size_t size = 0;
         if (eng->file_cb(eng->file_user, pk, buf, &data, &size) &&
-            data && size > 0)
-            ogs2_audio_play(eng->audio, kind, data, size, loop, 0);
+            data && size > 0) {
+            ogs2_audio_play_chan(eng->audio, kind, chan, data, size,
+                                 loop, vol_atten, pan, loop_point);
+            return;
+        }
     }
-    /* 找不到静默跳过，不崩 */
+    eng->image_fail_count++;
+    snprintf(eng->image_fail_name, sizeof(eng->image_fail_name), "%s", buf);
 }
 
-/* 淡变时长参数语义未确证：首个整数参数在合理范围按毫秒用，否则默认 500ms。 */
-static int fade_ms_of(const ogs2_vm_event *ev)
+static void play_audio(ogs2_engine *eng, ogs2_audio_kind kind,
+                       const uint8_t *name, size_t name_len, int loop)
 {
-    if ((ev->arg_present & 1u) && ev->args[0] > 0 && ev->args[0] <= 10000)
-        return ev->args[0];
-    return 500;
+    play_audio_chan(eng, kind, 0, name, name_len, loop, 0, 0, 0);
+}
+
+static void replay_deferred(ogs2_engine *eng)
+{
+    int i;
+    for (i = 0; i < 2; i++)
+        if (eng->deferred_bgm[i][0]) {
+            char name[64];
+            snprintf(name, sizeof(name), "%s", eng->deferred_bgm[i]);
+            eng->deferred_bgm[i][0] = '\0';
+            play_audio_chan(eng, OGS2_AUDIO_BGM, i,
+                            (const uint8_t *)name, strlen(name), 1, 0, 0, 0);
+        }
+    for (i = 0; i < 5; i++)
+        if (eng->deferred_se[i][0] && eng->deferred_se_loop[i]) {
+            char name[64];
+            snprintf(name, sizeof(name), "%s", eng->deferred_se[i]);
+            eng->deferred_se[i][0] = '\0';
+            play_audio_chan(eng, OGS2_AUDIO_SE, i,
+                            (const uint8_t *)name, strlen(name), 1, 0, 0, 0);
+        }
 }
 
 /* EFFECT 步长：40fps，慢 4/帧、快 8/帧（原版 sub_420690 速度表）。 */
@@ -508,10 +598,23 @@ static int effect_is_shake(int type)
 
 /* 开始转场：快照当前显示帧（prev_fb）。type=0/未知瞬时不阻塞。
    flag=1 转场后恢复窗口，其余隐藏窗口并清文字（原版 sub_4075e0）。 */
-static void start_effect(ogs2_engine *eng, int type, int flag)
+static int effect_is_instant(int type)
+{
+    if (type <= 0 || type > 106) return 1;
+    if (type == 2 || type == 3 || type == 8 || type == 9) return 1;
+    if (type >= 44 && type <= 47) return 1;
+    if (type >= 56 && type <= 59) return 1;
+    if (type >= 70 && type <= 81) return 1;
+    if (type >= 94 && type <= 99) return 1;
+    return 0;
+}
+
+static void start_effect_opt(ogs2_engine *eng, int type, int flag,
+                             int opt2, int opt3)
 {
     eng->effect_flag = flag;
-    if (type == 0 || type < 0 || type > 106) {
+    eng->effect_opt2 = opt2;
+    if (effect_is_instant(type)) {
         eng->effect_type = -1;
         if (flag != 1 && type == 0) {
             /* 瞬时切图同样按 flag 处理窗口；MENU_RUN 传 flag=-1 例外。 */
@@ -526,7 +629,9 @@ static void start_effect(ogs2_engine *eng, int type, int flag)
            (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
     eng->effect_type = type;
     eng->effect_progress = 0;
-    eng->effect_step = effect_step_for(type);
+    eng->effect_step = opt3 >= 0 && opt3 <= 3
+        ? (opt3 == 0 ? 2 : opt3 == 1 ? 4 : opt3 == 2 ? 8 : 16)
+        : effect_step_for(type);
     eng->effect_accum_ms = 0;
     if (flag != 1 && flag >= 0) {
         eng->window_visible = 0;
@@ -534,12 +639,27 @@ static void start_effect(ogs2_engine *eng, int type, int flag)
     }
 }
 
+static void start_effect(ogs2_engine *eng, int type, int flag)
+{
+    start_effect_opt(eng, type, flag, 0, -1);
+}
+
 /* 脚本省略参数（arg_present 位为 0）取原版默认值，不读 args 里的 0。
    CHARA visible 全脚本恒省略=默认显示，旧代码读成 0 使立绘全消失。 */
 static int32_t arg_or(const ogs2_vm_event *ev, int idx, int32_t def)
 {
-    return (idx >= 0 && idx < 16 && (ev->arg_present & (1u << idx)))
+    return (idx >= 0 && idx < 32 && (ev->arg_present & (1u << idx)))
                ? ev->args[idx] : def;
+}
+
+/* 原版省略截断：首个省略后其后参数全取默认。 */
+static int32_t arg_seq(const ogs2_vm_event *ev, int idx, int32_t def)
+{
+    int i;
+    for (i = 0; i <= idx; i++)
+        if (i >= 32 || !(ev->arg_present & (1u << i)))
+            return def;
+    return ev->args[idx];
 }
 
 static int clamp255(int v)
@@ -710,95 +830,119 @@ static int anim_advance(ogs2_engine *eng, uint32_t dt_ms)
 static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
     switch (ev->opcode) {
-    case 118: /* BG: name,dstX,dstY,srcX,srcY（矩形固定 800x600） */
-        eng->menu_visible = 0; /* 全屏 BG 重绘盖掉旧 chip */
-        /* 原版 sub_410120：BG 登记前清 slot2/3（SPRITE2 与 BG_FADE
-           覆盖），不清脸图 slot1、slot4、MASK slot5。旧实现不清，
-           覆盖层跨场景残留（CG 叠加 bug）。 */
-        eng->sprites[2].has = 0;
-        eng->sprites[2].visible = 0;
-        ogs2_image_free(&eng->sprites[2].img);
-        eng->has_overlay = 0;
-        eng->overlay_name[0] = '\0';
-        ogs2_image_free(&eng->overlay);
-        eng->bg_alpha = 255;
-        eng->bg_black = 0;
-        if (load_image(eng, &eng->bg, ev->text, ev->text_len, eng->bg_name)) {
+    case 118: { /* BG: name,dstX,dstY,srcX,srcY；加载成功后才清 slot2/3 */
+        ogs2_image img;
+        char name[64];
+        memset(&img, 0, sizeof(img));
+        if (load_image(eng, &img, ev->text, ev->text_len, name)) {
+            eng->menu_visible = 0;
+            eng->sprites[2].has = 0;
+            eng->sprites[2].visible = 0;
+            ogs2_image_free(&eng->sprites[2].img);
+            eng->has_overlay = 0;
+            eng->overlay_name[0] = 0;
+            ogs2_image_free(&eng->overlay);
+            eng->thumb_count = 0;
+            eng->bg_alpha = 255;
+            eng->bg_black = 0;
+            ogs2_image_free(&eng->bg);
+            eng->bg = img;
+            snprintf(eng->bg_name, sizeof(eng->bg_name), "%s", name);
             eng->has_bg = 1;
-            eng->bg_dst_x = arg_or(ev, 1, 0);
-            eng->bg_dst_y = arg_or(ev, 2, 0);
-            eng->bg_src_x = arg_or(ev, 3, 0);
-            eng->bg_src_y = arg_or(ev, 4, 0);
+            eng->bg_dst_x = arg_seq(ev, 1, 0);
+            eng->bg_dst_y = arg_seq(ev, 2, 0);
+            eng->bg_src_x = arg_seq(ev, 3, 0);
+            eng->bg_src_y = arg_seq(ev, 4, 0);
         }
         break;
+    }
     case 119: { /* SPRITE: slot,name,dstX,dstY,srcX,srcY；只加载不绘制，
                    ANIM(244) 才显示（原版 sub_4065d0 无绘制） */
         int slot = ev->args[0];
         if (slot >= 0 && slot < 8 &&
             load_image(eng, &eng->sprites[slot].img, ev->text,
-                       ev->text_len, NULL)) {
+                       ev->text_len, eng->sprites[slot].name)) {
             eng->sprites[slot].has = 1;
             eng->sprites[slot].visible = 0;
             eng->sprites[slot].alpha = 255;
-            eng->sprites[slot].dst_x = arg_or(ev, 2, 0);
-            eng->sprites[slot].dst_y = arg_or(ev, 3, 0);
-            eng->sprites[slot].src_x = arg_or(ev, 4, 0);
-            eng->sprites[slot].src_y = arg_or(ev, 5, 0);
-            /* slot surface 覆盖语义：1=脸图面、3=覆盖面、5=掩膜面 */
-            if (slot == 1) {
-                eng->has_chara = 0;
-                eng->chara_name[0] = '\0';
-                ogs2_image_free(&eng->chara);
-            } else if (slot == 3) {
-                eng->has_overlay = 0;
-                eng->overlay_name[0] = '\0';
-                ogs2_image_free(&eng->overlay);
-            } else if (slot == 5) {
-                eng->has_mask = 0;
-                ogs2_image_free(&eng->mask);
+            eng->sprites[slot].dst_x = arg_seq(ev, 2, 0);
+            eng->sprites[slot].dst_y = arg_seq(ev, 3, 0);
+            eng->sprites[slot].src_x = arg_seq(ev, 4, 0);
+            eng->sprites[slot].src_y = arg_seq(ev, 5, 0);
+            /* slot surface 别名：0=BG面 1=脸图面 3=覆盖面 5=掩膜面，
+               替换该层图像但不更新槽名（原版只写 surface）。 */
+            if (slot == 0 || slot == 1 || slot == 3 || slot == 5) {
+                ogs2_image img;
+                memset(&img, 0, sizeof(img));
+                if (load_image(eng, &img, ev->text, ev->text_len, NULL)) {
+                    if (slot == 0) { ogs2_image_free(&eng->bg); eng->bg = img; eng->has_bg = 1; }
+                    if (slot == 1) { ogs2_image_free(&eng->chara); eng->chara = img; eng->has_chara = 1; eng->chara_visible = 1; }
+                    if (slot == 3) { ogs2_image_free(&eng->overlay); eng->overlay = img; eng->has_overlay = 1; eng->overlay_alpha = 255; }
+                    if (slot == 5) { ogs2_image_free(&eng->mask); eng->mask = img; eng->has_mask = 1; }
+                }
             }
         }
         break;
     }
     case 244: /* ANIM: type,p2,p3,p4（省略=0；阻塞动画，点按不可跳） */
-        anim_start(eng, arg_or(ev, 0, 0), arg_or(ev, 1, 0),
-                   arg_or(ev, 2, 0), arg_or(ev, 3, 0));
+        anim_start(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+                   arg_seq(ev, 2, 0), arg_seq(ev, 3, 0));
         break;
-    case 120: /* MASK: name，slot5 8bpp 掩膜源，不绘制 */
-        if (load_image(eng, &eng->mask, ev->text, ev->text_len, NULL))
+    case 120: case 121: /* MASK: name，slot5 掩膜源，不绘制 */
+        if (load_image(eng, &eng->mask, ev->text, ev->text_len,
+                       eng->mask_name))
             eng->has_mask = 1;
         break;
-    case 126: /* EFFECT: type,flag,opt2,opt3，阻塞到转场完成 */
-        start_effect(eng, arg_or(ev, 0, 0), arg_or(ev, 1, 0));
+    case 126: /* EFFECT: type,flag,opt2软边,opt3速度档 */
+        start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+                         arg_seq(ev, 2, 0),
+                         (ev->arg_present & 8) ? ev->args[3] : -1);
         break;
-    case 128: { /* BG_FADE: name,type,flag,x,y,mode，slot3 覆盖+转场 */
+    case 128: { /* BG_FADE: name,type,flag,x,y,mode */
         char buf[64];
         int was_empty = !eng->has_overlay;
+        int mode = arg_seq(ev, 5, 0);
+        int type = arg_seq(ev, 1, 19);
+        int flag = arg_seq(ev, 2, 0);
         if (!ev->text || ev->text_len >= sizeof(buf))
             break;
         memcpy(buf, ev->text, ev->text_len);
-        buf[ev->text_len] = '\0';
+        buf[ev->text_len] = 0;
         if (!eng->has_overlay || strcmp(buf, eng->overlay_name) != 0) {
             if (load_image(eng, &eng->overlay, ev->text, ev->text_len,
                            eng->overlay_name))
                 eng->has_overlay = 1;
+            else {
+                eng->has_overlay = 0;
+                eng->overlay_name[0] = 0;
+            }
         }
         if (eng->has_overlay) {
-            eng->overlay_x = arg_or(ev, 3, 0);
-            eng->overlay_y = arg_or(ev, 4, 0);
-            /* slot3 空且 BG 非 BLACK：原版 type84 压暗到 alpha128；
-               已有覆盖时预合成后全 alpha 交叉淡化。 */
-            eng->overlay_alpha =
-                (was_empty && strcmp(eng->bg_name, "BLACK") != 0) ? 128 : 255;
+            eng->overlay_x = arg_seq(ev, 3, 0);
+            eng->overlay_y = arg_seq(ev, 4, 0);
+            eng->overlay_alpha = 255; /* 终态全 alpha */
         }
-        start_effect(eng, arg_or(ev, 1, 19), arg_or(ev, 2, 0));
+        if (mode == 0 && was_empty && strcmp(eng->bg_name, "BLACK") != 0) {
+            /* 两段式：先 type84 压暗，再脚本 type 转场 */
+            eng->pending_effect_type = type;
+            eng->pending_effect_flag = flag;
+            eng->pending_overlay_alpha = 255;
+            eng->overlay_alpha = 128;
+            start_effect(eng, 84, 1);
+        } else {
+            start_effect(eng, type, flag);
+        }
         break;
     }
-    case 129: /* EFFECT2: 清 slot3，转场回 BG */
+    case 129: /* EFFECT2: slot3 空 no-op；非空清覆盖+两段转场 */
+        if (!eng->has_overlay)
+            break;
         eng->has_overlay = 0;
-        eng->overlay_name[0] = '\0';
+        eng->overlay_name[0] = 0;
         ogs2_image_free(&eng->overlay);
-        start_effect(eng, arg_or(ev, 0, 0), arg_or(ev, 1, 0));
+        eng->pending_effect_type = 87;
+        eng->pending_effect_flag = 1;
+        start_effect(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0));
         break;
     case 131: { /* CHARA: name,visible=1；同名不重载不更新 visible */
         char buf[64];
@@ -812,48 +956,99 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                        eng->chara_name)) {
             eng->has_chara = 1;
             eng->chara_visible = arg_or(ev, 1, 1) != 0;
+        } else {
+            eng->has_chara = 0; /* 原版异名先清 slot1 再加载 */
+            eng->chara_name[0] = 0;
+            ogs2_image_free(&eng->chara);
         }
         break;
     }
-    case 132: /* WIN_HIDE: 撤脸图，不隐藏对话框 */
+    case 132: /* WIN_HIDE: 撤脸图+槽1，不隐藏对话框 */
         eng->has_chara = 0;
         eng->chara_name[0] = '\0';
         ogs2_image_free(&eng->chara);
+        eng->sprites[1].has = 0;
+        eng->sprites[1].visible = 0;
+        ogs2_image_free(&eng->sprites[1].img);
         break;
-    case 151: /* WIN_CLR: 只清文本区（x>=140），框图/脸图保留 */
-        ogs2_textbox_clear(&eng->box);
-        eng->window_visible = 1;
+    case 151: /* WIN_CLR: 清文本，不显示窗口；选择呈现中 no-op */
+        if (!eng->waiting_choice)
+            ogs2_textbox_clear(&eng->box);
         break;
-    case 157: /* BGM_PLAY：循环 */
-        play_audio(eng, OGS2_AUDIO_BGM, ev->text, ev->text_len, 1);
+    case 157: { /* BGM_PLAY name,chan,loop,pan,vol,loopPoint */
+        int chan = arg_seq(ev, 1, 0);
+        play_audio_chan(eng, OGS2_AUDIO_BGM, chan, ev->text, ev->text_len,
+                        arg_seq(ev, 2, 1), arg_seq(ev, 4, 0),
+                        arg_seq(ev, 3, 0) * 10, arg_seq(ev, 5, 0));
         break;
-    case 156: /* BGM_STOP */
-        ogs2_audio_stop(eng->audio, OGS2_AUDIO_BGM, 0);
+    }
+    case 156: /* BGM_STOP chan */
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0));
+        if (arg_seq(ev, 0, 0) == 0) eng->bgm_name[0] = 0;
+        eng->deferred_bgm[0][0] = eng->deferred_bgm[1][0] = 0;
         break;
-    case 169: /* BGM_FADE */
-        ogs2_audio_stop(eng->audio, OGS2_AUDIO_BGM, fade_ms_of(ev));
+    case 160: { /* SE_PLAY name,chan,loop,vol,pan,loopPoint（vol/pan 与 BGM 反） */
+        int chan = arg_seq(ev, 1, 0);
+        play_audio_chan(eng, OGS2_AUDIO_SE, chan, ev->text, ev->text_len,
+                        arg_seq(ev, 2, 0), arg_seq(ev, 3, 0),
+                        arg_seq(ev, 4, 0), arg_seq(ev, 5, 0));
         break;
-    case 160: /* SE_PLAY */
-        play_audio(eng, OGS2_AUDIO_SE, ev->text, ev->text_len, 0);
+    }
+    case 158: /* SE_STOP chan */
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0));
         break;
-    case 158: /* SE_STOP */
-        ogs2_audio_stop(eng->audio, OGS2_AUDIO_SE, 0);
-        break;
-    case 171: /* SE_FADE */
-        ogs2_audio_stop(eng->audio, OGS2_AUDIO_SE, fade_ms_of(ev));
-        break;
-    case 159: /* SE_WAIT：等 SE 播完，点按可跳过 */
-        if (ogs2_audio_playing(eng->audio, OGS2_AUDIO_SE))
+    case 159: /* SE_WAIT chan：点按/skip/播完都停该通道（原版） */
+        eng->waiting_se_chan = arg_seq(ev, 0, 0);
+        if (eng->skip_mode) {
+            ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE,
+                                 eng->waiting_se_chan);
+        } else {
             eng->waiting_se = 1;
+        }
+        break;
+    case 168: /* SE_PAN_FADE chan,target,dur */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 1,
+                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        break;
+    case 169: /* SE_VOL_FADE */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 0,
+                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        break;
+    case 170: /* BGM_PAN_FADE */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0), 1,
+                             arg_seq(ev, 1, 0) * 10, arg_seq(ev, 2, 1000));
+        break;
+    case 171: /* BGM_VOL_FADE */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0), 0,
+                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        break;
+    case 163: { /* VOICE_PLAY name,chan,loop,pan,vol,loopPoint */
+        play_audio_chan(eng, OGS2_AUDIO_VOICE, arg_seq(ev, 1, 0),
+                        ev->text, ev->text_len, arg_seq(ev, 2, 0),
+                        arg_seq(ev, 4, 0), arg_seq(ev, 3, 0),
+                        arg_seq(ev, 5, 0));
+        break;
+    }
+    case 161: /* VOICE_STOP chan */
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_VOICE, arg_seq(ev, 0, 0));
+        break;
+    case 180: case 181: /* VOICE 音量淡变（原版 bug 两者都是音量） */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_VOICE, arg_seq(ev, 0, 0), 0,
+                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
         break;
     case 172: /* MENU_INIT: flags，清旧 chip */
         eng->menu_flags = arg_or(ev, 0, 0);
         eng->chip_count = 0;
         eng->menu_visible = 0;
         eng->hover_chip = -1;
+        eng->has_menu_atlas = 0;
+        eng->menu_atlas_name[0] = 0;
+        ogs2_image_free(&eng->menu_atlas);
+        eng->thumb_count = 0;
         break;
     case 175: /* MENU_BG: 只装按钮图集，不显示 */
-        if (load_image(eng, &eng->menu_atlas, ev->text, ev->text_len, NULL))
+        if (load_image(eng, &eng->menu_atlas, ev->text, ev->text_len,
+                       eng->menu_atlas_name))
             eng->has_menu_atlas = 1;
         break;
     case 177: { /* MENU_BTN: N,x,y,w,h,(srcX,srcY)*N,标签,[说明文] */
@@ -863,7 +1058,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         c = &eng->chips[eng->chip_count];
         memset(c, 0, sizeof(*c));
-        c->states = n < 1 ? 1 : n > 3 ? 3 : n;
+        if (n < 0 || n > 10)
+            break;
+        c->states = n < 1 ? 1 : n;
         c->x = ev->args[1];
         c->y = ev->args[2];
         c->w = ev->args[3];
@@ -883,22 +1080,22 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->chip_count++;
         break;
     }
-    case 173: /* MENU_FREE: 按钮常态初绘到后台，不释放 */
-        eng->menu_visible = 1;
+    case 173: /* MENU_FREE: flags 0x1000000 不画 chip */
+        eng->menu_visible = (eng->menu_flags & 0x1000000) ? 0 : 1;
         break;
-    case 174: /* MENU_RUN: _G_PUT 显示+等点击跳标签 */
-        start_effect(eng, arg_or(ev, 0, 0), -1);
+    case 174: /* MENU_RUN: type,flag,opt2,opt3；转场期不接受点选 */
+        start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+                         arg_seq(ev, 2, 0),
+                         (ev->arg_present & 8) ? ev->args[3] : -1);
         eng->menu_visible = 1;
         eng->waiting_menu = 1;
         break;
     case 208: /* TITLE_A 读档：SYSG101 背景+102 图集+103 章节条 */
         eng->menu_visible = 0;
         eng->window_visible = 0;
-        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_TITLE_A, 7,
-                       eng->bg_name)) {
-            eng->has_bg = 1;
-            eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
-        }
+        if (load_image(eng, &eng->title_bg, (const uint8_t *)SYSG_TITLE_A, 7,
+                       NULL))
+            eng->has_title_bg = 1;
         if (load_image(eng, &eng->title_atlas,
                        (const uint8_t *)SYSG_TITLE_A_ATLAS, 7, NULL))
             eng->has_title_atlas = 1;
@@ -913,11 +1110,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 210: /* TITLE_B 设置：SYSG300 背景+301 图集 */
         eng->menu_visible = 0;
         eng->window_visible = 0;
-        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_TITLE_B, 7,
-                       eng->bg_name)) {
-            eng->has_bg = 1;
-            eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
-        }
+        if (load_image(eng, &eng->title_bg, (const uint8_t *)SYSG_TITLE_B, 7,
+                       NULL))
+            eng->has_title_bg = 1;
         if (load_image(eng, &eng->title_atlas,
                        (const uint8_t *)SYSG_TITLE_B_ATLAS, 7, NULL))
             eng->has_title_atlas = 1;
@@ -931,22 +1126,55 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->window_visible = 0;
         ogs2_vm_get_var(eng->vm, 4, 52, &mode);
         eng->book_chips = mode == 0 ? 6 : 1;
-        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_BOOK_BG, 7,
-                       eng->bg_name)) {
-            eng->has_bg = 1;
-            eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
-        }
-        if (load_image(eng, &eng->menu_atlas,
+        eng->has_chara = 0;
+        eng->chara_name[0] = 0;
+        ogs2_image_free(&eng->chara);
+        eng->chip_count = 0;
+        if (load_image(eng, &eng->title_bg, (const uint8_t *)SYSG_BOOK_BG, 7,
+                       NULL))
+            eng->has_title_bg = 1;
+        if (load_image(eng, &eng->book_atlas,
                        (const uint8_t *)SYSG_BOOK_ATLAS, 7, NULL))
-            eng->has_menu_atlas = 1;
+            eng->has_book_atlas = 1;
         eng->book_hover = -1;
         for (i = 0; i < 6; i++)
             eng->book_alpha[i] = eng->book_desc_alpha[i] = 0;
         eng->waiting_book = 1;
         break;
     }
+    case 245: /* THUMB x,y,w,h,srcX,srcY：菜单图集贴场景，登记合成 */
+        if (!(eng->menu_flags & 0x1000000) &&
+            eng->thumb_count < 64) {
+            int ti = eng->thumb_count++;
+            eng->thumbs[ti].x = arg_seq(ev, 0, 0);
+            eng->thumbs[ti].y = arg_seq(ev, 1, 0);
+            eng->thumbs[ti].w = arg_seq(ev, 2, 0);
+            eng->thumbs[ti].h = arg_seq(ev, 3, 0);
+            eng->thumbs[ti].sx = arg_seq(ev, 4, 0);
+            eng->thumbs[ti].sy = arg_seq(ev, 5, 0);
+        }
+        break;
+    case 186: /* MOVIE 实为 BG 平移 x0,y0,dx,dy,x1,y1,clickSkip */
+        eng->window_visible = 0;
+        eng->movie_x0 = arg_seq(ev, 0, 0);
+        eng->movie_y0 = arg_seq(ev, 1, 0);
+        eng->movie_dx = arg_seq(ev, 2, 0);
+        eng->movie_dy = arg_seq(ev, 3, 0);
+        eng->movie_x1 = arg_seq(ev, 4, 0);
+        eng->movie_y1 = arg_seq(ev, 5, 0);
+        eng->movie_click_skip = arg_seq(ev, 6, 0);
+        eng->bg_src_x = eng->movie_x0;
+        eng->bg_src_y = eng->movie_y0;
+        if (eng->skip_mode == 2) {
+            eng->bg_src_x = eng->movie_x1;
+            eng->bg_src_y = eng->movie_y1;
+        } else {
+            eng->movie_active = 1;
+            eng->movie_t_ms = 0;
+        }
+        break;
     default:
-        break; /* THUMB/MOVIE 等先打桩 */
+        break;
     }
 }
 
@@ -956,6 +1184,52 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (!eng || eng->done)
         return;
     eng->elapsed_ms += dt_ms;
+    if (eng->onkey_active && eng->onkey_kind == 1 &&
+        eng->elapsed_ms - eng->onkey_start_ms >= eng->onkey_arg) {
+        eng->onkey_active = 0;
+        eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
+        eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
+        eng->waiting_se = 0;
+        eng->effect_type = -1;
+        ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
+                           strlen(eng->onkey_label));
+    }
+    if (eng->onkey_active && eng->onkey_kind == 2 &&
+        eng->elapsed_ms - eng->onkey_idle_ms >= eng->onkey_arg) {
+        eng->onkey_active = 0;
+        eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
+        eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
+        eng->waiting_se = 0;
+        eng->effect_type = -1;
+        ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
+                           strlen(eng->onkey_label));
+    }
+    if (eng->movie_active) {
+        int distx = eng->movie_x1 - eng->movie_x0;
+        int disty = eng->movie_y1 - eng->movie_y0;
+        int total = distx < 0 ? -distx : distx;
+        int ty = disty < 0 ? -disty : disty;
+        int speed = eng->movie_dx < 0 ? -eng->movie_dx : eng->movie_dx;
+        int sy2 = eng->movie_dy < 0 ? -eng->movie_dy : eng->movie_dy;
+        if (ty > total) total = ty;
+        if (sy2 > speed) speed = sy2;
+        if (speed <= 0) speed = 4;
+        eng->movie_t_ms += (int)dt_ms;
+        {
+            int moved = speed * eng->movie_t_ms / 25;
+            if (moved >= total) {
+                eng->bg_src_x = eng->movie_x1;
+                eng->bg_src_y = eng->movie_y1;
+                eng->movie_active = 0;
+            } else if (total > 0) {
+                eng->bg_src_x = eng->movie_x0 + distx * moved / total;
+                eng->bg_src_y = eng->movie_y0 + disty * moved / total;
+            }
+        }
+        eng->frame_dirty = 1;
+        if (eng->movie_active)
+            return;
+    }
     if (eng->anim_active) {
         anim_advance(eng, dt_ms);
         return; /* ANIM 阻塞 VM，点按不可跳过 */
@@ -980,17 +1254,52 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             eng->effect_progress = 0;
             if (eng->effect_flag == 1)
                 eng->window_visible = 1;
+            if (eng->pending_effect_type > 0) {
+                int pt = eng->pending_effect_type;
+                int pf = eng->pending_effect_flag;
+                eng->pending_effect_type = 0;
+                eng->overlay_alpha = eng->pending_overlay_alpha
+                    ? eng->pending_overlay_alpha : 255;
+                eng->pending_overlay_alpha = 0;
+                /* 快照当前帧再起第二段 */
+                eng->frame_dirty = 1;
+                (void)ogs2_engine_frame(eng);
+                start_effect(eng, pt, pf);
+                return;
+            }
         } else {
             return; /* 转场阻塞 VM（原版 e34=0） */
         }
     }
     if (eng->waiting_msg) {
-        ogs2_textbox_update(&eng->box, dt_ms, eng->settings.text_speed);
+        int speed = eng->auto_mode ? 40 : eng->settings.text_speed;
+        if (eng->skip_mode == 1)
+            speed = 0;
+        ogs2_textbox_update(&eng->box, dt_ms, speed);
         if (eng->box.shown_chars != eng->last_shown) {
             eng->last_shown = eng->box.shown_chars;
             eng->frame_dirty = 1;
         }
-        return;
+        if (eng->auto_mode &&
+            eng->box.shown_chars >= eng->box.total_chars) {
+            static const int voice_ms[3] = {400, 1000, 3000};
+            static const int plain_ms[3] = {600, 1500, 3500};
+            int lvl = eng->settings.auto_speed_level;
+            int need;
+            if (lvl < 0) lvl = 0;
+            if (lvl > 2) lvl = 2;
+            need = eng->msg_has_voice ? voice_ms[lvl] : plain_ms[lvl];
+            eng->msg_auto_ms += (int32_t)dt_ms;
+            if (eng->msg_auto_ms >= need) {
+                eng->waiting_msg = 0;
+                ogs2_audio_stop(eng->audio, OGS2_AUDIO_VOICE, 0);
+                /* 落到下方 VM 推进 */
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
     }
     if (eng->waiting_book) {
         /* BOOK_SEL 悬停动画：书 alpha 4/帧、说明文 8/帧（50fps 基准） */
@@ -1027,8 +1336,45 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
         return;
     }
-    if (eng->waiting_choice || eng->waiting_menu ||
-        eng->waiting_title || eng->waiting_pause)
+    if (eng->waiting_pause && eng->pause_ms >= 0) {
+        eng->pause_ms -= (int32_t)dt_ms;
+        if (eng->pause_ms > 0)
+            return;
+        eng->waiting_pause = 0;
+        eng->pause_ms = -1;
+    }
+    if (eng->waiting_choice) {
+        if (eng->choice_progress < 256) {
+            eng->choice_progress += 8; /* 入场 step8 共32帧 */
+            if (eng->choice_progress > 256)
+                eng->choice_progress = 256;
+            eng->frame_dirty = 1;
+        }
+        if (eng->choice_hover >= 0) {
+            if (eng->choice_glow_dir == 0) {
+                eng->choice_glow_alpha += 4;
+                if (eng->choice_glow_alpha >= 180) {
+                    eng->choice_glow_alpha = 180;
+                    eng->choice_glow_dir = 1;
+                }
+            } else if (eng->choice_glow_dir == 1) {
+                eng->choice_glow_alpha -= 2;
+                if (eng->choice_glow_alpha <= 80) {
+                    eng->choice_glow_alpha = 80;
+                    eng->choice_glow_dir = 2;
+                }
+            } else {
+                eng->choice_glow_alpha += 2;
+                if (eng->choice_glow_alpha >= 180) {
+                    eng->choice_glow_alpha = 180;
+                    eng->choice_glow_dir = 1;
+                }
+            }
+            eng->frame_dirty = 1;
+        }
+        return;
+    }
+    if (eng->waiting_menu || eng->waiting_title || eng->waiting_pause)
         return;
     if (eng->wait_until_ms >= 0) { /* WAIT 绝对时刻，点按不跳过 */
         if (eng->elapsed_ms - eng->timer_base_ms < eng->wait_until_ms)
@@ -1036,8 +1382,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         eng->wait_until_ms = -1;
     }
     if (eng->waiting_se) {
-        if (ogs2_audio_playing(eng->audio, OGS2_AUDIO_SE))
+        if (ogs2_audio_playing_chan(eng->audio, OGS2_AUDIO_SE,
+                                    eng->waiting_se_chan))
             return;
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE,
+                             eng->waiting_se_chan);
         eng->waiting_se = 0;
     }
     if (eng->wait_ms > 0) { /* WAIT_ALT 相对时长 */
@@ -1056,7 +1405,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             handle_stub(eng, &ev);
             if (eng->effect_type >= 0 || eng->anim_active ||
                 eng->waiting_menu ||
-                eng->waiting_book || eng->waiting_title || eng->waiting_se)
+                eng->waiting_book || eng->waiting_title || eng->waiting_se || eng->movie_active)
                 return;
             continue;
         }
@@ -1064,42 +1413,77 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             if (ev.opcode == 103) { /* MSG */
                 ogs2_textbox_set(&eng->box, ev.text, ev.text_len,
                                  eng->settings.encoding);
-                eng->waiting_msg = 1;
                 eng->window_visible = 1;
                 eng->last_shown = 0;
-                if (ev.aux)
+                eng->msg_has_voice = ev.aux != NULL;
+                eng->msg_auto_ms = 0;
+                if (eng->skip_mode == 2)
+                    continue; /* 高速skip：不阻塞不播语音 */
+                eng->waiting_msg = 1;
+                if (ev.aux && !eng->skip_mode && !eng->auto_mode)
                     play_audio(eng, OGS2_AUDIO_VOICE, ev.aux, ev.aux_len, 0);
-                ogs2_textbox_update(&eng->box, 0, eng->settings.text_speed);
+                ogs2_textbox_update(&eng->box, 0,
+                                    eng->skip_mode == 1 ? 0
+                                    : eng->auto_mode ? 40
+                                                     : eng->settings.text_speed);
                 return;
             }
             if (ev.opcode == 77) { /* TIMER_RST */
                 eng->timer_base_ms = eng->elapsed_ms;
                 continue;
             }
-            if (ev.opcode == 78) { /* WAIT 绝对时刻 */
+            if (ev.opcode == 78) { /* WAIT 绝对时刻，只 skip 旁路 */
+                if (eng->skip_mode)
+                    continue; /* flags&0x11 跳过 */
                 eng->wait_until_ms = ev.arg > 0 ? ev.arg : 0;
                 return;
             }
             if (ev.opcode == 88) { /* WAIT_ALT 相对，arg2=clickSkip */
+                if (eng->skip_mode)
+                    continue;
                 eng->wait_ms = ev.arg > 0 ? ev.arg : 0;
                 eng->wait_click_skip =
                     ev.arg_count > 1 ? ev.args[1] != 0 : 0;
                 return;
             }
-            if (ev.opcode == 87) { /* TITLE_RET：回标题停声 */
-                ogs2_audio_stop_all(eng->audio);
+            if (ev.opcode == 82) { /* SKIP_SET */
+                eng->skip_mode = ev.arg == 0 ? 0 : ev.arg == 1 ? 1 : 2;
+                ogs2_vm_set_var(eng->vm, 8, 50, eng->skip_mode != 0);
+                if (!eng->skip_mode)
+                    replay_deferred(eng);
                 continue;
             }
-            if (ev.opcode == 89) { /* PAUSE 等点按 */
-                eng->waiting_pause = 1;
+            if (ev.opcode == 85) { /* AUTO_SET */
+                eng->auto_mode = ev.arg != 0;
+                continue;
+            }
+            if (ev.opcode == 83) { /* BTN_EN */
+                eng->btn_enabled = ev.arg != 0;
+                continue;
+            }
+            if (ev.opcode == 87) { /* TITLE_RET 实为退出程序（0x4038B5） */
+                ogs2_audio_stop_all(eng->audio);
+                eng->done = 1;
+                set_status(eng, "ended");
                 return;
             }
-            if (ev.opcode == 75) { /* ONKEY kind0 点按跳标签 */
-                if (ev.arg == 0 && ev.text &&
+            if (ev.opcode == 89) { /* PAUSE：auto时1000ms，skip跳过 */
+                if (eng->skip_mode)
+                    continue;
+                eng->waiting_pause = 1;
+                eng->pause_ms = eng->auto_mode ? 1000 : -1;
+                return;
+            }
+            if (ev.opcode == 75) { /* ONKEY：kind全存，触发见tap/update */
+                eng->onkey_kind = ev.arg;
+                eng->onkey_arg = ev.arg_count > 1 ? ev.args[1] : 0;
+                if (ev.text &&
                     ev.text_len < sizeof(eng->onkey_label)) {
                     memcpy(eng->onkey_label, ev.text, ev.text_len);
                     eng->onkey_label[ev.text_len] = '\0';
                     eng->onkey_active = 1;
+                    eng->onkey_start_ms = eng->elapsed_ms;
+                    eng->onkey_idle_ms = eng->elapsed_ms;
                 }
                 continue;
             }
@@ -1111,6 +1495,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
         if (st == OGS2_VM_CHOICE) {
             eng->waiting_choice = 1;
+            eng->choice_hover = 0;
+            eng->choice_glow_alpha = 0;
+            eng->choice_glow_dir = 0;
+            eng->choice_progress = 0;
+            eng->skip_mode = 0; /* SEL_START 停skip */
             return;
         }
         eng->done = 1;
@@ -1120,14 +1509,21 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
 }
 
 void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
-int *x, int *y, int *w, int *h)
+                             int *x, int *y, int *w, int *h)
 {
-uint32_t count = ogs2_engine_choice_count(eng);
-int total_h = (int)count * 52;
-*x = 150;
-*w = OGS2_LOGICAL_W - 300;
-*h = 44;
-*y = (OGS2_LOGICAL_H - total_h) / 2 + (int)index * 52;
+    static const int ys[6][6] = {
+        {250,0,0,0,0,0}, {210,290,0,0,0,0}, {150,230,310,0,0,0},
+        {110,180,250,320,0,0}, {80,140,200,260,320,0},
+        {50,105,160,215,270,325}
+    };
+    uint32_t count = ogs2_engine_choice_count(eng);
+    if (count < 1) count = 1;
+    if (count > 6) count = 6;
+    if (index >= count) index = count - 1;
+    *x = 170; /* .data 0x45FB40；W 为 SYSG002 像素宽，未知时 460 */
+    *w = eng->choice_bg_state == 1 ? eng->choice_bg.width : 460;
+    *h = eng->choice_bg_state == 1 ? eng->choice_bg.height : 48;
+    *y = ys[count - 1][index];
 }
 
 /* BOOK_SEL chip 矩形（exe 静态表 0x460350 dst / 0x4603b0 src） */
@@ -1295,11 +1691,47 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
         eng->waiting_title = 0;
 }
 
+static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
+{
+    int sx, sy;
+    if (x <= c->x || x >= c->x + c->w || y <= c->y || y >= c->y + c->h)
+        return 0;
+    if ((eng->menu_flags & 0x20000000) && eng->has_menu_atlas &&
+        eng->menu_atlas.alpha) {
+        sx = c->src_x[0] + (x - c->x);
+        sy = c->src_y[0] + (y - c->y);
+        if (sx < 0 || sy < 0 || sx >= eng->menu_atlas.width ||
+            sy >= eng->menu_atlas.height)
+            return 0;
+        return eng->menu_atlas.alpha[sy * eng->menu_atlas.width + sx] > 0;
+    }
+    return 1;
+}
+
 void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
 if (!eng || eng->done)
 return;
 eng->frame_dirty = 1;
+eng->onkey_idle_ms = eng->elapsed_ms;
+if (eng->onkey_active && eng->onkey_kind == 0) {
+eng->onkey_active = 0;
+eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
+eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
+eng->waiting_se = 0;
+eng->effect_type = -1;
+ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
+strlen(eng->onkey_label));
+return;
+}
+if (eng->movie_active) {
+if (eng->movie_click_skip) {
+eng->bg_src_x = eng->movie_x1;
+eng->bg_src_y = eng->movie_y1;
+eng->movie_active = 0;
+}
+return;
+}
 if (eng->anim_active)
 return; /* ANIM 点按不可跳过（原版无输入检查） */
 if (eng->effect_type >= 0 && !eng->waiting_menu) { /* 点按跳过转场 */
@@ -1307,16 +1739,22 @@ eng->effect_type = -1;
 eng->effect_progress = 0;
 if (eng->effect_flag == 1)
 eng->window_visible = 1;
+if (eng->pending_effect_type > 0) {
+eng->pending_effect_type = 0;
+eng->overlay_alpha = eng->pending_overlay_alpha
+? eng->pending_overlay_alpha : 255;
+eng->pending_overlay_alpha = 0;
+}
 return;
 }
 if (eng->waiting_menu) {
-eng->effect_type = -1; /* 菜单转场中点选直接生效，不被跳过吞掉 */
+if (eng->effect_type >= 0)
+return; /* MENU_RUN 阶段0转场不接受点选 */
 eng->effect_progress = 0;
 int i;
 for (i = 0; i < eng->chip_count; i++) {
 chip *c = &eng->chips[i];
-if (x >= c->x && x < c->x + c->w &&
-y >= c->y && y < c->y + c->h) {
+if (chip_hit(eng, c, x, y)) {
 eng->waiting_menu = 0;
 eng->menu_visible = 0; /* 点选后菜单消失（原版跳标签后画面重绘） */
 eng->hover_chip = -1;
@@ -1358,27 +1796,36 @@ uint32_t i, count = ogs2_engine_choice_count(eng);
 for (i = 0; i < count; i++) {
 int rx, ry, rw, rh;
 ogs2_engine_choice_rect(eng, i, &rx, &ry, &rw, &rh);
-if (x >= rx && x < rx + rw && y >= ry && y < ry + rh &&
-ogs2_vm_choice_enabled(eng->vm, i)) {
-if (ogs2_vm_choose(eng->vm, i) == OGS2_OK)
+if (x > rx + 4 && x < rx + rw - 4 && y > ry + 2 && y < ry + rh - 2) {
+eng->choice_hover = (int)i;
+if (ogs2_vm_choose(eng->vm, i) == OGS2_OK) {
 eng->waiting_choice = 0;
+play_audio(eng, OGS2_AUDIO_SE, (const uint8_t *)"sse001", 6, 0);
+}
 return;
 }
 }
 return;
 }
 if (eng->waiting_msg) {
-if (ogs2_textbox_tap(&eng->box))
+if (eng->skip_mode || eng->auto_mode) {
+eng->skip_mode = 0;
+eng->auto_mode = 0;
+replay_deferred(eng);
+ogs2_textbox_tap(&eng->box); /* 补全全文，本帧不推进 */
+return;
+}
+if (ogs2_textbox_tap(&eng->box)) {
 eng->waiting_msg = 0;
+ogs2_audio_stop(eng->audio, OGS2_AUDIO_VOICE, 0);
+}
 return;
 }
 if (eng->wait_ms > 0 && eng->wait_click_skip)
 eng->wait_ms = 0;
-eng->waiting_se = 0; /* 点按跳过 SE_WAIT */
-if (eng->onkey_active) {
-eng->onkey_active = 0;
-ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
-strlen(eng->onkey_label));
+if (eng->waiting_se) {
+ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, eng->waiting_se_chan);
+eng->waiting_se = 0;
 }
 }
 
@@ -1636,7 +2083,9 @@ ogs2_fb_clear(&eng->fb, 0);
 if (eng->bg_black)
 ogs2_fb_fill_rect(&eng->fb, eng->bg_dst_x, eng->bg_dst_y,
 OGS2_LOGICAL_W, OGS2_LOGICAL_H, 0);
-if (eng->has_bg)
+if ((eng->waiting_title || eng->waiting_book) && eng->has_title_bg)
+ogs2_fb_blit_alpha(&eng->fb, &eng->title_bg, 0, 0, 255);
+else if (eng->has_bg)
 ogs2_fb_blit_rect_alpha(&eng->fb, &eng->bg, eng->bg_dst_x, eng->bg_dst_y,
 eng->bg_src_x, eng->bg_src_y,
 OGS2_LOGICAL_W, OGS2_LOGICAL_H, eng->bg_alpha);
@@ -1676,17 +2125,24 @@ eng->chips[eng->hover_chip].desc_len, (size_t)-1,
 mode ? 60 : 235, mode ? 525 : 500,
 ogs2_rgb565(250, 250, 250));
 }
-if (eng->waiting_book && eng->has_menu_atlas) {
+if (eng->has_menu_atlas && eng->thumb_count > 0) {
+for (i = 0; i < eng->thumb_count; i++)
+ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
+eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
+eng->thumbs[i].w, eng->thumbs[i].h,
+(eng->menu_flags & 0x10000000) ? 0 : 1);
+}
+if (eng->waiting_book && eng->has_book_atlas) {
 for (i = 0; i < eng->book_chips; i++) {
 const int *r = book_rects[i];
 int a = eng->book_alpha[i];
 if (a > 255)
 a = 255;
 /* 状态0普通图 + 状态1悬停图交叉淡化（源坐标见 book_src） */
-ogs2_fb_blit_rect_alpha(&eng->fb, &eng->menu_atlas, r[0], r[1],
+ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1], r[2], r[3], 255 - a);
 if (a > 0)
-ogs2_fb_blit_rect_alpha(&eng->fb, &eng->menu_atlas, r[0], r[1],
+ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1] - r[3], r[2], r[3], a);
 }
 for (i = 0; i < eng->book_chips; i++) {
@@ -1696,7 +2152,7 @@ int q = i / 3, rr = i % 3;
 if (a > 255)
 a = 255;
 if (a > 0)
-ogs2_fb_blit_rect_alpha(&eng->fb, &eng->menu_atlas, 313, 278,
+ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, 313, 278,
 378 + 256 * q, 315 + 64 * rr, 220, 34, a);
 }
 }
@@ -1800,20 +2256,52 @@ eng->frame_dirty = 1; /* 光标动画需持续重绘 */
 }
 if (eng->waiting_choice) {
 uint32_t ci, count = ogs2_engine_choice_count(eng);
+if (eng->choice_bg_state == 0) {
+ogs2_pak_entry entry;
+eng->choice_bg_state = 2;
+if (find_entry(eng, OGS2_PAK_GRP, "SYSG002", &entry) == OGS2_OK &&
+ogs2_grp_decode(entry.data, entry.size, &eng->choice_bg) == OGS2_OK)
+eng->choice_bg_state = 1;
+}
+if (eng->choice_glow_state == 0) {
+ogs2_pak_entry entry;
+eng->choice_glow_state = 2;
+if (find_entry(eng, OGS2_PAK_GRP, "SYSG003", &entry) == OGS2_OK &&
+ogs2_grp_decode(entry.data, entry.size, &eng->choice_glow) == OGS2_OK)
+eng->choice_glow_state = 1;
+}
 for (ci = 0; ci < count; ci++) {
 int rx, ry, rw, rh;
 const uint8_t *text;
 size_t len;
 ogs2_engine_choice_rect(eng, ci, &rx, &ry, &rw, &rh);
-ogs2_fb_fill_rect(&eng->fb, rx, ry, rw, rh,
-ogs2_rgb565(20, 20, 60));
+if (eng->choice_bg_state == 1)
+ogs2_fb_blit_alpha(&eng->fb, &eng->choice_bg, rx, ry,
+eng->choice_progress > 255 ? 255 : eng->choice_progress);
+else {
+uint32_t col = ogs2_vm_choice_color(eng->vm, ci);
+ogs2_fb_fill_rect(&eng->fb, rx, ry, rw, rh, ogs2_rgb565(20, 20, 60));
+ogs2_fb_fill_rect(&eng->fb, rx, ry, 4, rh,
+ogs2_rgb565((col >> 16) & 255, (col >> 8) & 255, col & 255));
+}
+if ((int)ci == eng->choice_hover && eng->choice_glow_state == 1)
+ogs2_fb_blit_alpha(&eng->fb, &eng->choice_glow, rx, ry,
+eng->choice_glow_alpha > 255 ? 255 : eng->choice_glow_alpha);
 if (ogs2_engine_choice_text(eng, ci, &text, &len) == OGS2_OK) {
-ogs2_textbox tmp;
-memset(&tmp, 0, sizeof(tmp));
-ogs2_textbox_set(&tmp, text, len, eng->settings.encoding);
-tmp.shown_chars = tmp.total_chars;
-ogs2_textbox_draw(&eng->fb, &tmp, eng->atlas,
-rx, ry, rw, rh);
+uint32_t col = ogs2_vm_choice_color(eng->vm, ci);
+int tw = 0;
+size_t pos = 0;
+while (pos < len) {
+size_t adv = 1;
+uint32_t key = ogs2_text_decode_next(eng->settings.encoding,
+text + pos, len - pos, &adv);
+pos += adv ? adv : 1;
+if (key == '#' && pos < len && text[pos] == 'F') { pos++; continue; }
+tw += key < 0x80 ? 12 : 24;
+}
+draw_text_run(eng, text, len, (size_t)-1,
+rx + (rw - tw) / 2, ry + (rh - 24) / 2,
+ogs2_rgb565((col >> 16) & 255, (col >> 8) & 255, col & 255));
 }
 }
 }
@@ -1855,7 +2343,8 @@ ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, t);
    会自引用，故用静态分行混合（mask_blend 逐像素读 a/b 写 dst，
    dst 与 b 同缓冲安全：每像素先读后写）。 */
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
-eng->has_mask ? &eng->mask : NULL, t, 64);
+eng->has_mask ? &eng->mask : NULL, t,
+eng->effect_opt2 > 0 ? eng->effect_opt2 : 64);
 } else if (eng->effect_type == 82 || eng->effect_type == 83) {
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, t * (255 - 160) / 255);
 } else if (eng->effect_type == 84) {
@@ -2146,7 +2635,7 @@ ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
     w.cap = cap;
     w.pos = 0;
     w.overflow = 0;
-    ew_bytes(&w, "OGS2ENG2", 8);
+    ew_bytes(&w, "OGS2ENG3", 8);
     ew_u32(&w, (uint32_t)eng->settings.encoding);
     ew_u32(&w, (uint32_t)eng->settings.text_speed);
     ew_u32(&w, (uint32_t)eng->settings.scale);
@@ -2188,6 +2677,53 @@ ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
         w.overflow = 1;
     }
     w.pos += vm_size;
+    /* ENG3 尾部：音频/模式/sprite/mask/菜单 */
+    ew_str(&w, eng->bgm_name, strlen(eng->bgm_name));
+    ew_str(&w, eng->se_name, strlen(eng->se_name));
+    ew_u32(&w, (uint32_t)eng->skip_mode);
+    ew_u32(&w, (uint32_t)eng->auto_mode);
+    ew_u32(&w, (uint32_t)eng->btn_enabled);
+    ew_u32(&w, (uint32_t)eng->bg_dst_x);
+    ew_u32(&w, (uint32_t)eng->bg_dst_y);
+    ew_u32(&w, (uint32_t)eng->bg_src_x);
+    ew_u32(&w, (uint32_t)eng->bg_src_y);
+    ew_u32(&w, (uint32_t)eng->overlay_x);
+    ew_u32(&w, (uint32_t)eng->overlay_y);
+    ew_u32(&w, (uint32_t)eng->chara_visible);
+    ew_str(&w, eng->mask_name, strlen(eng->mask_name));
+    ew_str(&w, eng->menu_atlas_name, strlen(eng->menu_atlas_name));
+    {
+        int i, j;
+        for (i = 0; i < 8; i++) {
+            sprite *sp = &eng->sprites[i];
+            ew_str(&w, sp->name, strlen(sp->name));
+            ew_u32(&w, (uint32_t)sp->has);
+            ew_u32(&w, (uint32_t)sp->visible);
+            ew_u32(&w, (uint32_t)sp->alpha);
+            ew_u32(&w, (uint32_t)sp->dst_x);
+            ew_u32(&w, (uint32_t)sp->dst_y);
+            ew_u32(&w, (uint32_t)sp->src_x);
+            ew_u32(&w, (uint32_t)sp->src_y);
+        }
+        ew_u32(&w, (uint32_t)eng->menu_flags);
+        ew_u32(&w, (uint32_t)eng->menu_visible);
+        ew_u32(&w, (uint32_t)eng->waiting_menu);
+        ew_u32(&w, (uint32_t)eng->chip_count);
+        for (i = 0; i < eng->chip_count; i++) {
+            chip *c = &eng->chips[i];
+            ew_u32(&w, (uint32_t)c->states);
+            ew_u32(&w, (uint32_t)c->x);
+            ew_u32(&w, (uint32_t)c->y);
+            ew_u32(&w, (uint32_t)c->w);
+            ew_u32(&w, (uint32_t)c->h);
+            for (j = 0; j < 3; j++) {
+                ew_u32(&w, (uint32_t)c->src_x[j]);
+                ew_u32(&w, (uint32_t)c->src_y[j]);
+            }
+            ew_str(&w, c->label, strlen(c->label));
+            ew_str(&w, c->desc, c->desc ? c->desc_len : 0);
+        }
+    }
     *out_size = w.pos;
     return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
 }
@@ -2233,7 +2769,9 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     r.left = size;
     if (!er_bytes(&r, &magic, 8))
         return OGS2_ERR_FORMAT;
-    if (memcmp(magic, "OGS2ENG2", 8) == 0)
+    if (memcmp(magic, "OGS2ENG3", 8) == 0)
+        version = 3;
+    else if (memcmp(magic, "OGS2ENG2", 8) == 0)
         version = 2;
     else if (memcmp(magic, "OGS2ENG1", 8) == 0)
         version = 1;
@@ -2258,7 +2796,7 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     eng->waiting_menu = 0;
     eng->menu_visible = 0;
     eng->effect_type = -1;
-    if (version == 2) {
+    if (version >= 2) {
         uint32_t ext[16];
         for (i = 0; i < 16; i++)
             if (!er_u32(&r, &ext[i]))
@@ -2296,7 +2834,7 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     free(eng->name_copy);
     eng->name_copy = NULL;
     eng->name_copy_len = 0;
-    if (version == 2) {
+    if (version >= 2) {
         if (!er_str(&r, &str, &len) || len >= sizeof(eng->overlay_name))
             return OGS2_ERR_FORMAT;
         memcpy(eng->overlay_name, str, len);
@@ -2320,12 +2858,137 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
     eng->msg_copy_len = len;
     if (!er_u32(&r, &vm_len) || r.left < vm_len)
         return OGS2_ERR_TRUNCATED;
+    if (version == 3) {
+        /* 预校验 ENG3 尾部结构，坏档不改任何状态 */
+        eng_reader t;
+        uint32_t u, chip_n;
+        int k, j;
+        t.p = r.p + vm_len;
+        t.left = r.left - vm_len;
+        for (k = 0; k < 2; k++)
+            if (!er_str(&t, &str, &len) || len >= 64)
+                return OGS2_ERR_FORMAT;
+        for (k = 0; k < 10; k++)
+            if (!er_u32(&t, &u))
+                return OGS2_ERR_FORMAT;
+        for (k = 0; k < 2; k++)
+            if (!er_str(&t, &str, &len) || len >= 64)
+                return OGS2_ERR_FORMAT;
+        for (k = 0; k < 8; k++) {
+            if (!er_str(&t, &str, &len) || len >= 64)
+                return OGS2_ERR_FORMAT;
+            for (j = 0; j < 7; j++)
+                if (!er_u32(&t, &u))
+                    return OGS2_ERR_FORMAT;
+        }
+        for (k = 0; k < 3; k++)
+            if (!er_u32(&t, &u))
+                return OGS2_ERR_FORMAT;
+        if (!er_u32(&t, &chip_n) || chip_n > MAX_CHIPS)
+            return OGS2_ERR_FORMAT;
+        for (k = 0; k < (int)chip_n; k++) {
+            for (j = 0; j < 11; j++)
+                if (!er_u32(&t, &u))
+                    return OGS2_ERR_FORMAT;
+            if (!er_str(&t, &str, &len) || len >= 64)
+                return OGS2_ERR_FORMAT;
+            if (!er_str(&t, &str, &len) || len >= 256)
+                return OGS2_ERR_FORMAT;
+        }
+    }
     err = ogs2_vm_load(eng->vm, r.p, vm_len);
     if (err != OGS2_OK)
         return err;
+    r.p += vm_len;
+    r.left -= vm_len;
+    if (version == 3) {
+        uint32_t u[10], chip_n;
+        int k, j;
+        er_str(&r, &str, &len);
+        memcpy(eng->bgm_name, str, len); eng->bgm_name[len] = '\0';
+        er_str(&r, &str, &len);
+        memcpy(eng->se_name, str, len); eng->se_name[len] = '\0';
+        for (k = 0; k < 10; k++)
+            er_u32(&r, &u[k]);
+        eng->skip_mode = (int)u[0];
+        eng->auto_mode = u[1] != 0;
+        eng->btn_enabled = u[2] != 0;
+        eng->bg_dst_x = (int32_t)u[3];
+        eng->bg_dst_y = (int32_t)u[4];
+        eng->bg_src_x = (int32_t)u[5];
+        eng->bg_src_y = (int32_t)u[6];
+        eng->overlay_x = (int32_t)u[7];
+        eng->overlay_y = (int32_t)u[8];
+        eng->chara_visible = u[9] != 0;
+        er_str(&r, &str, &len);
+        memcpy(eng->mask_name, str, len); eng->mask_name[len] = '\0';
+        er_str(&r, &str, &len);
+        memcpy(eng->menu_atlas_name, str, len);
+        eng->menu_atlas_name[len] = '\0';
+        for (k = 0; k < 8; k++) {
+            sprite *sp = &eng->sprites[k];
+            uint32_t f[7];
+            er_str(&r, &str, &len);
+            memcpy(sp->name, str, len); sp->name[len] = '\0';
+            for (j = 0; j < 7; j++)
+                er_u32(&r, &f[j]);
+            sp->has = f[0] != 0;
+            sp->visible = f[1] != 0;
+            sp->alpha = (int32_t)f[2];
+            sp->dst_x = (int32_t)f[3];
+            sp->dst_y = (int32_t)f[4];
+            sp->src_x = (int32_t)f[5];
+            sp->src_y = (int32_t)f[6];
+            if (sp->has && sp->name[0]) {
+                int has = 0;
+                set_image(eng, &sp->img, &has, sp->name,
+                          (const uint8_t *)sp->name, strlen(sp->name));
+                sp->has = has;
+            } else {
+                ogs2_image_free(&sp->img);
+                sp->has = 0;
+            }
+        }
+        er_u32(&r, &u[0]); eng->menu_flags = (int32_t)u[0];
+        er_u32(&r, &u[0]); eng->menu_visible = u[0] != 0;
+        er_u32(&r, &u[0]); eng->waiting_menu = u[0] != 0;
+        er_u32(&r, &chip_n);
+        eng->chip_count = (int)chip_n;
+        for (k = 0; k < (int)chip_n; k++) {
+            chip *c = &eng->chips[k];
+            uint32_t f[11];
+            for (j = 0; j < 11; j++)
+                er_u32(&r, &f[j]);
+            c->states = (int32_t)f[0];
+            c->x = (int32_t)f[1]; c->y = (int32_t)f[2];
+            c->w = (int32_t)f[3]; c->h = (int32_t)f[4];
+            for (j = 0; j < 3; j++) {
+                c->src_x[j] = (int32_t)f[5 + j * 2];
+                c->src_y[j] = (int32_t)f[6 + j * 2];
+            }
+            er_str(&r, &str, &len);
+            memcpy(c->label, str, len); c->label[len] = '\0';
+            er_str(&r, &str, &len);
+            memcpy(c->desc_buf, str, len); c->desc_buf[len] = '\0';
+            c->desc = len ? (const uint8_t *)c->desc_buf : NULL;
+            c->desc_len = len;
+        }
+        if (eng->mask_name[0])
+            set_image(eng, &eng->mask, &eng->has_mask, eng->mask_name,
+                      (const uint8_t *)eng->mask_name,
+                      strlen(eng->mask_name));
+        if (eng->menu_atlas_name[0])
+            set_image(eng, &eng->menu_atlas, &eng->has_menu_atlas,
+                      eng->menu_atlas_name,
+                      (const uint8_t *)eng->menu_atlas_name,
+                      strlen(eng->menu_atlas_name));
+    }
     /* 恢复画面与对话框 */
     ogs2_audio_stop_all(eng->audio);
     ogs2_engine_apply_volume(eng);
+    if (version == 3 && eng->bgm_name[0])
+        play_audio(eng, OGS2_AUDIO_BGM, (const uint8_t *)eng->bgm_name,
+                   strlen(eng->bgm_name), 1);
     if (eng->bg_name[0])
         set_image(eng, &eng->bg, &eng->has_bg, eng->bg_name,
                   (const uint8_t *)eng->bg_name, strlen(eng->bg_name));
@@ -2333,11 +2996,13 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
         ogs2_image_free(&eng->bg);
         eng->has_bg = 0;
     }
-    eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
+    if (version < 3)
+        eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
     if (eng->chara_name[0]) {
         set_image(eng, &eng->chara, &eng->has_chara, eng->chara_name,
                   (const uint8_t *)eng->chara_name, strlen(eng->chara_name));
-        eng->chara_visible = eng->has_chara;
+        if (version < 3)
+            eng->chara_visible = eng->has_chara;
     } else {
         ogs2_image_free(&eng->chara);
         eng->has_chara = 0;
@@ -2346,8 +3011,10 @@ ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size)
         set_image(eng, &eng->overlay, &eng->has_overlay, eng->overlay_name,
                   (const uint8_t *)eng->overlay_name,
                   strlen(eng->overlay_name));
-        eng->overlay_x = 25;
-        eng->overlay_y = 20;
+        if (version < 3) {
+            eng->overlay_x = 25;
+            eng->overlay_y = 20;
+        }
     } else {
         ogs2_image_free(&eng->overlay);
         eng->has_overlay = 0;
@@ -2384,6 +3051,24 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
     int i, found = -1;
     if (!eng)
         return;
+    eng->onkey_idle_ms = eng->elapsed_ms;
+    if (eng->waiting_choice) {
+        uint32_t ci, count = ogs2_engine_choice_count(eng);
+        for (ci = 0; ci < count; ci++) {
+            int rx, ry, rw, rh;
+            ogs2_engine_choice_rect(eng, ci, &rx, &ry, &rw, &rh);
+            if (x > rx + 4 && x < rx + rw - 4 &&
+                y > ry + 2 && y < ry + rh - 2)
+                found = (int)ci;
+        }
+        if (found >= 0 && found != eng->choice_hover) {
+            eng->choice_hover = found;
+            eng->choice_glow_alpha = 0;
+            eng->choice_glow_dir = 0;
+            eng->frame_dirty = 1;
+        }
+        return;
+    }
     if (eng->waiting_book) {
         for (i = 0; i < eng->book_chips; i++) {
             const int *r = book_rects[i];
@@ -2448,7 +3133,7 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
         return;
     for (i = 0; i < eng->chip_count; i++) {
         chip *c = &eng->chips[i];
-        if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) {
+        if (chip_hit(eng, c, x, y)) {
             found = i;
             break;
         }
@@ -2457,6 +3142,27 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
         eng->hover_chip = found;
         eng->frame_dirty = 1;
     }
+}
+
+int ogs2_engine_choice_hover(const ogs2_engine *eng)
+{
+    return eng ? eng->choice_hover : -1;
+}
+
+void ogs2_engine_choice_move(ogs2_engine *eng, int dir)
+{
+    uint32_t count;
+    if (!eng || !eng->waiting_choice)
+        return;
+    count = ogs2_engine_choice_count(eng);
+    if (count == 0)
+        return;
+    eng->choice_hover = (eng->choice_hover + dir) % (int)count;
+    if (eng->choice_hover < 0)
+        eng->choice_hover += (int)count;
+    eng->choice_glow_alpha = 0;
+    eng->choice_glow_dir = 0;
+    eng->frame_dirty = 1;
 }
 
 const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len)
@@ -2469,4 +3175,102 @@ const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len)
     if (len)
         *len = eng->chips[eng->hover_chip].desc_len;
     return eng->chips[eng->hover_chip].desc;
+}
+
+void ogs2_engine_menu_desc_pos(const ogs2_engine *eng, int *x, int *y)
+{
+    int mode = eng ? ((eng->menu_flags >> 1) & 1) : 0;
+    if (x) *x = mode ? 60 : 235;
+    if (y) *y = mode ? 525 : 500;
+}
+
+ogs2_err ogs2_engine_system_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
+                                 size_t *out_size)
+{
+    eng_writer w;
+    int i;
+    if (!eng || !out_size)
+        return OGS2_ERR_INVAL;
+    w.buf = buf; w.cap = cap; w.pos = 0; w.overflow = 0;
+    ew_bytes(&w, "OGS2SYS1", 8);
+    ew_u32(&w, (uint32_t)eng->settings.encoding);
+    ew_u32(&w, (uint32_t)eng->settings.text_speed);
+    ew_u32(&w, (uint32_t)eng->settings.scale);
+    ew_u32(&w, (uint32_t)eng->settings.volume);
+    ew_u32(&w, (uint32_t)eng->settings.bgm_volume);
+    ew_u32(&w, (uint32_t)eng->settings.se_volume);
+    ew_u32(&w, (uint32_t)eng->settings.voice_volume);
+    ew_u32(&w, (uint32_t)eng->settings.bgm_enabled);
+    ew_u32(&w, (uint32_t)eng->settings.se_enabled);
+    ew_u32(&w, (uint32_t)eng->settings.voice_enabled);
+    ew_u32(&w, (uint32_t)eng->settings.text_speed_level);
+    ew_u32(&w, (uint32_t)eng->settings.auto_speed_level);
+    ew_u32(&w, (uint32_t)eng->settings.fullscreen);
+    for (i = 0; i < 5; i++)
+        ew_u32(&w, (uint32_t)eng->settings.switches[i]);
+    for (i = 0; i < 5000; i++) {
+        int32_t v = 0;
+        ogs2_vm_get_var(eng->vm, 8, i, &v);
+        ew_u32(&w, (uint32_t)v);
+    }
+    *out_size = w.pos;
+    return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
+}
+
+ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
+                                 size_t size)
+{
+    size_t pos = 8;
+    int i;
+    uint32_t vals[18];
+    if (!eng || !buf || size < 8 + 18 * 4 + 5000 * 4 ||
+        memcmp(buf, "OGS2SYS1", 8) != 0)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < 18; i++) {
+        vals[i] = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
+                  ((uint32_t)buf[pos + 2] << 16) |
+                  ((uint32_t)buf[pos + 3] << 24);
+        pos += 4;
+    }
+    eng->settings.encoding = (ogs2_text_encoding)vals[0];
+    eng->settings.text_speed = (int)vals[1];
+    eng->settings.scale = (int)vals[2];
+    eng->settings.volume = (int)vals[3];
+    eng->settings.bgm_volume = (int)vals[4];
+    eng->settings.se_volume = (int)vals[5];
+    eng->settings.voice_volume = (int)vals[6];
+    eng->settings.bgm_enabled = (int)vals[7];
+    eng->settings.se_enabled = (int)vals[8];
+    eng->settings.voice_enabled = (int)vals[9];
+    eng->settings.text_speed_level = (int)vals[10];
+    eng->settings.auto_speed_level = (int)vals[11];
+    eng->settings.fullscreen = (int)vals[12];
+    for (i = 0; i < 5; i++)
+        eng->settings.switches[i] = (int)vals[13 + i];
+    for (i = 0; i < 5000; i++) {
+        uint32_t v = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
+                     ((uint32_t)buf[pos + 2] << 16) |
+                     ((uint32_t)buf[pos + 3] << 24);
+        pos += 4;
+        ogs2_vm_set_var(eng->vm, 8, i, (int32_t)v);
+    }
+    ogs2_engine_apply_volume(eng);
+    return OGS2_OK;
+}
+
+void ogs2_engine_debug_state(const ogs2_engine *eng, char *buf, size_t cap)
+{
+    if (!eng || !buf || cap == 0) return;
+    snprintf(buf, cap,
+        "msg=%d choice=%d menu=%d book=%d title=%d pause=%d se=%d/%d "
+        "effect=%d/%d pending=%d anim=%d/%d movie=%d wait_until=%lld "
+        "wait_ms=%d onkey=%d/%d elapsed=%lld script=%s",
+        eng->waiting_msg, eng->waiting_choice, eng->waiting_menu,
+        eng->waiting_book, eng->waiting_title, eng->waiting_pause,
+        eng->waiting_se, eng->waiting_se_chan, eng->effect_type,
+        eng->effect_progress, eng->pending_effect_type, eng->anim_active,
+        eng->anim_type, eng->movie_active,
+        (long long)eng->wait_until_ms, eng->wait_ms, eng->onkey_active,
+        eng->onkey_kind, (long long)eng->elapsed_ms,
+        ogs2_vm_script_name(eng->vm));
 }

@@ -65,7 +65,7 @@ int main(int argc, char **argv)
         CHECK(ogs2_engine_start(eng) == OGS2_OK);
         ogs2_engine_settings(eng)->text_speed = 0;
         ogs2_engine_settings(eng)->volume = 60;
-        msgs_before = advance(eng, 800);
+        msgs_before = advance(eng, 12000); /* OP 开场 WAIT 绝对时刻 */
         CHECK(msgs_before > 0);
 
         /* 存档两段式 */
@@ -84,7 +84,7 @@ int main(int argc, char **argv)
         CHECK(ogs2_engine_load(eng2, save, save_size) == OGS2_OK);
         CHECK(ogs2_engine_settings(eng2)->volume == 60);
         CHECK(!ogs2_engine_done(eng2));
-        msgs_after = advance(eng2, 800);
+        msgs_after = advance(eng2, 12000);
         CHECK(msgs_after > 0);
         printf("save: size=%lu msgs before=%d after-load=%d status=%s\n",
                (unsigned long)save_size, msgs_before, msgs_after,
@@ -127,7 +127,7 @@ int main(int argc, char **argv)
                 ogs2_engine_choice_rect(eng2, 0, &x, &y, &w, &h);
                 ogs2_engine_tap(eng2, x + w / 2, y + h / 2);
             }
-            CHECK(advance(eng2, 400) > 0);
+            CHECK(advance(eng2, 12000) > 0);
             printf("save: choice-state choices=%u ok\n", choices);
             ogs2_engine_free(eng3);
         }

@@ -213,7 +213,7 @@ static void synthetic_test(void)
        6: ENDIF
        7: SEL_START
        8: SEL_ITEM "A", @LA, _
-       9: SEL_ITEM "B", @LB, V[3]（V3=0 禁用）
+       9: SEL_ITEM "B", @LB, V[3]（颜色0）
        10: SEL_END
        11: LA: SET V[4] = 10
        12: GOTO FIN(15)
@@ -224,7 +224,7 @@ static void synthetic_test(void)
     if_idx = s.count;
     body = synth_add(&s, 152);
     synth_if_head(body, if_idx, 4);
-    synth_cond(body, 1, 0x38, 5); /* 0x38= == */
+    synth_cond(body, 1, 0x39, 5); /* sub_4094f0: 0x39= ==, 0x38= != */
     synth_set(&s, 2, 1, 0, 0);
     body = synth_add(&s, 140); /* GOTO ENDIF：跳过 ELSE 分支 */
     put32(body, 1);
@@ -271,8 +271,9 @@ static void synthetic_test(void)
     CHECK(status == OGS2_VM_CHOICE);
     CHECK(ogs2_vm_choice_count(vm) == 2);
     CHECK(ogs2_vm_choice_enabled(vm, 0) == 1);
-    CHECK(ogs2_vm_choice_enabled(vm, 1) == 0);
-    CHECK(ogs2_vm_choose(vm, 1) != OGS2_OK); /* 禁用项不可选 */
+    CHECK(ogs2_vm_choice_enabled(vm, 1) == 1); /* 第三参是颜色非禁用 */
+    CHECK(ogs2_vm_choice_color(vm, 0) == 0xA2A2A2);
+    CHECK(ogs2_vm_choice_color(vm, 1) == 0); /* V[3]=0 黑色仍可点 */
     CHECK(ogs2_vm_choose(vm, 0) == OGS2_OK);
     status = ogs2_vm_run(vm, 1000, NULL, NULL, &steps);
     CHECK(status == OGS2_VM_DONE);

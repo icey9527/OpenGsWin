@@ -11,7 +11,9 @@ extern "C" {
    平台层拉取（pull）。资源无扩展名，按 magic 判定：OggS=Vorbis（stb_vorbis
    流式解码），RIFF/WAVE=PCM。淡入淡出按渲染帧步进。 */
 #define OGS2_AUDIO_RATE 44100
-#define OGS2_AUDIO_SE_SLOTS 8
+#define OGS2_AUDIO_SE_SLOTS 5
+#define OGS2_AUDIO_BGM_SLOTS 2
+#define OGS2_AUDIO_VOICE_SLOTS 5
 
 typedef enum ogs2_audio_kind {
     OGS2_AUDIO_BGM = 0,
@@ -37,6 +39,16 @@ int ogs2_audio_playing(const ogs2_audio *audio, ogs2_audio_kind kind);
 /* 分路音量与主音量 0..100。 */
 void ogs2_audio_set_volume(ogs2_audio *audio, ogs2_audio_kind kind, int vol);
 void ogs2_audio_set_master_volume(ogs2_audio *audio, int vol);
+/* 通道化 API（原版 BGM2/SE5/VOICE5）：vol_atten 为脚本衰减量，
+   pan -10000..10000，loop_point 为 PCM 帧（仅流通道）。 */
+ogs2_err ogs2_audio_play_chan(ogs2_audio *audio, ogs2_audio_kind kind, int chan,
+                              const uint8_t *data, size_t size, int loop,
+                              int vol_atten, int pan, int32_t loop_point);
+void ogs2_audio_stop_chan(ogs2_audio *audio, ogs2_audio_kind kind, int chan);
+int ogs2_audio_playing_chan(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
+void ogs2_audio_fade_chan(ogs2_audio *audio, ogs2_audio_kind kind, int chan,
+                          int is_pan, int target, int dur_ms);
+int ogs2_audio_chan_vol(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
 
 /* 渲染 frames 帧立体声到 out（2*frames 个 int16），无声填 0。 */
 void ogs2_audio_render(ogs2_audio *audio, int16_t *out, size_t frames);

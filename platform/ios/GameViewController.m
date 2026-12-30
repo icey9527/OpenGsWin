@@ -339,6 +339,13 @@ static int save_load_cb(void *user, int slot,
     ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
+    {
+        NSString *sysPath = [docs stringByAppendingPathComponent:@"System.sav"];
+        NSData *sysData = [NSData dataWithContentsOfFile:sysPath];
+        if (sysData)
+            ogs2_engine_system_load(_engine, [sysData bytes],
+                                    [sysData length]);
+    }
     ogs2_engine_start(_engine);
     ogs2_engine_apply_volume(_engine);
 
@@ -410,8 +417,23 @@ static int save_load_cb(void *user, int slot,
     [self startAudio];
 }
 
+- (void)saveSystem
+{
+    size_t size = 0;
+    if (!_engine || !_docsDir)
+        return;
+    if (ogs2_engine_system_save(_engine, NULL, 0, &size) != OGS2_OK)
+        return;
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    if (ogs2_engine_system_save(_engine, [data mutableBytes], size,
+                                &size) == OGS2_OK)
+        [data writeToFile:[_docsDir stringByAppendingPathComponent:
+                           @"System.sav"] atomically:YES];
+}
+
 - (void)viewWillDisappear:(BOOL)animated
 {
+    [self saveSystem];
     [self stopAudio];
     [super viewWillDisappear:animated];
 }
@@ -622,8 +644,10 @@ static int save_load_cb(void *user, int slot,
                 [UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
             [_descLabel setText:[self cleanText:
                 [self decodeText:desc length:descLen]]];
-            [_descLabel setFrame:CGRectMake(gr.origin.x + 235 * scale,
-                                            gr.origin.y + 500 * scale,
+            int descX = 235, descY = 500;
+            ogs2_engine_menu_desc_pos(_engine, &descX, &descY);
+            [_descLabel setFrame:CGRectMake(gr.origin.x + descX * scale,
+                                            gr.origin.y + descY * scale,
                                             410 * scale, 40 * scale)];
             [_descLabel setHidden:NO];
         } else {
@@ -647,33 +671,12 @@ static int save_load_cb(void *user, int slot,
 
 - (void)refreshChoices:(CGRect)gr scale:(CGFloat)scale
 {
-    uint32_t i, count = ogs2_engine_choice_count(_engine);
-    while ([_choiceButtons count] > count) {
+    /* 选择肢由核心按原版 SYSG002 底图/SYSG003 光晕绘制，
+       不叠系统按钮；点按走 onTap 手势进引擎命中。 */
+    (void)gr; (void)scale;
+    while ([_choiceButtons count] > 0) {
         [[_choiceButtons lastObject] removeFromSuperview];
         [_choiceButtons removeLastObject];
-    }
-    for (i = 0; i < count; i++) {
-        UIButton *btn;
-        int x, y, w, h;
-        const uint8_t *text;
-        size_t len;
-        if (i < [_choiceButtons count]) {
-            btn = [_choiceButtons objectAtIndex:i];
-        } else {
-            btn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-            [btn addTarget:self action:@selector(onChoice:)
-          forControlEvents:UIControlEventTouchUpInside];
-            [[self view] addSubview:btn];
-            [_choiceButtons addObject:btn];
-        }
-        [btn setTag:(NSInteger)i];
-        ogs2_engine_choice_rect(_engine, i, &x, &y, &w, &h);
-        [btn setFrame:CGRectMake(gr.origin.x + x * scale,
-                                 gr.origin.y + y * scale,
-                                 w * scale, h * scale)];
-        if (ogs2_engine_choice_text(_engine, i, &text, &len) == OGS2_OK)
-            [btn setTitle:[self decodeText:text length:len]
-                 forState:UIControlStateNormal];
     }
 }
 
@@ -918,6 +921,7 @@ static int save_load_cb(void *user, int slot,
 - (void)dealloc
 {
     [_link invalidate];
+    [self saveSystem];
     [self stopAudio]; /* 先销毁队列再释放引擎，回调 user 不悬空 */
     ogs2_engine_free(_engine);
     ogs2_atlas_free(&_atlas);

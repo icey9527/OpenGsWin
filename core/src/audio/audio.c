@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "../common/ogs2_endian.h"
 
@@ -23,10 +24,17 @@ typedef struct voice {
     int rate;
     double pos;            /* 源采样帧位置（重采样用） */
     double step;           /* rate / OGS2_AUDIO_RATE */
-    float gain;            /* 淡入淡出当前增益 0..1 */
+    float gain;
     float fade_target;
-    float fade_step;       /* 每输出帧增益变化，0=无淡变 */
+    float fade_step;
     int stop_after_fade;
+    float vol_atten;       /* 脚本衰减量当前值 */
+    float vol_target;
+    float vol_step;
+    float pan;             /* -10000..10000 */
+    float pan_target;
+    float pan_step;
+    int32_t loop_point;    /* PCM 帧 */
     /* WAVE */
     int is_wav;
     const uint8_t *pcm;
@@ -45,9 +53,9 @@ typedef struct voice {
 #define MIX_CHUNK 1024 /* 固定混音缓冲，渲染零分配（旧版每回调 calloc） */
 struct ogs2_audio {
     float mix[MIX_CHUNK * 2];
-    voice bgm;
+    voice bgm[OGS2_AUDIO_BGM_SLOTS];
     voice se[OGS2_AUDIO_SE_SLOTS];
-    voice voice_ch;
+    voice voice_ch[OGS2_AUDIO_VOICE_SLOTS];
     int volume[3];
     int master;
     uint32_t seq_counter;
@@ -91,8 +99,8 @@ void ogs2_audio_free(ogs2_audio *a)
     int i;
     if (!a)
         return;
-    voice_clear(&a->bgm);
-    voice_clear(&a->voice_ch);
+    for (i = 0; i < OGS2_AUDIO_BGM_SLOTS; i++) voice_clear(&a->bgm[i]);
+    for (i = 0; i < OGS2_AUDIO_VOICE_SLOTS; i++) voice_clear(&a->voice_ch[i]);
     for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
         voice_clear(&a->se[i]);
     free(a);
@@ -205,7 +213,8 @@ static float vorbis_sample(voice *v, uint32_t frame, int ch)
 
 static ogs2_err voice_start(voice *v, int kind, const uint8_t *data,
                             size_t size, int loop, int fade_ms,
-                            uint32_t seq)
+                            uint32_t seq, int vol_atten, int pan,
+                            int32_t loop_point)
 {
     ogs2_err err;
     voice_clear(v);
@@ -240,6 +249,9 @@ static ogs2_err voice_start(voice *v, int kind, const uint8_t *data,
             return err;
         }
     }
+    v->vol_atten = v->vol_target = (float)vol_atten;
+    v->pan = v->pan_target = (float)(pan < -10000 ? -10000 : pan > 10000 ? 10000 : pan);
+    v->loop_point = loop_point < 0 ? 0 : loop_point;
     v->step = (double)v->rate / OGS2_AUDIO_RATE;
     v->pos = 0;
     v->active = 1;
@@ -255,6 +267,7 @@ static ogs2_err voice_start(voice *v, int kind, const uint8_t *data,
     return OGS2_OK;
 }
 
+static void voice_stop(voice *v, int fade_ms) __attribute__((unused));
 static void voice_stop(voice *v, int fade_ms)
 {
     if (!v->active)
@@ -268,83 +281,127 @@ static void voice_stop(voice *v, int fade_ms)
     }
 }
 
-ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
-                         const uint8_t *data, size_t size,
-                         int loop, int fade_ms)
+static voice *chan_voice(ogs2_audio *a, ogs2_audio_kind kind, int chan)
 {
-    voice *v;
-    ogs2_err err;
-    int i;
-    if (!a || !data || size == 0)
-        return OGS2_ERR_INVAL;
-    audio_lock(a);
     if (kind == OGS2_AUDIO_BGM)
-        v = &a->bgm;
-    else if (kind == OGS2_AUDIO_VOICE)
-        v = &a->voice_ch;
-    else {
-        v = NULL;
-        for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
-            if (!a->se[i].active) {
-                v = &a->se[i];
-                break;
-            }
-        if (!v) { /* 满槽顶最旧 */
-            v = &a->se[0];
-            for (i = 1; i < OGS2_AUDIO_SE_SLOTS; i++)
-                if (a->se[i].seq < v->seq)
-                    v = &a->se[i];
-        }
-    }
-    err = voice_start(v, kind, data, size, loop, fade_ms, ++a->seq_counter);
+        return chan >= 0 && chan < OGS2_AUDIO_BGM_SLOTS ? &a->bgm[chan] : NULL;
+    if (kind == OGS2_AUDIO_VOICE)
+        return chan >= 0 && chan < OGS2_AUDIO_VOICE_SLOTS ? &a->voice_ch[chan] : NULL;
+    return chan >= 0 && chan < OGS2_AUDIO_SE_SLOTS ? &a->se[chan] : NULL;
+}
+
+ogs2_err ogs2_audio_play_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan,
+                              const uint8_t *data, size_t size, int loop,
+                              int vol_atten, int pan, int32_t loop_point)
+{
+    voice *v; ogs2_err err;
+    if (!a || !data || size == 0) return OGS2_ERR_INVAL;
+    audio_lock(a);
+    v = chan_voice(a, kind, chan);
+    if (!v) { audio_unlock(a); return OGS2_ERR_RANGE; }
+    err = voice_start(v, kind, data, size, loop, 0, ++a->seq_counter,
+                      vol_atten, pan, loop_point);
     audio_unlock(a);
     return err;
 }
 
+void ogs2_audio_stop_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan)
+{
+    voice *v;
+    if (!a) return;
+    audio_lock(a);
+    v = chan_voice(a, kind, chan);
+    if (v) voice_clear(v);
+    audio_unlock(a);
+}
+
+int ogs2_audio_playing_chan(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
+{
+    voice *v; int r = 0;
+    if (!a) return 0;
+    audio_lock((ogs2_audio *)a);
+    v = chan_voice((ogs2_audio *)a, kind, chan);
+    if (v) r = v->active;
+    audio_unlock((ogs2_audio *)a);
+    return r;
+}
+
+void ogs2_audio_fade_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan,
+                          int is_pan, int target, int dur_ms)
+{
+    voice *v;
+    if (!a) return;
+    if (dur_ms <= 0) dur_ms = 1000;
+    audio_lock(a);
+    v = chan_voice(a, kind, chan);
+    if (v && v->active) {
+        float frames = dur_ms * (OGS2_AUDIO_RATE / 1000.0f);
+        if (is_pan) {
+            v->pan_target = (float)(target < -10000 ? -10000 : target > 10000 ? 10000 : target);
+            v->pan_step = (v->pan_target - v->pan) / frames;
+        } else {
+            v->vol_target = (float)target;
+            v->vol_step = (v->vol_target - v->vol_atten) / frames;
+        }
+    }
+    audio_unlock(a);
+}
+
+int ogs2_audio_chan_vol(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
+{
+    voice *v; int r = 0;
+    if (!a) return 0;
+    audio_lock((ogs2_audio *)a);
+    v = chan_voice((ogs2_audio *)a, kind, chan);
+    if (v) r = (int)v->vol_atten;
+    audio_unlock((ogs2_audio *)a);
+    return r;
+}
+
+ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
+                         const uint8_t *data, size_t size,
+                         int loop, int fade_ms)
+{
+    (void)fade_ms; /* 原版无淡入 */
+    if (kind == OGS2_AUDIO_SE) {
+        int i;
+        for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
+            if (!ogs2_audio_playing_chan(a, kind, i))
+                return ogs2_audio_play_chan(a, kind, i, data, size, loop, 0, 0, 0);
+        return ogs2_audio_play_chan(a, kind, 0, data, size, loop, 0, 0, 0);
+    }
+    return ogs2_audio_play_chan(a, kind, 0, data, size, loop, 0, 0, 0);
+}
+
 void ogs2_audio_stop(ogs2_audio *a, ogs2_audio_kind kind, int fade_ms)
 {
-    int i;
-    if (!a)
-        return;
-    audio_lock(a);
-    if (kind == OGS2_AUDIO_BGM)
-        voice_stop(&a->bgm, fade_ms);
-    else if (kind == OGS2_AUDIO_VOICE)
-        voice_stop(&a->voice_ch, fade_ms);
-    else
-        for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
-            voice_stop(&a->se[i], fade_ms);
-    audio_unlock(a);
+    int i, n = kind == OGS2_AUDIO_BGM ? OGS2_AUDIO_BGM_SLOTS
+             : kind == OGS2_AUDIO_VOICE ? OGS2_AUDIO_VOICE_SLOTS
+             : OGS2_AUDIO_SE_SLOTS;
+    (void)fade_ms;
+    for (i = 0; i < n; i++)
+        ogs2_audio_stop_chan(a, kind, i);
 }
 
 void ogs2_audio_stop_all(ogs2_audio *a)
 {
     int i;
-    if (!a)
-        return;
+    if (!a) return;
     audio_lock(a);
-    voice_clear(&a->bgm);
-    voice_clear(&a->voice_ch);
-    for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
-        voice_clear(&a->se[i]);
+    for (i = 0; i < OGS2_AUDIO_BGM_SLOTS; i++) voice_clear(&a->bgm[i]);
+    for (i = 0; i < OGS2_AUDIO_VOICE_SLOTS; i++) voice_clear(&a->voice_ch[i]);
+    for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++) voice_clear(&a->se[i]);
     audio_unlock(a);
 }
 
 int ogs2_audio_playing(const ogs2_audio *a, ogs2_audio_kind kind)
 {
-    int i, playing = 0;
-    if (!a)
-        return 0;
-    audio_lock((ogs2_audio *)a);
-    if (kind == OGS2_AUDIO_BGM)
-        playing = a->bgm.active;
-    else if (kind == OGS2_AUDIO_VOICE)
-        playing = a->voice_ch.active;
-    else
-        for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
-            playing |= a->se[i].active;
-    audio_unlock((ogs2_audio *)a);
-    return playing;
+    int i, n = kind == OGS2_AUDIO_BGM ? OGS2_AUDIO_BGM_SLOTS
+             : kind == OGS2_AUDIO_VOICE ? OGS2_AUDIO_VOICE_SLOTS
+             : OGS2_AUDIO_SE_SLOTS;
+    for (i = 0; i < n; i++)
+        if (ogs2_audio_playing_chan(a, kind, i)) return 1;
+    return 0;
 }
 
 static int clamp_vol(int vol)
@@ -376,8 +433,8 @@ static int voice_next(voice *v, float *l, float *r)
         if (frame >= v->total_frames) {
             if (!v->loop)
                 return 0;
-            v->pos = 0;
-            frame = 0;
+            v->pos = v->loop_point < (int32_t)v->total_frames ? v->loop_point : 0;
+            frame = (uint32_t)v->pos;
             frac = 0;
         }
         s0l = wav_sample(v, frame, 0);
@@ -386,15 +443,22 @@ static int voice_next(voice *v, float *l, float *r)
         s1r = wav_sample(v, frame + 1, 1);
     } else {
         if (!vorbis_ensure(v, frame)) {
-            if (!v->loop || !stb_vorbis_seek_start(v->vorbis))
+            if (!v->loop)
                 return 0;
-            v->pos = 0;
-            v->vbuf_start = 0;
+            if (v->loop_point > 0) {
+                if (!stb_vorbis_seek(v->vorbis, (uint32_t)v->loop_point))
+                    stb_vorbis_seek_start(v->vorbis);
+                else
+                    v->pos = v->loop_point;
+            } else if (!stb_vorbis_seek_start(v->vorbis))
+                return 0;
+            if (v->loop_point <= 0) v->pos = 0;
+            v->vbuf_start = (uint32_t)v->pos;
             v->vbuf_frames = 0;
             v->v_eof = 0;
-            frame = 0;
+            frame = (uint32_t)v->pos;
             frac = 0;
-            if (!vorbis_ensure(v, 0))
+            if (!vorbis_ensure(v, frame))
                 return 0;
         }
         s0l = vorbis_sample(v, frame, 0);
@@ -423,6 +487,20 @@ static int voice_next(voice *v, float *l, float *r)
             }
         }
     }
+    if (v->vol_step != 0) {
+        v->vol_atten += v->vol_step;
+        if ((v->vol_step > 0 && v->vol_atten >= v->vol_target) ||
+            (v->vol_step < 0 && v->vol_atten <= v->vol_target)) {
+            v->vol_atten = v->vol_target; v->vol_step = 0;
+        }
+    }
+    if (v->pan_step != 0) {
+        v->pan += v->pan_step;
+        if ((v->pan_step > 0 && v->pan >= v->pan_target) ||
+            (v->pan_step < 0 && v->pan <= v->pan_target)) {
+            v->pan = v->pan_target; v->pan_step = 0;
+        }
+    }
     return 1;
 }
 
@@ -432,16 +510,27 @@ static void render_voice(ogs2_audio *a, voice *v, float *mix, size_t frames)
     size_t i;
     if (!v->active)
         return;
-    vol = a->volume[v->kind] / 100.0f * (a->master / 100.0f);
+    {
+        float cfg = (a->volume[v->kind] - 100) * 2.56f;
+        float db = (3.0f * cfg) / 100.0f; /* atten 在逐帧处扣 */
+        vol = powf(10.0f, db / 20.0f) * (a->master / 100.0f);
+        if (vol > 1.0f) vol = 1.0f;
+    }
     for (i = 0; i < frames; i++) {
         float l, r, g;
         if (!voice_next(v, &l, &r)) {
             voice_clear(v);
             return;
         }
-        g = vol * v->gain;
-        mix[i * 2] += l * g;
-        mix[i * 2 + 1] += r * g;
+        {
+            float atten_db = -v->vol_atten / 100.0f;
+            float ag = atten_db >= 0 ? 1.0f : powf(10.0f, atten_db / 20.0f);
+            float pl = v->pan > 0 ? 1.0f - v->pan / 10000.0f : 1.0f;
+            float pr = v->pan < 0 ? 1.0f + v->pan / 10000.0f : 1.0f;
+            g = vol * v->gain * ag;
+            mix[i * 2] += l * g * pl;
+            mix[i * 2 + 1] += r * g * pr;
+        }
     }
 }
 
@@ -461,8 +550,10 @@ void ogs2_audio_render(ogs2_audio *a, int16_t *out, size_t frames)
         if (chunk > MIX_CHUNK)
             chunk = MIX_CHUNK;
         memset(a->mix, 0, chunk * 2 * sizeof(float));
-        render_voice(a, &a->bgm, a->mix, chunk);
-        render_voice(a, &a->voice_ch, a->mix, chunk);
+        for (s = 0; s < OGS2_AUDIO_BGM_SLOTS; s++)
+            render_voice(a, &a->bgm[s], a->mix, chunk);
+        for (s = 0; s < OGS2_AUDIO_VOICE_SLOTS; s++)
+            render_voice(a, &a->voice_ch[s], a->mix, chunk);
         for (s = 0; s < OGS2_AUDIO_SE_SLOTS; s++)
             render_voice(a, &a->se[s], a->mix, chunk);
         for (i = 0; i < chunk * 2; i++) {

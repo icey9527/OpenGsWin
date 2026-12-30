@@ -17,8 +17,8 @@ VM 对象关键偏移：`+0xb08` IP，`+0xb0c` 脚本基址，`+0xb10` 当前指
 - `sub_408ed0` IF / `sub_4091a0` ELIF【确证】：同一条件求值器，多条件 AND/OR 链；
   条件真：Advance IP 并把 1 压 IF 栈顶；假：按指令 `+0x20` 索引查跳转表（条目 16B）跳过本段。
   ELIF 先看 IF 栈顶，已为真直接跳段尾不再求值。`sub_409490` ELSE：栈顶真则跳段尾，假则 Advance IP 并置栈顶 1。
-- `sub_405cd0` SEL_END【确证】：遍历选择项表（以 -1 结尾），int 项求值、字符串项求值后登记选项；
-  特殊模式位（`this+8 & 0x10`）下跳过登记直接 Advance IP。选项呈现/等待在 update 循环，不在此函数。
+- `sub_405cd0` 是 opcode 107 的文本/变量指令【确证】，不是 SEL_END；
+  选择肢为 146 SEL_START(type1)/148 SEL_ITEM/147 SEL_END，145/149 为 type0 变体，本游戏未用。
 
 ## 表达式
 
@@ -56,8 +56,8 @@ VM 对象关键偏移：`+0xb08` IP，`+0xb0c` 脚本基址，`+0xb10` 当前指
   返回 1，窗口未就绪时返回 0 且不推进（由 update 重试）。文本逐字/等待不在此函数。
 - 音频资源【确证】：独立 `BGM.PAK`/`SE.PAK`/`VOICE.PAK`，另有散文件路径 `%s\BGM`、`%s\VOICE` 与
   `%s\%s.OGG`；类名 `CGsOggVorbisStream`（OGG 流式）、`CGsWaveStream`+MSACM（WAVE/ACM 解码）、DSOUND 输出。
-- 通道行为【推测】：BGM/SE/语音为三路独立对象（各自 PAK 与播放器），MSG 语音单独一路不打断 BGM；
-  SE 多通道数与 BGM 循环点格式未确证。
+- 通道行为【确证】：BGM 2 槽、SE 5 槽、语音 5 槽（80B/槽）；loopPoint 为 PCM 帧，仅流通道。
+  168 SE 声像/169 SE 音量/170 BGM 声像/171 BGM 音量淡变，chan,target,durMs。
 
 ## 资源与加载
 

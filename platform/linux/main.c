@@ -144,6 +144,42 @@ static int save_load_cb(void *user, int slot,
     return 1;
 }
 
+static void system_load(shell *sh)
+{
+    char path[PATH_MAX];
+    size_t size = 0;
+    uint8_t *data;
+    snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
+    data = read_file(path, &size);
+    if (data) {
+        ogs2_engine_system_load(sh->eng, data, size);
+        free(data);
+    }
+}
+
+static void system_save(shell *sh)
+{
+    char path[PATH_MAX];
+    size_t size = 0;
+    uint8_t *buf;
+    FILE *f;
+    if (ogs2_engine_system_save(sh->eng, NULL, 0, &size) != OGS2_OK)
+        return;
+    buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return;
+    if (ogs2_engine_system_save(sh->eng, buf, size, &size) == OGS2_OK) {
+        mkdir(sh->save_dir, 0777);
+        snprintf(path, sizeof(path), "%s/System.sav", sh->save_dir);
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(buf, 1, size, f);
+            fclose(f);
+        }
+    }
+    free(buf);
+}
+
 static void load_dir(shell *sh, const char *dir)
 {
     DIR *d = opendir(dir);
@@ -406,7 +442,8 @@ static void action_move(shell *sh, int dir)
             ogs2_engine_hover(sh->eng, x + w / 2, y + h / 2);
         }
     } else if (n > 0) {
-        sh->choice_sel = (sh->choice_sel + dir + (int)n) % (int)n;
+        ogs2_engine_choice_move(sh->eng, dir);
+        sh->choice_sel = ogs2_engine_choice_hover(sh->eng);
     }
     sh->force_draw = 1;
 }
@@ -460,6 +497,7 @@ int main(int argc, char **argv)
         load_dir(&sh, game_dir_arg);
     if (sh.atlas.data)
         ogs2_engine_set_atlas(sh.eng, &sh.atlas);
+    system_load(&sh);
 
     /* 入口 TITLE（logo+主菜单），找不到再退回默认入口 */
     started = ogs2_engine_start_script(sh.eng, "TITLE") == OGS2_OK ||
@@ -700,19 +738,9 @@ int main(int argc, char **argv)
                 fill_rect(sh.fb_copy, x, y, 3, h, ogs2_rgb565(255, 255, 0));
                 fill_rect(sh.fb_copy, x + w - 3, y, 3, h,
                           ogs2_rgb565(255, 255, 0));
-            } else if (nchoices > 0 && !sh.menu_open) {
-                int x, y, w, h;
-                if (sh.choice_sel < 0 || sh.choice_sel >= (int)nchoices)
-                    sh.choice_sel = 0;
-                ogs2_engine_choice_rect(sh.eng, (uint32_t)sh.choice_sel,
-                                        &x, &y, &w, &h);
-                fill_rect(sh.fb_copy, x, y, w, 3, ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x, y + h - 3, w, 3,
-                          ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x, y, 3, h, ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x + w - 3, y, 3, h,
-                          ogs2_rgb565(255, 255, 0));
             }
+            /* 选择肢高亮由核心 SYSG003 光晕绘制，壳层不叠自创框 */
+            (void)nchoices;
             if (sh.menu_open)
                 draw_menu(&sh, sh.fb_copy);
 
@@ -743,6 +771,7 @@ int main(int argc, char **argv)
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
+    system_save(&sh);
     free(sh.fb_copy);
     free(sh.fb_prev);
     free(sh.load_buf);

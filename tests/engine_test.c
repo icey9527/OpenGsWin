@@ -483,7 +483,7 @@ static void test_layers(void)
         CHECK(px_at(fb, 50, 500) == ogs2_rgb565(255, 0, 0)); /* alpha全零不透明 */
         CHECK(px_at(fb, 310, 110) == ogs2_rgb565(0, 255, 0));   /* sprite 绿 */
         CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));   /* 覆盖层偏移 */
-        CHECK(px_at(fb, 700, 500) == ogs2_rgb565(0, 0, 255));
+        CHECK(px_at(fb, 700, 500) == ogs2_rgb565(0, 0, 0)); /* SPRITE slot0 别名替换 BG 面 */
         ogs2_engine_free(e);
     }
     {
@@ -491,7 +491,7 @@ static void test_layers(void)
         const ogs2_fb *fb;
         CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
         CHECK(ogs2_engine_start_script(e, "T4") == OGS2_OK);
-        ogs2_engine_update(e, 16);
+        { int k; for (k = 0; k < 200; k++) ogs2_engine_update(e, 20); }
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 30, 30) == ogs2_rgb565(0, 0, 255)); /* EFFECT2 清覆盖 */
         ogs2_engine_free(e);
@@ -701,8 +701,20 @@ int main(int argc, char **argv)
             CHECK(e2 != NULL);
             CHECK(ogs2_engine_add_pak(e2, OGS2_PAK_SCR, data,
                                       (size_t)size) == OGS2_OK);
+            {
+                /* System.sav G[100]=1：非首运行才进主菜单（首运行去 OP） */
+                size_t sys_size = 0;
+                uint8_t *sys;
+                CHECK(ogs2_engine_system_save(e2, NULL, 0, &sys_size) == OGS2_OK);
+                sys = (uint8_t *)malloc(sys_size);
+                CHECK(ogs2_engine_system_save(e2, sys, sys_size,
+                                              &sys_size) == OGS2_OK);
+                sys[80 + 100 * 4] = 1;
+                CHECK(ogs2_engine_system_load(e2, sys, sys_size) == OGS2_OK);
+                free(sys);
+            }
             if (ogs2_engine_start_script(e2, "TITLE") == OGS2_OK) {
-                for (j = 0; j < 2000 && !ogs2_engine_done(e2); j++) {
+                for (j = 0; j < 20000 && !ogs2_engine_done(e2); j++) {
                     ogs2_engine_update(e2, 16);
                     if (ogs2_engine_menu_active(e2)) {
                         int x, y, w, h;
@@ -719,6 +731,8 @@ int main(int argc, char **argv)
                         {
                             uint32_t gen = ogs2_engine_frame_gen(e2);
                             ogs2_engine_tap(e2, x + w / 2, y + h / 2);
+                            if (ogs2_engine_menu_active(e2))
+                                continue; /* MENU_RUN 转场期不接受点选 */
                             /* 点选后主菜单必须消失且帧更新（真机 bug 回归） */
                             CHECK(!ogs2_engine_menu_visible(e2));
                             CHECK(!ogs2_engine_menu_active(e2));

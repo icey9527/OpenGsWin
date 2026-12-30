@@ -109,7 +109,7 @@ int main(void)
     ogs2_audio_set_master_volume(a, 100);
     ogs2_audio_set_volume(a, OGS2_AUDIO_VOICE, 25);
     ogs2_audio_render(a, pcm, 4410);
-    CHECK(peak(pcm, 4410) > 1000 && peak(pcm, 4410) < 8000);
+    CHECK(peak(pcm, 4410) > 1000 && peak(pcm, 4410) < 9000 /* dB 公式 */);
     ogs2_audio_stop_all(a);
     CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_VOICE));
     free(wav);

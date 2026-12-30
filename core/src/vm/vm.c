@@ -13,13 +13,12 @@
    表达式是扁平项序列，从左到右求值；首项 op 为 0x1E 表示取负，
    条件右值首项 op 为比较运算符，其余项 op 为与前项之间的二元运算符。 */
 
-#define OGS2_VM_VAR_COUNT 8192
+#define OGS2_VM_VAR_COUNT 5000
 #define OGS2_VM_STR_COUNT 500 /* 原版 500 槽 x 128B */
 #define OGS2_VM_STR_MAX 128
-#define OGS2_VM_FRAMES 64
-#define OGS2_VM_GOSUBS 64
-#define OGS2_VM_IFS 64
-#define OGS2_VM_CHOICES 32
+#define OGS2_VM_FRAMES 16 /* 原版调用栈上限15+当前帧 */
+#define OGS2_VM_IFS 127
+#define OGS2_VM_CHOICES 6 /* 原版上限6项 */
 #define OGS2_VM_OPCODE_SLOTS 1024
 #define OGS2_VM_NAME_MAX 64
 
@@ -31,22 +30,27 @@ typedef struct ogs2_node {
     uint32_t sub;
 } ogs2_node;
 
-typedef struct ogs2_frame {
-    const ogs2_scw *scw;
-    char name[OGS2_VM_NAME_MAX];
-    uint32_t ip; /* 下一条指令下标 */
-} ogs2_frame;
-
 typedef struct ogs2_if_frame {
     uint32_t depth;
     int taken;
 } ogs2_if_frame;
 
+typedef struct ogs2_frame {
+    const ogs2_scw *scw;
+    char name[OGS2_VM_NAME_MAX];
+    uint32_t ip; /* 下一条指令下标 */
+    /* 每脚本上下文独立（原版1216B上下文）：IF栈/GOSUB单槽 */
+    ogs2_if_frame ifs[OGS2_VM_IFS];
+    uint32_t if_count;
+    uint32_t gosub_ip;
+    int gosub_valid;
+} ogs2_frame;
+
 typedef struct ogs2_choice {
     char label[OGS2_VM_NAME_MAX];
     const uint8_t *text;
     size_t text_len;
-    int enabled;
+    uint32_t color; /* SEL_ITEM 第三参颜色，非启用条件 */
     uint8_t *owned_text; /* 读档恢复时自有副本，平时 NULL（text 指脚本字符串） */
 } ogs2_choice;
 
@@ -59,10 +63,6 @@ struct ogs2_vm {
     size_t str_var_lens[OGS2_VM_STR_COUNT];
     ogs2_frame frames[OGS2_VM_FRAMES];
     uint32_t frame_count;
-    struct { uint32_t frame; uint32_t ip; } gosubs[OGS2_VM_GOSUBS];
-    uint32_t gosub_count;
-    ogs2_if_frame ifs[OGS2_VM_IFS];
-    uint32_t if_count;
     ogs2_choice choices[OGS2_VM_CHOICES];
     uint32_t choice_count;
     int collecting;
@@ -72,6 +72,8 @@ struct ogs2_vm {
     uint32_t rng;
     uint32_t exec_counts[OGS2_VM_OPCODE_SLOTS];
     uint32_t stub_counts[OGS2_VM_OPCODE_SLOTS];
+    uint32_t unknown_count;
+    uint32_t name_lookup_miss;
 };
 
 static ogs2_err vm_fail(ogs2_vm *vm, ogs2_err err)
@@ -162,8 +164,10 @@ static ogs2_err var_get(ogs2_vm *vm, int kind, int32_t index, int32_t *out)
     int32_t *arr = var_array(vm, kind);
     if (!arr)
         return OGS2_ERR_FORMAT;
-    if (index < 0 || index >= OGS2_VM_VAR_COUNT)
-        return OGS2_ERR_RANGE;
+    if (index < 0 || index >= OGS2_VM_VAR_COUNT) {
+        *out = 0; /* 原版读不查界；移植降级 0 不停机 */
+        return OGS2_OK;
+    }
     *out = arr[index];
     return OGS2_OK;
 }
@@ -238,6 +242,7 @@ static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
         return var_get(vm, node.kind, index, out);
     }
     case 32: /* 按名查 int 表，查不到返回 0（sub_408820） */
+        vm->name_lookup_miss++;
         *out = 0;
         return OGS2_OK;
     default:
@@ -248,33 +253,26 @@ static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
 static ogs2_err apply_binop(uint32_t op, int32_t lhs, int32_t rhs,
                             int32_t *out)
 {
-    int64_t a = lhs, b = rhs, r;
+    uint32_t a = (uint32_t)lhs, b = (uint32_t)rhs;
     switch (op) {
-    case 0x1D: r = a + b; break;
-    case 0x1E: r = a - b; break;
-    case 0x1F: r = a * b; break;
-    case 0x20:
-        if (b == 0)
-            return OGS2_ERR_RANGE;
-        r = a / b;
-        break;
-    case 0x33:
-        if (b == 0)
-            return OGS2_ERR_RANGE;
-        r = a % b;
-        break;
-    case 0x21: r = a | b; break;
-    case 0x22: r = a & b; break;
-    case 0x23: r = a ^ b; break;
-    case 0x3C: r = (int64_t)(lhs >> (rhs & 31)); break; /* 算术右移 */
-    case 0x3D: r = (int64_t)(uint32_t)(lhs << (rhs & 31)); break;
+    case 0x1d: *out = (int32_t)(a + b); return OGS2_OK;
+    case 0x1e: *out = (int32_t)(a - b); return OGS2_OK;
+    case 0x1f: *out = (int32_t)(a * b); return OGS2_OK;
+    case 0x20: *out = rhs == 0 ? 0 : (int32_t)(lhs / rhs); return OGS2_OK;
+    case 0x21: *out = (int32_t)(a | b); return OGS2_OK;
+    case 0x22: *out = (int32_t)(a & b); return OGS2_OK;
+    case 0x23: *out = (int32_t)(a ^ b); return OGS2_OK;
+    case 0x33: *out = rhs == 0 ? 0 : (int32_t)(lhs % rhs); return OGS2_OK;
+    case 0x3c: *out = lhs >> (rhs & 31); return OGS2_OK;
+    case 0x3d: *out = (int32_t)(a << (rhs & 31)); return OGS2_OK;
+    case 0x2f: case 0x34: case 0x35: case 0x36: case 0x37:
+    case 0x38: case 0x39: case 0x3e: case 0x3f: case 0x40:
+    case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
+    case 0x46:
+        *out = rhs; return OGS2_OK;
     default:
-        return OGS2_ERR_FORMAT;
+        *out = lhs; return OGS2_OK; /* 未知 op 原版跳过不改累加器 */
     }
-    if (r > INT32_MAX || r < INT32_MIN)
-        return OGS2_ERR_RANGE;
-    *out = (int32_t)r;
-    return OGS2_OK;
 }
 
 static ogs2_err eval_int(ogs2_vm *vm, const ogs2_scw *scw,
@@ -376,8 +374,16 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
         return OGS2_ERR_FORMAT;
     node_at(rnodes, 0, &rfirst);
     cmp = rfirst.op;
-    if (cmp < 0x34 || cmp > 0x39)
-        cmp = 0x38; /* 无比较符时按 == */
+    if (cmp < 0x34 || cmp > 0x39) {
+        *out = 0; /* 非法比较符 sub_4094f0 返回 0 */
+        return OGS2_OK;
+    }
+    {
+        ogs2_node lfirst;
+        node_at(lnodes, 0, &lfirst);
+        if (lfirst.kind != 4 && lfirst.kind != 8 && lfirst.kind != 16)
+            return OGS2_ERR_FORMAT; /* 原版左参必须是V/G/S变量 */
+    }
     if (expr_is_string(lnodes, lcount) || expr_is_string(rnodes, rcount)) {
         uint8_t lbuf[512], rbuf[512];
         size_t llen = 0, rlen = 0, min_len;
@@ -393,14 +399,13 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
         c = min_len ? memcmp(lbuf, rbuf, min_len) : 0;
         if (c == 0)
             c = llen < rlen ? -1 : (llen > rlen ? 1 : 0);
-        switch (cmp) { /* 34:> 35:>= 36:< 37:<= 38:== 39:!=（TITLE 实测校正） */
-        case 0x34: *out = c > 0; break;
-        case 0x35: *out = c >= 0; break;
-        case 0x36: *out = c < 0; break;
-        case 0x37: *out = c <= 0; break;
-        case 0x39: *out = c != 0; break;
-        default:   *out = c == 0; break;
-        }
+        /* 字符串只认 ==/!=，其它比较符恒假（sub_4094f0） */
+        if (cmp == 0x39)
+            *out = c == 0;
+        else if (cmp == 0x38)
+            *out = c != 0;
+        else
+            *out = 0;
         return OGS2_OK;
     }
     {
@@ -411,13 +416,14 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
         err = eval_int(vm, scw, rnodes, rcount, &rhs);
         if (err != OGS2_OK)
             return err;
-        switch (cmp) { /* 34:> 35:>= 36:< 37:<= 38:== 39:!=（TITLE 实测校正） */
+        switch (cmp) { /* sub_4094f0 跳表：34:> 35:>= 36:< 37:<= 38:!= 39:== */
         case 0x34: *out = lhs > rhs; break;
         case 0x35: *out = lhs >= rhs; break;
         case 0x36: *out = lhs < rhs; break;
         case 0x37: *out = lhs <= rhs; break;
-        case 0x39: *out = lhs != rhs; break;
-        default:   *out = lhs == rhs; break;
+        case 0x38: *out = lhs != rhs; break;
+        case 0x39: *out = lhs == rhs; break;
+        default:   *out = 0; break;
         }
         return OGS2_OK;
     }
@@ -431,13 +437,18 @@ static ogs2_err eval_conds(ogs2_vm *vm, const ogs2_scw *scw,
     uint32_t ncond, i;
     int result = 0;
     uint32_t pending_logic = 0;
+    /* dep 括号层级布尔栈：dep 增大开新层，减小归约 */
+    int stack_val[32];
+    uint32_t stack_logic[32];
+    int stack_depth = 0;
+    uint32_t cur_dep = 0;
     if (body_len < 24)
         return OGS2_ERR_TRUNCATED;
     cur.p = body + 24;
     cur.left = body_len - 24;
     if (cur_u32(&cur, &ncond) != OGS2_OK)
         return OGS2_ERR_TRUNCATED;
-    if (ncond == 0 || ncond > 64)
+    if (ncond == 0 || ncond > 256)
         return OGS2_ERR_FORMAT;
     for (i = 0; i < ncond; i++) {
         const uint8_t *lnodes, *rnodes;
@@ -452,22 +463,45 @@ static ogs2_err eval_conds(ogs2_vm *vm, const ogs2_scw *scw,
         if (cur_u32(&cur, &dep) != OGS2_OK ||
             cur_u32(&cur, &logic) != OGS2_OK)
             return OGS2_ERR_TRUNCATED;
-        (void)dep;
         err = eval_cmp(vm, scw, lnodes, lcount, rnodes, rcount, &value);
         if (err != OGS2_OK)
             return err;
-        if (i == 0)
+        if (i == 0) {
             result = value;
-        else if (pending_logic == 0x47)
-            result = result && value;
-        else if (pending_logic == 0x48)
-            result = result || value;
-        else
-            return OGS2_ERR_FORMAT;
+            cur_dep = dep;
+        } else {
+            while (dep < cur_dep && stack_depth > 0) {
+                int outer = stack_val[--stack_depth];
+                uint32_t outer_logic = stack_logic[stack_depth];
+                result = outer_logic == 0x47 ? (outer && result)
+                                              : (outer || result);
+                cur_dep--;
+            }
+            if (dep > cur_dep) {
+                if (stack_depth >= 32)
+                    return OGS2_ERR_RANGE;
+                stack_val[stack_depth] = result;
+                stack_logic[stack_depth] = pending_logic;
+                stack_depth++;
+                result = value;
+                cur_dep = dep;
+            } else if (pending_logic == 0x47) {
+                result = result && value;
+            } else if (pending_logic == 0x48) {
+                result = result || value;
+            } else {
+                return OGS2_ERR_FORMAT;
+            }
+        }
         pending_logic = logic;
     }
     if (cur.left != 0)
         return OGS2_ERR_FORMAT;
+    while (stack_depth > 0) {
+        int outer = stack_val[--stack_depth];
+        uint32_t outer_logic = stack_logic[stack_depth];
+        result = outer_logic == 0x47 ? (outer && result) : (outer || result);
+    }
     *out = result;
     return OGS2_OK;
 }
@@ -507,8 +541,7 @@ static ogs2_err arg_label(ogs2_vm *vm, const ogs2_scw *scw,
                           const uint8_t *nodes, uint32_t count,
                           uint8_t *buf, size_t cap, size_t *out_len)
 {
-    (void)vm;
-    if (!nodes || count != 1)
+    if (!nodes || count == 0)
         return OGS2_ERR_FORMAT;
     return eval_str(vm, scw, nodes, count, buf, cap, out_len);
 }
@@ -524,9 +557,15 @@ static void frame_set_name(ogs2_frame *frame, const uint8_t *name, size_t len)
 static ogs2_err load_named(ogs2_vm *vm, const uint8_t *name, size_t name_len,
                            const ogs2_scw **out)
 {
+    uint8_t norm[16];
+    size_t i, n = name_len > 16 ? 16 : name_len;
     if (!vm->host.load_script)
         return OGS2_ERR_INVAL;
-    return vm->host.load_script(vm->host.user, name, name_len, out);
+    for (i = 0; i < n; i++) {
+        uint8_t c = name[i];
+        norm[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 'a' + 'A') : c;
+    }
+    return vm->host.load_script(vm->host.user, norm, n, out);
 }
 
 static ogs2_err push_script(ogs2_vm *vm, const ogs2_scw *scw,
@@ -538,6 +577,9 @@ static ogs2_err push_script(ogs2_vm *vm, const ogs2_scw *scw,
     frame = &vm->frames[vm->frame_count++];
     frame->scw = scw;
     frame->ip = 0;
+    frame->if_count = 0;
+    frame->gosub_ip = 0;
+    frame->gosub_valid = 0;
     frame_set_name(frame, name, name_len);
     return OGS2_OK;
 }
@@ -572,7 +614,7 @@ static ogs2_err lhs_var(ogs2_vm *vm, const ogs2_scw *scw,
 }
 
 /* SET(96) 与字符串赋值(97，本游戏未用)：左参 + assign op + 右参。 */
-static ogs2_err exec_assign(ogs2_vm *vm, const ogs2_scw *scw,
+static ogs2_err exec_assign(ogs2_vm *vm, const ogs2_scw *scw, uint32_t opcode,
                             const uint8_t *body, size_t body_len)
 {
     ogs2_cursor cur;
@@ -586,10 +628,16 @@ static ogs2_err exec_assign(ogs2_vm *vm, const ogs2_scw *scw,
     err = cur_arg(&cur, &lnodes, &lcount);
     if (err != OGS2_OK)
         return err;
-    err = cur_u32(&cur, &assign_op);
-    if (err != OGS2_OK)
-        return err;
+    assign_op = 0x2F;
+    if (opcode == 96) { /* 97 无 assign_op dword，op 取右参首节点 */
+        err = cur_u32(&cur, &assign_op);
+        if (err != OGS2_OK)
+            return err;
+    }
     err = cur_arg(&cur, &rnodes, &rcount);
+    if (opcode == 97 && rcount > 0) {
+        ogs2_node rn; node_at(rnodes, 0, &rn); assign_op = rn.op;
+    }
     if (err != OGS2_OK)
         return err;
     if (cur.left != 0)
@@ -597,6 +645,8 @@ static ogs2_err exec_assign(ogs2_vm *vm, const ogs2_scw *scw,
     err = lhs_var(vm, scw, lnodes, lcount, &kind, &index);
     if (err != OGS2_OK)
         return err;
+    if (opcode == 96 && kind == 16)
+        return OGS2_OK; /* SET 只认 V/G，字符串走 97 */
     if (kind == 16) {
         uint8_t buf[512];
         size_t len = 0;
@@ -685,7 +735,7 @@ static ogs2_err exec_fill(ogs2_vm *vm, const ogs2_scw *scw,
         return err;
     if (count <= 0)
         return OGS2_OK;
-    if (start < 0 || count > OGS2_VM_VAR_COUNT - start)
+    if (start < 0 || count > (OGS2_VM_VAR_COUNT - 1) - start) /* 原版差一：填满末槽整条拒绝 */
         return OGS2_ERR_RANGE;
     for (i = start; i < start + count; i++) {
         err = var_set(vm, kind, i, value);
@@ -778,51 +828,55 @@ static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
     if (opcode < OGS2_VM_OPCODE_SLOTS)
         vm->stub_counts[opcode]++;
     if (ev) {
-        const uint8_t *args[16];
-        uint32_t counts[16];
+        const uint8_t *args[32];
+        uint32_t counts[32];
         int argc, i;
         memset(ev, 0, sizeof(*ev));
         ev->opcode = opcode;
         ev->arg = -1;
         /* 通用参数尽力解析：字符串首参进 text，整数参进 args。
            尾部 -1 填充等非通用尾巴解析失败就停，已得参数保留。 */
-        argc = read_args(instr->body, instr->body_len, args, counts, 16);
+        argc = read_args(instr->body, instr->body_len, args, counts, 32);
         if (argc < 0) {
             /* 逐个试读，读到坏尾巴为止 */
             ogs2_cursor cur;
             cur.p = instr->body;
             cur.left = instr->body_len;
             argc = 0;
-            while (argc < 16 &&
+            while (argc < 32 &&
                    cur_arg(&cur, &args[argc], &counts[argc]) == OGS2_OK)
                 argc++;
         }
-        for (i = 0; i < argc && ev->arg_count < 16; i++) {
+        ev->arg_count = (uint32_t)argc;
+        for (i = 0; i < argc; i++) {
             ogs2_node node;
-            if (counts[i] == 0) {
-                ev->arg_count++; /* 省略：arg_present 对应位保持 0 */
-                continue;
-            }
-            ev->arg_present |= 1u << i;
+            if (counts[i] == 0)
+                continue; /* 省略：arg_present 对应位保持 0，args[i]=0 */
+            if (i < 32) ev->arg_present |= 1u << i;
             node_at(args[i], 0, &node);
             if (node.kind == 2 || node.kind == 16 || node.kind == 32) {
                 /* kind2 字面量与 kind32 按名引用（MENU_BTN 标签）：
                    node.value 都是字符串表索引，直接取切片；
                    首个进 text，第二个进 aux。 */
-                const uint8_t **slot = !ev->text ? &ev->text
-                                       : !ev->aux ? &ev->aux : NULL;
-                size_t *slot_len = slot == &ev->text ? &ev->text_len
-                                   : &ev->aux_len;
-                if (slot && (node.kind == 2 || node.kind == 32) &&
-                    node.value >= 0)
-                    ogs2_scw_string_at(scw, (uint32_t)node.value,
-                                       slot, slot_len);
+                /* 字符串表达式求值（含 S 变量/拼接），存入事件自有缓冲 */
+                if (!ev->text) {
+                    size_t len = 0;
+                    if (eval_str(vm, scw, args[i], counts[i],
+                                 ev->text_buf, sizeof(ev->text_buf), &len) == OGS2_OK) {
+                        ev->text = ev->text_buf; ev->text_len = len;
+                    }
+                } else if (!ev->aux) {
+                    size_t len = 0;
+                    if (eval_str(vm, scw, args[i], counts[i],
+                                 ev->aux_buf, sizeof(ev->aux_buf), &len) == OGS2_OK) {
+                        ev->aux = ev->aux_buf; ev->aux_len = len;
+                    }
+                }
             } else {
                 int32_t value = 0;
                 if (eval_int(vm, scw, args[i], counts[i], &value) == OGS2_OK)
-                    ev->args[ev->arg_count] = value;
+                    ev->args[i] = value; /* 原始序号，字符串参不压缩 */
             }
-            ev->arg_count++;
         }
         if (ev->arg_count > 0)
             ev->arg = ev->args[0];
@@ -918,7 +972,10 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             int32_t key = -1;
             uint8_t label[OGS2_VM_NAME_MAX];
             size_t label_len = 0;
+            int32_t ms = 0;
             err = eval_int(vm, scw, args[0], counts[0], &key);
+            if (err == OGS2_OK && counts[1] > 0)
+                eval_int(vm, scw, args[1], counts[1], &ms);
             if (err == OGS2_OK)
                 err = arg_label(vm, scw, args[2], counts[2],
                                 label, sizeof(label) - 1, &label_len);
@@ -937,7 +994,17 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
                     err = OGS2_ERR_RANGE;
                     break;
                 }
-                return vm_event(ev, instr.opcode, key, ptr, plen, NULL, 0);
+                {
+                    ogs2_vm_status st =
+                        vm_event(ev, instr.opcode, key, ptr, plen, NULL, 0);
+                    if (ev) {
+                        ev->args[0] = key;
+                        ev->args[1] = ms;
+                        ev->arg_count = 2;
+                        ev->arg_present = 3;
+                    }
+                    return st;
+                }
             }
         }
     case 91: /* FILL */
@@ -948,7 +1015,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         break;
     case 96: /* SET */
     case 97: /* 字符串赋值（未命名，本游戏未用） */
-        err = exec_assign(vm, scw, instr.body, instr.body_len);
+        err = exec_assign(vm, scw, instr.opcode, instr.body, instr.body_len);
         break;
     case 103: { /* MSG：正文字符串下标 + 语音名字符串下标（-1 无） */
         uint32_t si;
@@ -996,8 +1063,8 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame->scw = target;
             frame->ip = 0;
             frame_set_name(frame, name, name_len);
-            vm->gosub_count = 0;
-            vm->if_count = 0;
+            frame->if_count = 0;
+            frame->gosub_valid = 0;
             clear_choices(vm);
             vm->collecting = 0;
         } else {
@@ -1005,15 +1072,12 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         }
         break;
     }
-    case 139: /* RET_SCR */
-        vm->frame_count--;
-        while (vm->gosub_count > 0 &&
-               vm->gosubs[vm->gosub_count - 1].frame >= vm->frame_count)
-            vm->gosub_count--;
-        if (vm->frame_count == 0) {
-            vm->done = 1;
-            return OGS2_VM_DONE;
+    case 139: /* RET_SCR：栈空原版报错停机 */
+        if (vm->frame_count <= 1) {
+            err = OGS2_ERR_RANGE;
+            break;
         }
+        vm->frame_count--;
         break;
     case 140: /* GOTO */
     case 143: { /* GOSUB */
@@ -1024,22 +1088,17 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = OGS2_ERR_FORMAT;
             break;
         }
+        if (instr.opcode == 140)
+            frame->if_count = 0; /* GOTO 先清IF深度（4024C0） */
         err = arg_label(vm, scw, args[0], counts[0],
                         label, sizeof(label) - 1, &label_len);
         if (err != OGS2_OK)
             break;
         if (instr.opcode == 143) {
-            if (vm->gosub_count >= OGS2_VM_GOSUBS) {
-                err = OGS2_ERR_RANGE;
-                break;
-            }
-            vm->gosubs[vm->gosub_count].frame = vm->frame_count - 1;
-            vm->gosubs[vm->gosub_count].ip = frame->ip;
-            vm->gosub_count++;
+            frame->gosub_ip = frame->ip; /* 单槽，嵌套覆盖（原版） */
+            frame->gosub_valid = 1;
         }
         err = jump_label(vm, label, label_len);
-        if (err != OGS2_OK && instr.opcode == 143)
-            vm->gosub_count--;
         break;
     }
     case 141: { /* GOTO_IF：左参、右参、标签参 */
@@ -1051,39 +1110,30 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = OGS2_ERR_FORMAT;
             break;
         }
-        err = eval_cmp(vm, scw, args[0], counts[0], args[1], counts[1],
-                       &cond);
-        if (err != OGS2_OK || !cond)
-            break;
         err = arg_label(vm, scw, args[2], counts[2],
                         label, sizeof(label) - 1, &label_len);
         if (err != OGS2_OK)
             break;
-        vm->if_count = 0; /* sub_405a00: 真则清 IF 栈 */
+        err = eval_cmp(vm, scw, args[0], counts[0], args[1], counts[1],
+                       &cond);
+        if (err != OGS2_OK || !cond)
+            break;
+        frame->if_count = 0; /* sub_405a00: 真则清 IF 栈 */
         err = jump_label(vm, label, label_len);
         break;
     }
-    case 144: /* RETSUB */
-        if (vm->gosub_count == 0) {
-            err = OGS2_ERR_RANGE;
-            break;
-        }
-        vm->gosub_count--;
-        if (vm->gosubs[vm->gosub_count].frame != vm->frame_count - 1) {
-            err = OGS2_ERR_FORMAT;
-            break;
-        }
-        frame->ip = vm->gosubs[vm->gosub_count].ip;
+    case 144: /* RETSUB：单槽不清，槽初值0跳首指令（原版） */
+        frame->ip = frame->gosub_valid ? frame->gosub_ip : 0;
         break;
     case 146: /* SEL_START */
         clear_choices(vm);
         vm->collecting = 1;
         break;
-    case 148: { /* SEL_ITEM：文本、标签、可选条件变量 */
+    case 148: { /* SEL_ITEM：文本、标签、[颜色] */
         ogs2_choice *choice;
         uint8_t label[OGS2_VM_NAME_MAX];
         size_t label_len = 0;
-        if (!vm->collecting || vm->choice_count >= OGS2_VM_CHOICES) {
+        if (vm->choice_count >= OGS2_VM_CHOICES) {
             err = OGS2_ERR_RANGE;
             break;
         }
@@ -1117,13 +1167,13 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             break;
         label[label_len] = '\0';
         memcpy(choice->label, label, label_len + 1);
-        choice->enabled = 1;
+        choice->color = 0xA2A2A2; /* type1默认灰，第三参是颜色 */
         if (counts[2] > 0) {
-            int32_t cond = 0;
-            err = eval_int(vm, scw, args[2], counts[2], &cond);
+            int32_t color = 0;
+            err = eval_int(vm, scw, args[2], counts[2], &color);
             if (err != OGS2_OK)
                 break;
-            choice->enabled = cond != 0;
+            choice->color = (uint32_t)color & 0xFFFFFFu;
         }
         vm->choice_count++;
         break;
@@ -1152,14 +1202,14 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         }
         depth = ogs2_rd32(instr.body + 4);
         target = ogs2_rd32(instr.body + 8);
-        if (target >= scw->instr_count || vm->if_count >= OGS2_VM_IFS) {
+        if (target >= scw->instr_count || frame->if_count >= OGS2_VM_IFS) {
             err = OGS2_ERR_RANGE;
             break;
         }
         err = eval_conds(vm, scw, instr.body, instr.body_len, &cond);
         if (err != OGS2_OK)
             break;
-        iff = &vm->ifs[vm->if_count++];
+        iff = &frame->ifs[frame->if_count++];
         iff->depth = depth;
         iff->taken = cond;
         if (!cond)
@@ -1170,7 +1220,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         uint32_t target;
         int cond = 0;
         ogs2_if_frame *iff;
-        if (instr.body_len < 24 || vm->if_count == 0) {
+        if (instr.body_len < 24 || frame->if_count == 0) {
             err = OGS2_ERR_FORMAT;
             break;
         }
@@ -1179,7 +1229,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = OGS2_ERR_RANGE;
             break;
         }
-        iff = &vm->ifs[vm->if_count - 1];
+        iff = &frame->ifs[frame->if_count - 1];
         if (iff->taken) {
             frame->ip = target;
             break;
@@ -1195,7 +1245,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
     case 153: { /* ELSE */
         uint32_t target;
         ogs2_if_frame *iff;
-        if (instr.body_len < 24 || vm->if_count == 0) {
+        if (instr.body_len < 24 || frame->if_count == 0) {
             err = OGS2_ERR_FORMAT;
             break;
         }
@@ -1204,21 +1254,19 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = OGS2_ERR_RANGE;
             break;
         }
-        iff = &vm->ifs[vm->if_count - 1];
+        iff = &frame->ifs[frame->if_count - 1];
         if (iff->taken)
             frame->ip = target;
         else
             iff->taken = 1;
         break;
     }
-    case 155: /* ENDIF */
-        if (vm->if_count == 0) {
-            err = OGS2_ERR_FORMAT;
-            break;
-        }
-        vm->if_count--;
+    case 155: /* ENDIF：原版无检查，深度可变负 */
+        if (frame->if_count > 0)
+            frame->if_count--;
         break;
     default:
+        vm->unknown_count++;
         return vm_stub(vm, ev, scw, &instr);
     }
 
@@ -1296,8 +1344,6 @@ void ogs2_vm_set_seed(ogs2_vm *vm, uint32_t seed)
 static void vm_reset_run(ogs2_vm *vm)
 {
     vm->frame_count = 0;
-    vm->gosub_count = 0;
-    vm->if_count = 0;
     clear_choices(vm);
     vm->collecting = 0;
     vm->pending_choice = 0;
@@ -1340,9 +1386,15 @@ uint32_t ogs2_vm_choice_count(const ogs2_vm *vm)
 
 int ogs2_vm_choice_enabled(const ogs2_vm *vm, uint32_t index)
 {
+    (void)index;
+    return vm != NULL; /* 原版无禁用概念，第三参是颜色 */
+}
+
+uint32_t ogs2_vm_choice_color(const ogs2_vm *vm, uint32_t index)
+{
     if (!vm || index >= vm->choice_count)
-        return 0;
-    return vm->choices[index].enabled;
+        return 0xA2A2A2;
+    return vm->choices[index].color;
 }
 
 ogs2_err ogs2_vm_choice_text(const ogs2_vm *vm, uint32_t index,
@@ -1361,8 +1413,6 @@ ogs2_err ogs2_vm_choose(ogs2_vm *vm, uint32_t index)
 {
     ogs2_err err;
     if (!vm || !vm->pending_choice || index >= vm->choice_count)
-        return OGS2_ERR_RANGE;
-    if (!vm->choices[index].enabled)
         return OGS2_ERR_RANGE;
     err = jump_label(vm, (const uint8_t *)vm->choices[index].label,
                      strlen(vm->choices[index].label));
@@ -1440,7 +1490,8 @@ const char *ogs2_vm_script_name(const ogs2_vm *vm)
    脚本栈：count u32 + (name_len u32, name, ip u32)*
    GOSUB 栈：count u32 + (frame u32, ip u32)*
    IF 栈：count u32 + (depth u32, taken u32)*
-   选择肢：count u32 + (label_len u32, label, text_len u32, text, enabled u32)* */
+   选择肢：count u32 + (label_len u32, label, text_len u32, text, color u32)*
+   v2: 脚本帧内嵌 gosub 单槽 + IF 栈；v1 全局栈读入顶帧 */
 
 typedef struct save_writer {
     uint8_t *buf;
@@ -1482,7 +1533,7 @@ ogs2_err ogs2_vm_save(const ogs2_vm *vm, uint8_t *buf, size_t cap,
     w.pos = 0;
     w.overflow = 0;
     sw_bytes(&w, "OGS2SAVE", 8);
-    sw_u32(&w, 1);
+    sw_u32(&w, 2);
     sw_u32(&w, vm->rng);
     sw_u32(&w, (uint32_t)vm->sys_flag);
     {
@@ -1515,24 +1566,22 @@ ogs2_err ogs2_vm_save(const ogs2_vm *vm, uint8_t *buf, size_t cap,
         }
     sw_u32(&w, vm->frame_count);
     for (i = 0; i < vm->frame_count; i++) {
+        uint32_t j;
         sw_str(&w, vm->frames[i].name, strlen(vm->frames[i].name));
         sw_u32(&w, vm->frames[i].ip);
-    }
-    sw_u32(&w, vm->gosub_count);
-    for (i = 0; i < vm->gosub_count; i++) {
-        sw_u32(&w, vm->gosubs[i].frame);
-        sw_u32(&w, vm->gosubs[i].ip);
-    }
-    sw_u32(&w, vm->if_count);
-    for (i = 0; i < vm->if_count; i++) {
-        sw_u32(&w, vm->ifs[i].depth);
-        sw_u32(&w, (uint32_t)vm->ifs[i].taken);
+        sw_u32(&w, vm->frames[i].gosub_valid ? 1 : 0);
+        sw_u32(&w, vm->frames[i].gosub_ip);
+        sw_u32(&w, vm->frames[i].if_count);
+        for (j = 0; j < vm->frames[i].if_count; j++) {
+            sw_u32(&w, vm->frames[i].ifs[j].depth);
+            sw_u32(&w, (uint32_t)vm->frames[i].ifs[j].taken);
+        }
     }
     sw_u32(&w, vm->choice_count);
     for (i = 0; i < vm->choice_count; i++) {
         sw_str(&w, vm->choices[i].label, strlen(vm->choices[i].label));
         sw_str(&w, vm->choices[i].text, vm->choices[i].text_len);
-        sw_u32(&w, (uint32_t)vm->choices[i].enabled);
+        sw_u32(&w, vm->choices[i].color);
     }
     *out_size = w.pos;
     return w.overflow ? OGS2_ERR_RANGE : OGS2_OK;
@@ -1565,7 +1614,7 @@ static int sr_str(save_reader *r, const uint8_t **out, uint32_t *len)
     return sr_u32(r, len) && sr_bytes(r, out, *len);
 }
 
-ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
+static ogs2_err vm_load_raw(ogs2_vm *vm, const uint8_t *buf, size_t size)
 {
     save_reader r;
     const uint8_t *magic;
@@ -1576,13 +1625,11 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
     r.p = buf;
     r.left = size;
     if (!sr_bytes(&r, &magic, 8) || memcmp(magic, "OGS2SAVE", 8) != 0 ||
-        !sr_u32(&r, &ver) || ver != 1)
+        !sr_u32(&r, &ver) || (ver != 1 && ver != 2))
         return OGS2_ERR_FORMAT;
     /* 先清运行状态，变量全清后按稀疏表恢复 */
     clear_choices(vm);
     vm->frame_count = 0;
-    vm->gosub_count = 0;
-    vm->if_count = 0;
     memset(vm->vars_v, 0, OGS2_VM_VAR_COUNT * sizeof(int32_t));
     memset(vm->vars_g, 0, OGS2_VM_VAR_COUNT * sizeof(int32_t));
     for (s = 0; s < OGS2_VM_STR_COUNT; s++) {
@@ -1645,37 +1692,61 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
         if (err != OGS2_OK)
             return err;
         vm->frames[vm->frame_count - 1].ip = ip;
+        if (ver == 2) {
+            ogs2_frame *fr = &vm->frames[vm->frame_count - 1];
+            uint32_t valid, gip, nic, j;
+            if (!sr_u32(&r, &valid) || !sr_u32(&r, &gip) ||
+                !sr_u32(&r, &nic) || nic > OGS2_VM_IFS)
+                return OGS2_ERR_FORMAT;
+            fr->gosub_valid = valid != 0;
+            fr->gosub_ip = gip;
+            for (j = 0; j < nic; j++) {
+                uint32_t depth, taken;
+                if (!sr_u32(&r, &depth) || !sr_u32(&r, &taken))
+                    return OGS2_ERR_FORMAT;
+                fr->ifs[fr->if_count].depth = depth;
+                fr->ifs[fr->if_count].taken = taken != 0;
+                fr->if_count++;
+            }
+        }
     }
-    if (!sr_u32(&r, &count) || count > OGS2_VM_GOSUBS)
-        return OGS2_ERR_FORMAT;
-    for (i = 0; i < count; i++) {
-        uint32_t frame, ip;
-        if (!sr_u32(&r, &frame) || !sr_u32(&r, &ip) ||
-            frame >= OGS2_VM_FRAMES)
+    if (ver == 1) {
+        /* v1 全局 GOSUB/IF 栈读入顶帧（取最后一条 gosub） */
+        ogs2_frame *fr = vm->frame_count
+                             ? &vm->frames[vm->frame_count - 1] : NULL;
+        if (!sr_u32(&r, &count) || count > 64)
             return OGS2_ERR_FORMAT;
-        vm->gosubs[vm->gosub_count].frame = frame;
-        vm->gosubs[vm->gosub_count].ip = ip;
-        vm->gosub_count++;
-    }
-    if (!sr_u32(&r, &count) || count > OGS2_VM_IFS)
-        return OGS2_ERR_FORMAT;
-    for (i = 0; i < count; i++) {
-        uint32_t depth, taken;
-        if (!sr_u32(&r, &depth) || !sr_u32(&r, &taken))
+        for (i = 0; i < count; i++) {
+            uint32_t frame_no, ip;
+            if (!sr_u32(&r, &frame_no) || !sr_u32(&r, &ip))
+                return OGS2_ERR_FORMAT;
+            if (fr) {
+                fr->gosub_valid = 1;
+                fr->gosub_ip = ip;
+            }
+        }
+        if (!sr_u32(&r, &count) || count > OGS2_VM_IFS)
             return OGS2_ERR_FORMAT;
-        vm->ifs[vm->if_count].depth = depth;
-        vm->ifs[vm->if_count].taken = taken != 0;
-        vm->if_count++;
+        for (i = 0; i < count; i++) {
+            uint32_t depth, taken;
+            if (!sr_u32(&r, &depth) || !sr_u32(&r, &taken))
+                return OGS2_ERR_FORMAT;
+            if (fr) {
+                fr->ifs[fr->if_count].depth = depth;
+                fr->ifs[fr->if_count].taken = taken != 0;
+                fr->if_count++;
+            }
+        }
     }
     if (!sr_u32(&r, &count) || count > OGS2_VM_CHOICES)
         return OGS2_ERR_FORMAT;
     for (i = 0; i < count; i++) {
         const uint8_t *label, *text;
-        uint32_t label_len, text_len, enabled;
+        uint32_t label_len, text_len, color;
         ogs2_choice *choice;
         if (!sr_str(&r, &label, &label_len) ||
             label_len >= OGS2_VM_NAME_MAX || !sr_str(&r, &text, &text_len) ||
-            text_len > 4096 || !sr_u32(&r, &enabled))
+            text_len > 4096 || !sr_u32(&r, &color))
             return OGS2_ERR_FORMAT;
         choice = &vm->choices[vm->choice_count];
         memset(choice, 0, sizeof(*choice));
@@ -1687,9 +1758,34 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
         memcpy(choice->owned_text, text, text_len);
         choice->text = choice->owned_text;
         choice->text_len = text_len;
-        choice->enabled = enabled != 0;
+        choice->color = ver == 1 ? 0xA2A2A2 : (color & 0xFFFFFFu);
         vm->choice_count++;
     }
     vm->last_error = OGS2_OK;
     return OGS2_OK;
 }
+
+ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
+{
+    ogs2_vm *tmp;
+    ogs2_vm swap;
+    ogs2_err err;
+    if (!vm || !buf)
+        return OGS2_ERR_INVAL;
+    tmp = ogs2_vm_new(&vm->host);
+    if (!tmp)
+        return OGS2_ERR_NOMEM;
+    err = vm_load_raw(tmp, buf, size);
+    if (err != OGS2_OK) {
+        ogs2_vm_free(tmp);
+        return err; /* 原子：失败不破坏当前状态 */
+    }
+    swap = *vm;
+    *vm = *tmp;
+    *tmp = swap;
+    ogs2_vm_free(tmp);
+    return OGS2_OK;
+}
+
+uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm) { return vm ? vm->unknown_count : 0; }
+uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm) { return vm ? vm->name_lookup_miss : 0; }

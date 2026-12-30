@@ -33,7 +33,9 @@ typedef struct ogs2_vm_event {
     /* 打桩 opcode 的已求值参数：首个字符串参数进 text（如 BG/CHARA 资源名、
        MENU_BTN 标签），第二个进 aux（MENU_BTN 说明文），
        整数参数按序进 args（字符串参数位置填 0）。 */
-    int32_t args[16];
+    int32_t args[32];
+    uint8_t text_buf[512];
+    uint8_t aux_buf[512];
     uint32_t arg_count;
     /* 参数存在位图：脚本省略的参数（节点数 -1）对应位为 0，args 填 0。
        宿主必须用它区分「省略」与「显式 0」——如 CHARA visible 省略
@@ -75,6 +77,7 @@ ogs2_vm_status ogs2_vm_run(ogs2_vm *vm, uint32_t max_steps,
 /* 选择肢（SEL_END 后有效）。文本为原始字节，不打印由调用方决定。 */
 uint32_t ogs2_vm_choice_count(const ogs2_vm *vm);
 int ogs2_vm_choice_enabled(const ogs2_vm *vm, uint32_t index);
+uint32_t ogs2_vm_choice_color(const ogs2_vm *vm, uint32_t index);
 /* 选择肢文本原始字节，越界返回 OGS2_ERR_RANGE。 */
 ogs2_err ogs2_vm_choice_text(const ogs2_vm *vm, uint32_t index,
                              const uint8_t **ptr, size_t *len);
@@ -92,6 +95,8 @@ ogs2_err ogs2_vm_get_str_var(const ogs2_vm *vm, int32_t index,
 /* 执行/打桩计数（opcode >= 1024 返回 0）。 */
 uint32_t ogs2_vm_exec_count(const ogs2_vm *vm, uint32_t opcode);
 uint32_t ogs2_vm_stub_count(const ogs2_vm *vm, uint32_t opcode);
+uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm);
+uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm);
 const char *ogs2_vm_script_name(const ogs2_vm *vm);
 
 /* 存读档：自定格式（原版存档格式未逆出，不兼容原版 System.sav/data%02d.sav）。
