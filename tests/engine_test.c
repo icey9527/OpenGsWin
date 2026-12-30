@@ -636,7 +636,7 @@ static void test_layers(void)
         CHECK(ogs2_engine_book_hover(e) == 0);
         ogs2_engine_update(e, 2000);
         fb = ogs2_engine_frame(e);
-        CHECK(px_at(fb, 400, 110) == ogs2_rgb565(255, 0, 255)); /* 书 */
+        CHECK(((px_at(fb, 400, 110) >> 11) & 31) == 31); /* 书+光晕加算 */
         CHECK(px_at(fb, 320, 285) == ogs2_rgb565(255, 0, 255)); /* 说明文条 */
         ogs2_engine_tap(e, 400, 110);
         CHECK(!ogs2_engine_book_active(e));
@@ -1318,6 +1318,126 @@ static void test_button_effects(void)
             free(buf);
             CHECK(ogs2_engine_command(e, 7) == 1); /* 重播 logo 回 TITLE */
             CHECK(strcmp(ogs2_engine_script_name(e), "TITLE") == 0);
+            ogs2_engine_free(e);
+        }
+        /* SYSG400 鉴赏：合成 401 图集/402 索引图，V2539=1 解锁块7 */
+        {
+            uint32_t ops2[8]; tbuf bodies2[8]; int n2 = 0, xx, yy;
+            uint8_t *scw_sysg, *g400, *g401, *g402, *pak2;
+            size_t l_scw, l400, l401, l402, lpak2;
+            pak_entry_in ent2[5];
+            ogs2_engine *e;
+            const ogs2_fb *fb;
+            memset(bodies2, 0, sizeof(bodies2));
+            /* SET V2539 = 1 */
+            ops2[n2] = 96;
+            tb32(&bodies2[n2], 1);
+            tb32(&bodies2[n2], 4 | (1u << 16)); /* kind4 subkind1 */
+            tb32(&bodies2[n2], 2539); tb32(&bodies2[n2], 0x1D);
+            tb32(&bodies2[n2], 0); tb32(&bodies2[n2], 0);
+            tb32(&bodies2[n2], 0); tb32(&bodies2[n2], 0);
+            tb32(&bodies2[n2], 0);
+            tb32(&bodies2[n2], 0x2F);
+            tb32(&bodies2[n2], 1);
+            tb32(&bodies2[n2], 1 | (1u << 16));
+            tb32(&bodies2[n2], 1); tb32(&bodies2[n2], 0x1D);
+            tb32(&bodies2[n2], 0); tb32(&bodies2[n2], 0);
+            tb32(&bodies2[n2], 0); tb32(&bodies2[n2], 0);
+            tb32(&bodies2[n2], 0);
+            n2++;
+            ops2[n2] = 83; tb_arg_int(&bodies2[n2], 1); n2++; /* BTN_EN */
+            ops2[n2] = 103; tb32(&bodies2[n2], 6);
+            tb32(&bodies2[n2], 0xFFFFFFFFu); n2++; /* MSG */
+            ops2[n2] = 2; n2++;
+            scw_sysg = make_scw(ops2, bodies2, n2, strs, 11, &l_scw);
+            for (xx = 0; xx < n2; xx++) free(bodies2[xx].d);
+            g400 = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &l400);
+            g401 = make_grp_solid(800, 648, 32, 0, 0, 0, 255, &l401);
+            /* 401: 块7 src(0,0,73,92) 红；说明条 src(632,446) 绿；
+               退出 src(0,580) 黄 / (0,614) 青（BGRA 字节序） */
+            for (yy = 0; yy < 92; yy++)
+                for (xx = 0; xx < 73; xx++) {
+                    uint8_t *q = g401 + 40 + (yy * 800 + xx) * 4;
+                    q[0] = 0; q[1] = 0; q[2] = 255;
+                }
+            for (yy = 446; yy < 476; yy++)
+                for (xx = 632; xx < 858 && xx < 800; xx++) {
+                    uint8_t *q = g401 + 40 + (yy * 800 + xx) * 4;
+                    q[0] = 0; q[1] = 255; q[2] = 0;
+                }
+            for (yy = 580; yy < 614; yy++)
+                for (xx = 0; xx < 100; xx++) {
+                    uint8_t *q = g401 + 40 + (yy * 800 + xx) * 4;
+                    q[0] = 0; q[1] = 255; q[2] = 255;
+                }
+            for (yy = 614; yy < 648; yy++)
+                for (xx = 0; xx < 100; xx++) {
+                    uint8_t *q = g401 + 40 + (yy * 800 + xx) * 4;
+                    q[0] = 255; q[1] = 255; q[2] = 0;
+                }
+            g401[40 + 2] = 0; /* 左上角保持色键黑 */
+            g402 = make_grp_solid(800, 600, 8, 0, 0, 0, 255, &l402);
+            memset(g402 + 40 + 1024, 0, 800u * 600u);
+            for (yy = 105; yy < 197; yy++)
+                for (xx = 118; xx < 191; xx++)
+                    g402[40 + 1024 + yy * 800 + xx] = 0x21 + 7;
+            ent2[0] = (pak_entry_in){"BSYSG", scw_sysg, l_scw};
+            ent2[1] = (pak_entry_in){"SYSG400", g400, l400};
+            ent2[2] = (pak_entry_in){"SYSG401", g401, l401};
+            ent2[3] = (pak_entry_in){"SYSG402", g402, l402};
+            ent2[4] = (pak_entry_in){"BGIMG", bg, lbg};
+            pak2 = make_pak(ent2, 5, &lpak2);
+            e = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak2, lpak2) ==
+                  OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "BSYSG") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            CHECK(ogs2_engine_command(e, 10) == 1); /* F7 进入鉴赏 */
+            CHECK(ogs2_engine_sysg400_active(e));
+            for (k = 0; k < 60; k++) ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 150, 150) == ogs2_rgb565(255, 0, 0));
+            /* 图块7 红贴出（dst 118,105） */
+            CHECK(px_at(fb, 700, 573) == ogs2_rgb565(255, 255, 0));
+            /* 退出 chip 黄 */
+            ogs2_engine_hover(e, 150, 150);
+            CHECK(ogs2_engine_sysg400_hover(e) == 7); /* 402 索引命中 */
+            for (k = 0; k < 40; k++) ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 400, 575) == ogs2_rgb565(0, 255, 0));
+            /* 说明条绿（dst 290,560）淡入完成 */
+            ogs2_engine_hover(e, 700, 573);
+            fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 700, 573) == ogs2_rgb565(0, 255, 255));
+            /* 退出 chip 悬停青 */
+            ogs2_engine_sysg400_move(e, 1);
+            CHECK(ogs2_engine_sysg400_hover(e) == 7); /* warp 到块7 */
+            ogs2_engine_tap(e, 700, 573); /* 左键退出 chip */
+            CHECK(!ogs2_engine_sysg400_active(e));
+            ogs2_engine_free(e);
+            free(scw_sysg); free(g400); free(g401); free(g402);
+            free(pak2);
+        }
+        /* BOOK 光晕加色：悬停后书上方背景被光晕提亮 */
+        {
+            ogs2_engine *e = ogs2_engine_new();
+            const ogs2_fb *fb;
+            uint16_t before, after;
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) ==
+                  OGS2_OK);
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, syspak, lsys) ==
+                  OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "BBOOK") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            for (k = 0; k < 60; k++) ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            before = px_at(fb, 398, 40);
+            ogs2_engine_hover(e, 400, 110);
+            for (k = 0; k < 200; k++) ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            after = px_at(fb, 398, 40);
+            CHECK(after != before); /* 光晕加算像素变化 */
+            CHECK(((after >> 11) & 31) > ((before >> 11) & 31));
             ogs2_engine_free(e);
         }
         free(syspak);

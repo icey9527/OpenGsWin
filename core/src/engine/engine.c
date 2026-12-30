@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 
 /* === 系统 UI 硬编码集中区（原版 exe 写死，非脚本参数，逆向出处
    docs/fidelity-notes.md）。其余图名/坐标/状态一律脚本 opcode 参数驱动：
@@ -136,8 +137,20 @@ struct ogs2_engine {
     int book_retained;      /* 选中后保留 book 画面至下次 BG */
     int64_t book_fade_until; /* 移出后 BGM0 256 帧淡出停的终点，0 无 */
     int book_hover;
-    int book_alpha[6];      /* 悬停交叉淡化 0..256 */
-    int book_desc_alpha[6]; /* 说明文淡入淡出 0..256 */
+    int book_alpha[6];      /* 悬停交叉淡化 0..256（原版计数 c，±4/帧） */
+    int book_desc_alpha[6]; /* 说明文淡入淡出 0..256（±8/帧） */
+    int book_accum_ms;      /* BOOK 动画 20ms 步进累积（50fps 原版帧） */
+    int book_pulse[6];      /* 稳态光晕脉冲 0..256 ±4/帧 */
+    int book_pulse_dir[6];
+    int book_wander[6][2];  /* 稳态光晕中心游走 ±8 */
+    int book_wander_dir[6][2];
+    int book_frame[6];      /* 游走节拍计数 */
+    int book_glow_alpha[6]; /* 本步光晕加算 alpha（上升/下降/稳态） */
+    uint32_t book_rng;      /* 粒子/抖动随机（LCG，确定性） */
+    ogs2_image book_glow;   /* 400x400 光晕面缓存（大256+小32） */
+    int has_book_glow;
+    struct { int alpha, delay, state, x, y, vy, draw_alpha; }
+        book_part[6][16];   /* 每书16粒子，x/y/vy 为 16.16 定点 */
     int waiting_title;      /* 1=TITLE_A 2=TITLE_B */
     int title_page;         /* TITLE_A 页 0..4，config 持久化（System 尾部） */
     ogs2_settings title_staged; /* TITLE_B 暂存设置，确认才应用 */
@@ -229,8 +242,19 @@ struct ogs2_engine {
     int win_btn_state[7];
     int64_t win_btn_cooldown_until; /* 窗口按钮冷却 20 帧(400ms) */
     int sysg400_active;
-    ogs2_image sysg400;
+    ogs2_image sysg400;     /* 鉴赏底图 */
     int has_sysg400;
+    ogs2_image sysg401;     /* 鉴赏图块图集 */
+    int has_sysg401;
+    ogs2_image sysg402;     /* 8bpp 索引命中图（像素-0x21=图块id） */
+    int has_sysg402;
+    int sysg_unlocked[20];  /* 19 图块 + 全解锁块19 */
+    int sysg_hover;         /* 悬停图块 id，-1 无 */
+    int sysg_desc_alpha;    /* 说明条淡入 0..256+，+8/帧 */
+    int sysg_pulse[20];     /* 悬停脉冲 0..256 ±4/帧 */
+    int sysg_pulse_dir[20];
+    int sysg_exit_hover;    /* 退出 chip 悬停（src y 614） */
+    int sysg_accum_ms;      /* 鉴赏动画 20ms 步进累积 */
     uint8_t *backlog[200];
     size_t backlog_len[200];
     int backlog_count;
@@ -289,6 +313,9 @@ struct ogs2_engine {
 
 void ogs2_engine_choice_move(ogs2_engine *eng, int dir);
 static void engine_reset_run(ogs2_engine *eng);
+static void book_step(ogs2_engine *eng);
+static void book_glow_gen(ogs2_engine *eng);
+static void sysg400_step(ogs2_engine *eng);
 static void set_status(ogs2_engine *eng, const char *s)
 {
     snprintf(eng->status, sizeof(eng->status), "%s", s);
@@ -496,6 +523,9 @@ void ogs2_engine_free(ogs2_engine *eng)
     ogs2_image_free(&eng->choice_bg);
     ogs2_image_free(&eng->choice_glow);
     ogs2_image_free(&eng->sysg400);
+    ogs2_image_free(&eng->sysg401);
+    ogs2_image_free(&eng->sysg402);
+    ogs2_image_free(&eng->book_glow);
     for (i = 0; i < 200; i++) free(eng->backlog[i]);
     ogs2_image_free(&eng->title_atlas);
     ogs2_image_free(&eng->title_strip);
@@ -1546,8 +1576,23 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->book_hover = -1;
         eng->book_retained = 0;
         eng->book_fade_until = 0;
-        for (i = 0; i < 6; i++)
+        for (i = 0; i < 6; i++) {
+            int k;
             eng->book_alpha[i] = eng->book_desc_alpha[i] = 0;
+            eng->book_pulse[i] = eng->book_glow_alpha[i] = 0;
+            eng->book_pulse_dir[i] = 4;
+            eng->book_frame[i] = 0;
+            eng->book_wander[i][0] = eng->book_wander[i][1] = 0;
+            for (k = 0; k < 16; k++) {
+                eng->book_part[i][k].state = -2;
+                eng->book_part[i][k].alpha = 0;
+                eng->book_part[i][k].draw_alpha = 0;
+            }
+        }
+        eng->book_accum_ms = 0;
+        if (!eng->book_rng)
+            eng->book_rng = 0x2545F491u;
+        book_glow_gen(eng); /* 光晕面生成一次缓存 */
         eng->waiting_book = 1;
         start_effect(eng, 18, 0); /* 入场 effect18，转场期不输入 */
         break;
@@ -1766,7 +1811,30 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     }
     /* 系统画面冻结其余 update：TITLE_A/B、SYSG400、backlog 期间
        MSG/auto/转场/动画/VM 全部停住，关闭后恢复。BOOK 只跑自身动画。 */
-    if (eng->waiting_title || eng->sysg400_active || eng->backlog_active)
+    if (eng->sysg400_active) {
+        /* 进出 effect18 转场 + 说明条/脉冲动画（20ms 步进）；
+           其余 update 冻结。转场期不输入（tap/hover/cancel 门控）。 */
+        if (eng->effect_type >= 0) {
+            eng->effect_accum_ms += (int)dt_ms;
+            while (eng->effect_accum_ms >= 25) {
+                eng->effect_accum_ms -= 25;
+                eng->effect_progress += eng->effect_step;
+            }
+            if (eng->effect_progress >= 256) {
+                eng->effect_type = -1;
+                eng->effect_progress = 0;
+            }
+            eng->frame_dirty = 1;
+        } else {
+            eng->sysg_accum_ms += (int)dt_ms;
+            while (eng->sysg_accum_ms >= 20) {
+                eng->sysg_accum_ms -= 20;
+                sysg400_step(eng);
+            }
+        }
+        return;
+    }
+    if (eng->waiting_title || eng->backlog_active)
         return;
     if (eng->movie_active) {
         int distx = eng->movie_x1 - eng->movie_x0;
@@ -1885,36 +1953,13 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
     }
     if (eng->waiting_book) {
-        /* BOOK_SEL 悬停动画：书 alpha 4/帧、说明文 8/帧（50fps 基准） */
-        int i, step_book = (int)dt_ms * 200 / 1000;
-        int step_desc = (int)dt_ms * 400 / 1000;
-        if (step_book < 1)
-            step_book = 1;
-        if (step_desc < 1)
-            step_desc = 1;
-        for (i = 0; i < eng->book_chips; i++) {
-            int target = i == eng->book_hover ? 256 : 0;
-            if (eng->book_alpha[i] < target) {
-                eng->book_alpha[i] += step_book;
-                if (eng->book_alpha[i] > target)
-                    eng->book_alpha[i] = target;
-                eng->frame_dirty = 1;
-            } else if (eng->book_alpha[i] > target) {
-                eng->book_alpha[i] -= step_book;
-                if (eng->book_alpha[i] < target)
-                    eng->book_alpha[i] = target;
-                eng->frame_dirty = 1;
-            }
-            if (eng->book_desc_alpha[i] < target) {
-                eng->book_desc_alpha[i] += step_desc;
-                if (eng->book_desc_alpha[i] > target)
-                    eng->book_desc_alpha[i] = target;
-                eng->frame_dirty = 1;
-            } else if (eng->book_desc_alpha[i] > target) {
-                eng->book_desc_alpha[i] -= step_desc;
-                if (eng->book_desc_alpha[i] < target)
-                    eng->book_desc_alpha[i] = target;
-                eng->frame_dirty = 1;
+        /* BOOK_SEL 动画：20ms 步进累积（原版 50fps 帧，c ±4、
+           说明文 ±8、光晕/粒子同帧推进，见 book_step）。 */
+        if (eng->effect_type < 0) {
+            eng->book_accum_ms += (int)dt_ms;
+            while (eng->book_accum_ms >= 20) {
+                eng->book_accum_ms -= 20;
+                book_step(eng);
             }
         }
         return;
@@ -2212,6 +2257,337 @@ static const int book_src[6][2] = { /* 状态0源左上；状态1在其正上方
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+/* ---------- SYSG400 鉴赏（FUN_0041cec0 初始化 / 0041d8f0 更新） ----------
+   图块表 exe .data 0x45fea8：20 项 {dstX,dstY,w,h,srcX,srcY}（SYSG401
+   源矩形），说明条源表 0x460268：20 项 {srcX,srcY} 226x30。
+   解锁条件（V 变量，kind4）：块0 V2540!=0；块1 V2562!=0；
+   块2-6 V[1050,1150,1250,1350,1450]!=0（表 0x460338）；
+   块7 V2539==1||V2539==3||V2210==1；块8-12 V[2539,2535,2536,2537,
+   2538]==1||V2210==1（表 0x46030c）；块13-18 V[2050,2350,2450,2250,
+   2251,2150]==1（表 0x460320）。全解锁（V2540/1050/1150/1250/1350/
+   1450/2562 全非0）时块0-6 不贴、改贴块19，悬停 id 0-6 重映射 19。 */
+static const int sysg_chips[20][6] = {
+    {508,354,252,180,0,396},{648,123,134,247,272,353},
+    {683,331,98,106,393,59},{502,205,106,167,137,229},
+    {558,260,137,122,0,274},{519,136,84,115,243,238},
+    {586,122,104,188,345,165},{118,105,73,92,0,0},
+    {44,57,101,142,0,92},{253,96,94,78,73,0},
+    {78,211,82,83,167,0},{206,205,60,80,101,78},
+    {307,196,114,95,249,0},{44,340,71,56,101,158},
+    {168,322,48,75,161,83},{271,322,65,76,209,95},
+    {183,479,85,40,172,171},{303,440,71,95,274,95},
+    {425,447,30,82,363,0},{503,117,280,416,520,0}
+};
+static const int sysg_desc_src[20][2] = {
+    {406,536},{406,536},{406,536},{406,536},{406,536},{406,536},
+    {406,536},{632,446},{632,596},{632,506},{632,476},{632,536},
+    {632,566},{406,416},{406,596},{632,416},{406,446},{406,476},
+    {406,506},{632,566}
+};
+
+static int32_t sysg_var(ogs2_engine *eng, int idx)
+{
+    int32_t v = 0;
+    ogs2_vm_get_var(eng->vm, 4, idx, &v);
+    return v;
+}
+
+/* 进入鉴赏时按 V 变量定解锁集（原版初始化时判定一次）。 */
+static void sysg400_compute_unlocked(ogs2_engine *eng)
+{
+    static const int v2_6[5] = {1050, 1150, 1250, 1350, 1450};
+    static const int v8_12[5] = {2539, 2535, 2536, 2537, 2538};
+    static const int v13_18[6] = {2050, 2350, 2450, 2250, 2251, 2150};
+    int i, all = sysg_var(eng, 2540) && sysg_var(eng, 2562);
+    memset(eng->sysg_unlocked, 0, sizeof(eng->sysg_unlocked));
+    for (i = 0; i < 5; i++)
+        if (!sysg_var(eng, v2_6[i]))
+            all = 0;
+    if (all) {
+        eng->sysg_unlocked[19] = 1;
+    } else {
+        eng->sysg_unlocked[0] = sysg_var(eng, 2540) != 0;
+        eng->sysg_unlocked[1] = sysg_var(eng, 2562) != 0;
+        for (i = 0; i < 5; i++)
+            eng->sysg_unlocked[2 + i] = sysg_var(eng, v2_6[i]) != 0;
+    }
+    eng->sysg_unlocked[7] = sysg_var(eng, 2539) == 1 ||
+        sysg_var(eng, 2539) == 3 || sysg_var(eng, 2210) == 1;
+    for (i = 0; i < 5; i++)
+        eng->sysg_unlocked[8 + i] =
+            sysg_var(eng, v8_12[i]) == 1 || sysg_var(eng, 2210) == 1;
+    for (i = 0; i < 6; i++)
+        eng->sysg_unlocked[13 + i] = sysg_var(eng, v13_18[i]) == 1;
+}
+
+/* SYSG402 像素命中：id = 索引 - 0x21；全解锁时 0-6 重映射 19。
+   无索引平面（非 8bpp/缺图）返回 -1（降级无悬停，不崩溃）。 */
+static int sysg400_hit(ogs2_engine *eng, int x, int y)
+{
+    int id;
+    if (!eng->has_sysg402 || !eng->sysg402.index ||
+        x <= 0 || x >= 800 || y <= 0 || y >= 600 ||
+        x >= eng->sysg402.width || y >= eng->sysg402.height)
+        return -1;
+    id = (int)eng->sysg402.index[y * eng->sysg402.width + x] - 0x21;
+    if (eng->sysg_unlocked[19] && id >= 0 && id < 7)
+        id = 19;
+    return id;
+}
+
+/* 鉴赏每帧步进（20ms）：说明条 alpha +8（悬停变化清零）、
+   悬停块脉冲 ±4 双贴（色键 0x20 + 加算 0x122），非悬停衰减 -4。 */
+static void sysg400_step(ogs2_engine *eng)
+{
+    int i;
+    if (eng->sysg_desc_alpha <= 255)
+        eng->sysg_desc_alpha += 8;
+    for (i = 0; i < 20; i++) {
+        if (i == eng->sysg_hover && eng->sysg_unlocked[i]) {
+            eng->sysg_pulse[i] += eng->sysg_pulse_dir[i];
+            if (eng->sysg_pulse[i] < 1) {
+                eng->sysg_pulse[i] = 0;
+                eng->sysg_pulse_dir[i] = 4;
+            } else if (eng->sysg_pulse[i] > 255) {
+                eng->sysg_pulse[i] = 256;
+                eng->sysg_pulse_dir[i] = -4;
+            }
+        } else if (eng->sysg_unlocked[i] && eng->sysg_pulse[i] != 0) {
+            eng->sysg_pulse[i] -= 4;
+            eng->sysg_pulse_dir[i] = 4;
+            if (eng->sysg_pulse[i] < 0)
+                eng->sysg_pulse[i] = 0;
+        }
+    }
+    eng->frame_dirty = 1;
+}
+
+/* ---------- BOOK_SEL 光晕/粒子（FUN_0041dd60/41e110/41ed50/41ebb0） --
+   光晕面 400x400：大光晕 (0,0) r128、小光晕 (256,256) r16，
+   alpha=(int)(255*(1-d/r)^4)，色表按 alpha 索引、通道增量
+   大(1200,600,1800)/小(600,1200,1800)（acc/255 钳 255）。
+   生成一次缓存，避免每帧分配（低配）。 */
+static int book_rand(ogs2_engine *eng)
+{
+    eng->book_rng = eng->book_rng * 1103515245u + 12345u;
+    return (int)((eng->book_rng >> 16) & 0x7FFF);
+}
+
+static void book_glow_gen(ogs2_engine *eng)
+{
+    static const struct { int cx, cy, r, inc[3]; } spots[2] = {
+        {128, 128, 128, {1200, 600, 1800}},
+        {272, 272, 16, {600, 1200, 1800}}
+    };
+    int s, x, y;
+    if (eng->has_book_glow)
+        return;
+    eng->has_book_glow = -1; /* 生成失败不再重试，降级无光晕 */
+    memset(&eng->book_glow, 0, sizeof(eng->book_glow));
+    eng->book_glow.width = 400;
+    eng->book_glow.height = 400;
+    eng->book_glow.has_alpha = 1;
+    eng->book_glow.px = (uint16_t *)calloc(400u * 400u, sizeof(uint16_t));
+    eng->book_glow.alpha = (uint8_t *)calloc(400u * 400u, 1);
+    if (!eng->book_glow.px || !eng->book_glow.alpha) {
+        ogs2_image_free(&eng->book_glow);
+        return;
+    }
+    for (s = 0; s < 2; s++) {
+        for (y = 0; y < spots[s].r * 2; y++) {
+            for (x = 0; x < spots[s].r * 2; x++) {
+                int dx = x - spots[s].r, dy = y - spots[s].r;
+                int d2 = dx * dx + dy * dy, r = spots[s].r;
+                double t, a;
+                int alpha, ch[3], k;
+                size_t idx;
+                if (d2 >= r * r)
+                    continue;
+                t = 1.0 - sqrt((double)d2) / (double)r;
+                a = 255.0 * t * t * t * t;
+                alpha = (int)a;
+                if (alpha <= 0)
+                    continue;
+                if (alpha > 255)
+                    alpha = 255;
+                for (k = 0; k < 3; k++) {
+                    ch[k] = alpha * spots[s].inc[k] / 255;
+                    if (ch[k] > 255)
+                        ch[k] = 255;
+                }
+                idx = (size_t)(spots[s].cy - r + y) * 400 +
+                      (spots[s].cx - r + x);
+                eng->book_glow.px[idx] =
+                    ogs2_rgb565(ch[0], ch[1], ch[2]);
+                eng->book_glow.alpha[idx] = 255; /* 色表已含 alpha 缩放，加算不再乘 alpha 平面 */
+            }
+        }
+    }
+    eng->has_book_glow = 1;
+}
+
+/* 粒子生成（FUN_0041e9e0）：alpha0，delay 16..105，
+   state = c>95 ? -1(等待) : -2(未启用)；x=cx-65..cx+46，
+   y=cy-16..cy-5，vy=-(0.5..10.5)px/帧（16.16 定点）。 */
+static void book_part_spawn(ogs2_engine *eng, int book, int idx)
+{
+    const int *r = book_rects[book];
+    int cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+    eng->book_part[book][idx].alpha = 0;
+    eng->book_part[book][idx].delay = book_rand(eng) % 0x5A + 0x10;
+    eng->book_part[book][idx].state =
+        eng->book_alpha[book] > 0x5F ? -1 : -2;
+    eng->book_part[book][idx].x =
+        (cx + book_rand(eng) % 0x70 - 0x41) << 16;
+    eng->book_part[book][idx].y =
+        (cy + book_rand(eng) % 0xC - 0x10) << 16;
+    eng->book_part[book][idx].vy = -0x8000 - book_rand(eng) % 0xA0000;
+    eng->book_part[book][idx].draw_alpha = 0;
+}
+
+/* c 上升到 96 时启用粒子（FUN_0041e910）：前8 delay=rand%16，
+   后8 delay+=rand%96+32。 */
+static void book_part_activate(ogs2_engine *eng, int book)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        if (eng->book_part[book][i].state == -2) {
+            book_part_spawn(eng, book, i);
+            eng->book_part[book][i].delay = book_rand(eng) % 16;
+            eng->book_part[book][i].state = -1;
+        }
+    }
+    for (i = 8; i < 16; i++) {
+        if (eng->book_part[book][i].state == -2) {
+            book_part_spawn(eng, book, i);
+            eng->book_part[book][i].delay +=
+                book_rand(eng) % 0x60 + 0x20;
+            eng->book_part[book][i].state = -1;
+        }
+    }
+}
+
+/* 粒子步进（FUN_0041ebb0）：-1 delay--→0；0 alpha+8 升至>255 转1
+   (alpha=320)；1 y+=vy 上升，alpha 衰减（c<256 时 -4，否则
+   |y-cy|>48 时 -2；alpha<96 再 -2），<1 重生。 */
+static void book_part_step(ogs2_engine *eng, int book)
+{
+    const int *r = book_rects[book];
+    int cy = r[1] + r[3] / 2, i;
+    for (i = 0; i < 16; i++) {
+        int st = eng->book_part[book][i].state;
+        if (st == -1) {
+            if (--eng->book_part[book][i].delay <= 0) {
+                eng->book_part[book][i].delay = 0;
+                eng->book_part[book][i].state = 0;
+            }
+            eng->book_part[book][i].draw_alpha = 0;
+        } else if (st == 0) {
+            int a;
+            eng->book_part[book][i].alpha += 8;
+            a = book_rand(eng) % 16 + eng->book_part[book][i].alpha;
+            if (a > 255) {
+                eng->book_part[book][i].state = 1;
+                eng->book_part[book][i].alpha = 0x140;
+            }
+            eng->book_part[book][i].draw_alpha = a > 255 ? 255 : a;
+        } else if (st == 1) {
+            int a;
+            eng->book_part[book][i].y += eng->book_part[book][i].vy;
+            if (eng->book_alpha[book] < 256)
+                eng->book_part[book][i].alpha -= 4;
+            else if (abs((eng->book_part[book][i].y >> 16) - cy) > 0x30)
+                eng->book_part[book][i].alpha -= 2;
+            if (eng->book_part[book][i].alpha < 0x60)
+                eng->book_part[book][i].alpha -= 2;
+            a = eng->book_part[book][i].alpha < 1 ? 0 :
+                book_rand(eng) % 8 + eng->book_part[book][i].alpha;
+            eng->book_part[book][i].draw_alpha = a > 255 ? 255 : a;
+            if (eng->book_part[book][i].alpha < 1)
+                book_part_spawn(eng, book, i);
+        } else {
+            eng->book_part[book][i].draw_alpha = 0;
+        }
+    }
+}
+
+/* BOOK 每帧步进（20ms）：c ±4（悬停升/移出降）、说明文 ±8、
+   c>96 光晕 alpha（上升 c-96-rand%16 / 下降 2c-160-rand%16 /
+   稳态 256-pulse/2，pulse ±4、中心游走 ±8）、粒子。 */
+static void book_step(ogs2_engine *eng)
+{
+    int i;
+    for (i = 0; i < eng->book_chips; i++) {
+        int hover = i == eng->book_hover;
+        int target = hover ? 256 : 0;
+        if (eng->book_desc_alpha[i] < target) {
+            eng->book_desc_alpha[i] += 8;
+            if (eng->book_desc_alpha[i] > target)
+                eng->book_desc_alpha[i] = target;
+        } else if (eng->book_desc_alpha[i] > target) {
+            eng->book_desc_alpha[i] -= 8;
+            if (eng->book_desc_alpha[i] < target)
+                eng->book_desc_alpha[i] = target;
+        }
+        if (hover && eng->book_alpha[i] < 256) {
+            eng->book_alpha[i] += 4;
+            if (eng->book_alpha[i] == 0x60)
+                book_part_activate(eng, i);
+            if (eng->book_alpha[i] > 255) {
+                eng->book_alpha[i] = 256;
+                eng->book_pulse[i] = 0;
+                eng->book_pulse_dir[i] = 4;
+                eng->book_frame[i] = 0;
+                eng->book_wander[i][0] = eng->book_wander[i][1] = 0;
+                eng->book_wander_dir[i][0] = 1;
+                eng->book_wander_dir[i][1] = -1;
+            }
+            eng->book_glow_alpha[i] = eng->book_alpha[i] > 96 ?
+                eng->book_alpha[i] - 96 - book_rand(eng) % 16 : 0;
+        } else if (!hover && eng->book_alpha[i] > 0) {
+            eng->book_alpha[i] -= 4;
+            eng->book_glow_alpha[i] = eng->book_alpha[i] > 96 ?
+                eng->book_alpha[i] * 2 - 160 - book_rand(eng) % 16 : 0;
+            if (eng->book_alpha[i] < 1) {
+                int k;
+                eng->book_alpha[i] = 0;
+                eng->book_glow_alpha[i] = 0;
+                for (k = 0; k < 16; k++)
+                    if (eng->book_part[i][k].state < 0)
+                        eng->book_part[i][k].state = -2;
+            }
+        } else if (hover && eng->book_alpha[i] >= 256) {
+            eng->book_pulse[i] += eng->book_pulse_dir[i];
+            if (eng->book_pulse[i] == 0 || eng->book_pulse[i] == 256)
+                eng->book_pulse_dir[i] = -eng->book_pulse_dir[i];
+            if ((eng->book_frame[i] % 4) == 0) {
+                eng->book_wander[i][0] += eng->book_wander_dir[i][0];
+                if (eng->book_wander[i][0] == -8 ||
+                    eng->book_wander[i][0] == 8)
+                    eng->book_wander_dir[i][0] =
+                        -eng->book_wander_dir[i][0];
+            }
+            if ((eng->book_frame[i] + 1) % 6 == 0) {
+                eng->book_wander[i][1] += eng->book_wander_dir[i][1];
+                if (eng->book_wander[i][1] == -8 ||
+                    eng->book_wander[i][1] == 8)
+                    eng->book_wander_dir[i][1] =
+                        -eng->book_wander_dir[i][1];
+            }
+            eng->book_frame[i] += 2;
+            eng->book_glow_alpha[i] = 256 - eng->book_pulse[i] / 2;
+        } else {
+            eng->book_glow_alpha[i] = 0;
+        }
+        if (eng->book_glow_alpha[i] < 0)
+            eng->book_glow_alpha[i] = 0;
+        if (eng->book_glow_alpha[i] > 255)
+            eng->book_glow_alpha[i] = 255;
+        book_part_step(eng, i);
+    }
+    eng->frame_dirty = 1;
 }
 
 /* TITLE_A 页签 dst 左上表 0x45fe60，30x54。 */
@@ -2600,6 +2976,53 @@ static int win_btn_enabled(ogs2_engine *eng, int btn)
     }
 }
 
+/* 进入鉴赏：载 SYSG400 底图/401 图集/402 索引命中图，进出
+   effect18 转场。原版任一载图失败不进入；移植降级：400 缺失
+   不进入（现行为），401/402 缺失保持现行为整图进入（无图块/
+   无悬停，退出 chip 仍可点），不崩溃。 */
+static int sysg400_open(ogs2_engine *eng)
+{
+    int i;
+    if (!eng->has_sysg400) {
+        if (!load_image(eng, &eng->sysg400,
+                        (const uint8_t *)"SYSG400", 7, NULL))
+            return 0;
+        eng->has_sysg400 = 1;
+    }
+    if (!eng->has_sysg401)
+        eng->has_sysg401 = load_image(eng, &eng->sysg401,
+            (const uint8_t *)"SYSG401", 7, NULL) ? 1 : -1;
+    if (!eng->has_sysg402)
+        eng->has_sysg402 = load_image(eng, &eng->sysg402,
+            (const uint8_t *)"SYSG402", 7, NULL) ? 1 : -1;
+    sysg400_compute_unlocked(eng);
+    eng->sysg_hover = -1;
+    eng->sysg_desc_alpha = 0;
+    eng->sysg_exit_hover = 0;
+    eng->sysg_accum_ms = 0;
+    for (i = 0; i < 20; i++) {
+        eng->sysg_pulse[i] = 0;
+        eng->sysg_pulse_dir[i] = 4;
+    }
+    (void)ogs2_engine_frame(eng); /* 快照当前画面供转场 */
+    eng->sysg400_active = 1;
+    eng->win_btn_state[4] = 2;
+    start_effect(eng, 18, -1);
+    play_ui_se(eng, "SSE003");
+    eng->frame_dirty = 1;
+    return 1;
+}
+
+static void sysg400_close(ogs2_engine *eng)
+{
+    (void)ogs2_engine_frame(eng); /* 快照鉴赏画面供转场 */
+    eng->sysg400_active = 0;
+    eng->win_btn_state[4] = 0;
+    start_effect(eng, 18, -1);
+    play_ui_se(eng, "SSE002");
+    eng->frame_dirty = 1;
+}
+
 /* 门控/冷却失败落穿 return 0，仅成功消费 return 1。 */
 static int win_btn_tap(ogs2_engine *eng, int x, int y)
 {
@@ -2636,15 +3059,8 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
         play_ui_se(eng, "SSE003");
         break;
     case 4:
-        if (!eng->has_sysg400) {
-            if (!load_image(eng, &eng->sysg400,
-                            (const uint8_t *)"SYSG400", 7, NULL))
-                return 0; /* 载图失败不进入，落穿 */
-            eng->has_sysg400 = 1;
-        }
-        eng->sysg400_active = 1;
-        eng->win_btn_state[4] = 2;
-        play_ui_se(eng, "SSE003");
+        if (!sysg400_open(eng))
+            return 0; /* 载图失败不进入，落穿 */
         break;
     case 5: {
         const uint8_t *data = NULL;
@@ -2740,12 +3156,11 @@ return;
 if (eng->waiting_title == 1) { title_a_tap(eng, x, y); return; }
 if (eng->waiting_title == 2) { title_b_tap(eng, x, y); return; }
 if (eng->sysg400_active) {
-/* 退出 chip (686,556,100x34) 或 btn4 左键退出（SSE002），其余忽略 */
-if (in_rect(x, y, 686, 556, 100, 34) || win_btn_hit(eng, x, y) == 4) {
-eng->sysg400_active = 0;
-eng->win_btn_state[4] = 0;
-play_ui_se(eng, "SSE002");
-}
+/* 退出 chip (686,556,100x34) 或 btn4 左键退出（SSE002），其余忽略；
+   进出转场期不输入 */
+if (eng->effect_type < 0 &&
+    (in_rect(x, y, 686, 556, 100, 34) || win_btn_hit(eng, x, y) == 4))
+sysg400_close(eng);
 return;
 }
 if (eng->backlog_active) {
@@ -2901,9 +3316,8 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
     if (!eng || eng->done) return;
     eng->frame_dirty = 1;
     if (eng->sysg400_active) {
-        eng->sysg400_active = 0;
-        eng->win_btn_state[4] = 0;
-        play_audio(eng, OGS2_AUDIO_SE, (const uint8_t *)"SSE002", 6, 0);
+        if (eng->effect_type < 0)
+            sysg400_close(eng); /* 右键退出 + SSE002 + effect18 */
         return;
     }
     if (eng->backlog_active && !eng->waiting_title && !eng->waiting_book) {
@@ -3062,6 +3476,11 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
         eng->frame_dirty = 1;
         return 1;
     }
+    if (cmd == 10 && eng->sysg400_active) {
+        if (eng->effect_type < 0)
+            sysg400_close(eng);
+        return 1;
+    }
     if (command_blocked(eng))
         return 0;
     eng->frame_dirty = 1;
@@ -3082,6 +3501,10 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
             return 1;
         }
         return 0;
+    case 10: /* 鉴赏（原版 F7/窗口按钮4） */
+        if (!win_btn_enabled(eng, 4))
+            return 0;
+        return sysg400_open(eng);
     case 8: return ogs2_engine_toggle_auto(eng);
     case 9: return ogs2_engine_toggle_skip(eng);
     default: return 0;
@@ -3471,6 +3894,34 @@ if (a > 0)
 ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1] - r[3], r[2], r[3], a);
 }
+if (eng->has_book_glow == 1) {
+for (i = 0; i < eng->book_chips; i++) {
+const int *r = book_rects[i];
+int cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+int c = eng->book_alpha[i], k;
+if (c > 96 && eng->book_glow_alpha[i] > 0) {
+/* 上升 224/src(16,16)、下降 256/src(0,0)、稳态 224+游走；
+   中心 y 上移 (c-128)/8 */
+int steady = c >= 256 && i == eng->book_hover;
+int falling = i != eng->book_hover;
+int size = falling ? 256 : 224;
+int src = falling ? 0 : 16;
+int gx = cx - size / 2 + (steady ? eng->book_wander[i][0] : 0);
+int gy = cy - (c - 128) / 8 - size / 2 +
+(steady ? eng->book_wander[i][1] : 0);
+ogs2_fb_blit_rect_add(&eng->fb, &eng->book_glow, gx, gy,
+src, src, size, size, eng->book_glow_alpha[i]);
+}
+for (k = 0; k < 16; k++) {
+int da = eng->book_part[i][k].draw_alpha;
+if (da > 0 && eng->book_part[i][k].state >= 0)
+ogs2_fb_blit_rect_add(&eng->fb, &eng->book_glow,
+eng->book_part[i][k].x >> 16,
+eng->book_part[i][k].y >> 16,
+256, 256, 32, 32, da);
+}
+}
+}
 for (i = 0; i < eng->book_chips; i++) {
 /* 说明文条图 SYSG600 内美术，dst (313,278) 220x34，淡入淡出 */
 int a = eng->book_desc_alpha[i];
@@ -3605,8 +4056,39 @@ blit_rect_trans(&eng->fb, &eng->cursor_img, 690, 540,
 eng->frame_dirty = 1; /* 光标动画需持续重绘 */
 }
 }
-if (eng->sysg400_active && eng->has_sysg400)
+if (eng->sysg400_active && eng->has_sysg400) {
+int si;
 ogs2_fb_blit_alpha(&eng->fb, &eng->sysg400, 0, 0, 255);
+if (eng->has_sysg401 == 1) {
+/* 已解锁图块色键贴（模式 0x20）；悬停/衰减中再加算贴
+   （模式 0x122，alpha=脉冲） */
+for (si = 0; si < 20; si++) {
+const int *c = sysg_chips[si];
+if (!eng->sysg_unlocked[si])
+continue;
+ogs2_fb_blit_rect_key(&eng->fb, &eng->sysg401, c[0], c[1],
+c[4], c[5], c[2], c[3]);
+if (eng->sysg_pulse[si] > 0)
+ogs2_fb_blit_rect_add(&eng->fb, &eng->sysg401, c[0], c[1],
+c[4], c[5], c[2], c[3],
+eng->sysg_pulse[si] > 255 ? 255 : eng->sysg_pulse[si]);
+}
+/* 说明条 dst(290,560) 226x30，alpha+8 淡入（模式1）；
+   未解锁/无悬停贴默认条 src(406,626) */
+{
+int da = eng->sysg_desc_alpha > 255 ? 255 : eng->sysg_desc_alpha;
+const int *ds = (eng->sysg_hover >= 0 && eng->sysg_hover < 20 &&
+eng->sysg_unlocked[eng->sysg_hover]) ?
+sysg_desc_src[eng->sysg_hover] : (const int[]){406, 626};
+if (da > 0)
+ogs2_fb_blit_rect_alpha(&eng->fb, &eng->sysg401, 290, 560,
+ds[0], ds[1], 226, 30, da);
+}
+/* 退出 chip dst(686,556,100,34) src(0,580) 悬停(0,614) */
+ogs2_fb_blit_rect_key(&eng->fb, &eng->sysg401, 686, 556, 0,
+eng->sysg_exit_hover ? 614 : 580, 100, 34);
+}
+}
 if (eng->waiting_choice && !eng->waiting_title && !eng->waiting_book && !eng->backlog_active) {
 uint32_t ci, count = ogs2_engine_choice_count(eng);
 if (eng->choice_bg_state == 0) {
@@ -3941,6 +4423,44 @@ int ogs2_engine_book_active(const ogs2_engine *eng)
 int ogs2_engine_book_hover(const ogs2_engine *eng)
 {
     return eng ? eng->book_hover : -1;
+}
+
+int ogs2_engine_sysg400_active(const ogs2_engine *eng)
+{
+    return eng ? eng->sysg400_active : 0;
+}
+
+int ogs2_engine_sysg400_hover(const ogs2_engine *eng)
+{
+    return eng ? eng->sysg_hover : -1;
+}
+
+/* 键盘上下 warp（原版 FUN_004163c0/16400 在 chip 间移光标）：
+   在退出 chip 与已解锁图块间循环，悬停随之切换。方向映射
+   dir>0 下一个、dir<0 上一个（未确证，见 docs）。 */
+void ogs2_engine_sysg400_move(ogs2_engine *eng, int dir)
+{
+    int ids[21], n = 0, i, cur = -1;
+    if (!eng || !eng->sysg400_active || eng->effect_type >= 0 || !dir)
+        return;
+    ids[n++] = -2; /* 退出 chip */
+    for (i = 0; i < 20; i++)
+        if (eng->sysg_unlocked[i])
+            ids[n++] = i;
+    for (i = 0; i < n; i++) {
+        int id = ids[i];
+        if ((id == -2 && eng->sysg_exit_hover) ||
+            (id >= 0 && id == eng->sysg_hover))
+            cur = i;
+    }
+    cur = cur < 0 ? (dir > 0 ? 0 : n - 1)
+                  : (cur + (dir > 0 ? 1 : -1) + n) % n;
+    eng->sysg_exit_hover = ids[cur] == -2;
+    if (ids[cur] != eng->sysg_hover) {
+        eng->sysg_hover = ids[cur] >= 0 ? ids[cur] : -1;
+        eng->sysg_desc_alpha = 0;
+    }
+    eng->frame_dirty = 1;
 }
 
 void ogs2_engine_book_rect(const ogs2_engine *eng, uint32_t index,
@@ -4406,6 +4926,23 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
                 eng->choice_cursor = found;
                 eng->choice_glow_dir_arr[found] = 3; /* 步长重置 2 */
             }
+            eng->frame_dirty = 1;
+        }
+        return;
+    }
+    if (eng->sysg400_active) {
+        int id, exit_hover;
+        if (eng->effect_type >= 0)
+            return; /* 转场期不输入 */
+        id = sysg400_hit(eng, x, y);
+        exit_hover = in_rect(x, y, 686, 556, 100, 34);
+        if (id != eng->sysg_hover) {
+            eng->sysg_hover = id;
+            eng->sysg_desc_alpha = 0; /* 说明条重新淡入 */
+            eng->frame_dirty = 1;
+        }
+        if (exit_hover != eng->sysg_exit_hover) {
+            eng->sysg_exit_hover = exit_hover;
             eng->frame_dirty = 1;
         }
         return;

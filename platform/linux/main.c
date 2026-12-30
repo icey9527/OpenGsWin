@@ -480,6 +480,8 @@ static void action_move(shell *sh, int dir)
     uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open) {
         sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+    } else if (ogs2_engine_sysg400_active(sh->eng)) {
+        ogs2_engine_sysg400_move(sh->eng, dir);
     } else if (ogs2_engine_book_active(sh->eng)) {
         int x, y, w, h;
         sh->choice_sel = (sh->choice_sel + dir + 6) % 6;
@@ -696,6 +698,7 @@ int main(int argc, char **argv)
                 case SDLK_a: ogs2_engine_toggle_auto(sh.eng); break;
                 case SDLK_k: ogs2_engine_toggle_skip(sh.eng); break;
                 case SDLK_t: ogs2_engine_command(sh.eng, 4); break;
+                case SDLK_F7: ogs2_engine_command(sh.eng, 10); break;
                 case SDLK_m: case SDLK_TAB:
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;

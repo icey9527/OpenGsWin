@@ -173,6 +173,11 @@ void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
                                 int *x, int *y, int *w, int *h);
 int ogs2_engine_book_active(const ogs2_engine *eng);
 int ogs2_engine_book_hover(const ogs2_engine *eng);
+/* SYSG400 鉴赏：active/悬停图块 id（-1 无）；上下 warp 在退出
+   chip 与已解锁图块间循环。进入走 command 10（F7/窗口按钮4）。 */
+int ogs2_engine_sysg400_active(const ogs2_engine *eng);
+int ogs2_engine_sysg400_hover(const ogs2_engine *eng);
+void ogs2_engine_sysg400_move(ogs2_engine *eng, int dir);
 void ogs2_engine_book_rect(const ogs2_engine *eng, uint32_t index,
                            int *x, int *y, int *w, int *h);
 /* TITLE_A=1 / TITLE_B=2 系统画面等待中，0 无。 */
