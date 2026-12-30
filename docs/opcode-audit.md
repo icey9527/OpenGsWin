@@ -21,7 +21,7 @@
 |89|PAUSE|skip 直通/auto 1000ms/等点按|一致|
 |91|FILL|起始,个数,值；原版差一，填满末槽拒绝|照抄差一|
 |96|SET|左 V/G，assign_op 0x2f/0x3e-0x46|kind16 拒绝，算术回绕|
-|103|MSG|正文索引+语音索引；逐字/skip/auto/语音|skip2 不阻塞不播，skip1 瞬显，auto 定时表，推进停语音|
+|103/104|MSG|正文索引+语音索引；逐字/skip/auto/语音|skip2 不阻塞不播，skip1 瞬显，auto 定时表，推进停语音|
 |118|BG|name,dstX,dstY,srcX,srcY；成功后清 slot2/3|成功后清层+thumbs|
 |119|SPRITE|slot,name,dstX,dstY,srcX,srcY；只加载不绘制，槽别名 0/1/3/5|别名替换对应层不改槽名，ANIM 显示|
 |120|MASK|name slot5 掩膜不绘制|一致，121 同|
@@ -68,6 +68,13 @@
 
 未用 70 个：dispatch 有 handler 125 个，default 131 个原版报错停机；
 移植打桩跳过并计数，unknown_count 回归断言为 0（真 SCR 不触发）。
+其中 VM 流程类未用 opcode 对账（2026-12-31）：11 停机、79 elapsed>arg 跳标签、
+80 写 G[51..55] 日期时间、92 随机赋值、97 字符串赋值、104 MSG 变体（同 103 handler）、
+107 文本/变量指令、142 no-op、145 SEL_START type0（默认色 0xfafafa）、149 跳保存点、
+150/151 窗口类；现实现 92/97/104 已接，79/80/107/145/149 未做（本游戏未用）。
+错误策略偏差【确证】：原版多数 handler 失败后推进跳过（GOTO 标签缺失重执行、
+JUMP_SCR 失败重载旧脚本、CALL 栈满钳制覆盖、RET_SCR 加载失败仍弹栈），
+移植多返回 ERROR 停机，为安全降级，未按原版容错复刻。
 音频通道 BGM2/SE5/VOICE5，dB 衰减公式 clamp((3*cfg-vol)*10,-10000,0)，
 skip 高速延迟登记补播、0x1111 一次性 SE/语音不播。
 System.sav：原版格式（config+G 段），启动读、退出/存档写，旧自定格式迁移读取。

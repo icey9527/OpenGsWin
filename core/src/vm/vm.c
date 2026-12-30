@@ -28,7 +28,9 @@ typedef struct ogs2_node {
     uint16_t subkind;
     int32_t value;
     uint32_t op;
-    uint32_t sub;
+    uint32_t z1;    /* +12 项序号（字符串首项=0 覆盖，FUN_00408e60） */
+    uint32_t sub;   /* +20 跨度/引用标志（=1 时 4084a0 返回下标本身） */
+    uint32_t child; /* +24 下标子项数（408820/4084a0/408c80 循环次数） */
 } ogs2_node;
 
 typedef struct ogs2_if_frame {
@@ -146,7 +148,9 @@ static void node_at(const uint8_t *nodes, uint32_t i, ogs2_node *node)
     node->subkind = ogs2_rd16(p + 2);
     node->value = (int32_t)ogs2_rd32(p + 4);
     node->op = ogs2_rd32(p + 8);
+    node->z1 = ogs2_rd32(p + 12);
     node->sub = ogs2_rd32(p + 20);
+    node->child = ogs2_rd32(p + 24);
 }
 
 /* ---------- 变量 ---------- */
@@ -202,12 +206,119 @@ static ogs2_err str_var_set(ogs2_vm *vm, int32_t index,
     return OGS2_OK;
 }
 
-/* ---------- 表达式求值 ---------- */
+/* ---------- 表达式求值 ----------
+   对照伪 C：FUN_004087a0 整数表（累加器初值 0，逐项
+   FUN_00408820 以该项 op 并入累加器）、FUN_00408a50 二元运算、
+   FUN_004084a0 左值/下标解析、FUN_00408c00/408c80/408e60 字符串表、
+   FUN_004094f0 比较、FUN_00408ed0/4091a0 条件链布尔栈
+   （FUN_004095e0 压栈、FUN_00409660 并入、FUN_00409770 归约）。
+   变量下标：节点 +24 为下标子项数，逐子项累加——子项描述先看
+   变量节点自身的 subkind/value，其后描述节点与子项节点交错推进
+   （原版指针推进方式照抄）；subkind=1 加字面量、0x20 按名查表
+   （命名表未实现，查不到计 miss 并按 0 并入，原版返回失败）、
+   其余递归求子项。真 SCR 普查：子项数恒 1，嵌套仅 G[V[n]] 10 处。 */
 
 static ogs2_err eval_int(ogs2_vm *vm, const ogs2_scw *scw,
                          const uint8_t *nodes, uint32_t count,
                          int32_t *out);
+static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
+                          const uint8_t *nodes, uint32_t count,
+                          uint32_t *pos, int32_t *out);
+static ogs2_err resolve_ref(ogs2_vm *vm, const ogs2_scw *scw,
+                            const uint8_t *nodes, uint32_t count,
+                            uint32_t *pos, int32_t *out);
 
+static ogs2_err apply_binop(uint32_t op, int32_t lhs, int32_t rhs,
+                            int32_t *out)
+{
+    uint32_t a = (uint32_t)lhs, b = (uint32_t)rhs;
+    switch (op) {
+    case 0x1d: *out = (int32_t)(a + b); return OGS2_OK;
+    case 0x1e: *out = (int32_t)(a - b); return OGS2_OK;
+    case 0x1f: *out = (int32_t)(a * b); return OGS2_OK;
+    /* 原版除零/INT_MIN/-1 直接崩；移植降级不崩 */
+    case 0x20:
+        *out = rhs == 0 ? 0
+             : (lhs == INT32_MIN && rhs == -1) ? INT32_MIN : lhs / rhs;
+        return OGS2_OK;
+    case 0x21: *out = (int32_t)(a | b); return OGS2_OK;
+    case 0x22: *out = (int32_t)(a & b); return OGS2_OK;
+    case 0x23: *out = (int32_t)(a ^ b); return OGS2_OK;
+    case 0x33:
+        *out = rhs == 0 ? 0
+             : (lhs == INT32_MIN && rhs == -1) ? 0 : lhs % rhs;
+        return OGS2_OK;
+    case 0x3c: *out = lhs >> (rhs & 31); return OGS2_OK;
+    case 0x3d: *out = (int32_t)(a << (rhs & 31)); return OGS2_OK;
+    case 0x2f: case 0x34: case 0x35: case 0x36: case 0x37:
+    case 0x38: case 0x39: case 0x3e: case 0x3f: case 0x40:
+    case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
+    case 0x46:
+        *out = rhs; return OGS2_OK;
+    default:
+        *out = lhs; return OGS2_OK; /* 未知 op 原版 408a50 返回 0 不改累加器 */
+    }
+}
+
+/* 变量下标子项循环（408820/4084a0/408c80 共用骨架）。
+   nodes[*pos] 为变量节点，调用前 *pos 已越过它；返回下标，
+   *pos 推进到子项节点之后。mode_ref=1 时子项递归走 resolve_ref
+   （4084a0/408c80），否则走 eval_term（408820）。 */
+static ogs2_err var_index(ogs2_vm *vm, const ogs2_scw *scw,
+                          const uint8_t *nodes, uint32_t count,
+                          uint32_t *pos, const ogs2_node *var_node,
+                          int mode_ref, int32_t *out)
+{
+    uint32_t child = var_node->child;
+    uint32_t desc = *pos - 1; /* 描述节点游标，始于变量节点自身 */
+    int32_t index = 0;
+    uint32_t i;
+    if (child == 0) {
+        /* 真数据 child>=1；合成脚本旧节点全零时按字面量下标兼容 */
+        *out = var_node->subkind == 1 ? var_node->value : 0;
+        return OGS2_OK;
+    }
+    if (child > 64)
+        return OGS2_ERR_FORMAT;
+    for (i = 0; i < child; i++) {
+        ogs2_node d;
+        if (desc >= count)
+            return OGS2_ERR_FORMAT;
+        node_at(nodes, desc, &d);
+        if (d.subkind == 1) {
+            index = (int32_t)((uint32_t)index + (uint32_t)d.value);
+            desc++;
+            if (i > 0)
+                (*pos)++;
+        } else if (d.subkind == 0x20) {
+            int32_t named = 0; /* 命名表未实现：miss 按 0（原版失败） */
+            vm->name_lookup_miss++;
+            apply_binop(d.op, index, named, &index);
+            desc++;
+            if (i > 0)
+                (*pos)++;
+        } else {
+            ogs2_node sub_node;
+            int32_t term = 0;
+            ogs2_err err;
+            if (*pos >= count)
+                return OGS2_ERR_FORMAT;
+            node_at(nodes, *pos, &sub_node);
+            if (mode_ref)
+                err = resolve_ref(vm, scw, nodes, count, pos, &term);
+            else
+                err = eval_term(vm, scw, nodes, count, pos, &term);
+            if (err != OGS2_OK)
+                return err;
+            apply_binop(sub_node.op, index, term, &index);
+        }
+    }
+    *out = index;
+    return OGS2_OK;
+}
+
+/* FUN_00408820 单项：字面量 / V/G 变量（解引用）/ 按名查表。
+   返回项值；并入累加器的 op 由调用方按本项节点 op 处理。 */
 static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
                           const uint8_t *nodes, uint32_t count,
                           uint32_t *pos, int32_t *out)
@@ -224,25 +335,13 @@ static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
     case 4:
     case 8: {
         int32_t index;
-        if (node.subkind == 1) {
-            index = node.value;
-        } else if (node.subkind == 4 || node.subkind == 8 ||
-                   node.subkind == 16) {
-            uint32_t sub_count = node.sub;
-            ogs2_err err;
-            if (sub_count == 0 || sub_count > count - *pos)
-                return OGS2_ERR_FORMAT;
-            err = eval_int(vm, scw, nodes + (size_t)*pos * 32, sub_count,
-                           &index);
-            if (err != OGS2_OK)
-                return err;
-            *pos += sub_count;
-        } else {
-            return OGS2_ERR_FORMAT;
-        }
+        ogs2_err err = var_index(vm, scw, nodes, count, pos, &node, 0,
+                                 &index);
+        if (err != OGS2_OK)
+            return err;
         return var_get(vm, node.kind, index, out);
     }
-    case 32: /* 按名查 int 表，查不到返回 0（sub_408820） */
+    case 32: /* 按名查 int 表，命名表未实现：miss 按 0（原版失败） */
         vm->name_lookup_miss++;
         *out = 0;
         return OGS2_OK;
@@ -251,83 +350,91 @@ static ogs2_err eval_term(ogs2_vm *vm, const ogs2_scw *scw,
     }
 }
 
-static ogs2_err apply_binop(uint32_t op, int32_t lhs, int32_t rhs,
-                            int32_t *out)
+/* FUN_004084a0：左值/引用解析。V/G 节点 sub(+20)=1 时返回下标本身，
+   否则返回变量值；S 节点仅 sub=1 时返回下标；kind1 返回
+   apply(累加器入参=0, 值, op)；kind32 仅 sub=1 时按名查表。 */
+static ogs2_err resolve_ref(ogs2_vm *vm, const ogs2_scw *scw,
+                            const uint8_t *nodes, uint32_t count,
+                            uint32_t *pos, int32_t *out)
 {
-    uint32_t a = (uint32_t)lhs, b = (uint32_t)rhs;
-    switch (op) {
-    case 0x1d: *out = (int32_t)(a + b); return OGS2_OK;
-    case 0x1e: *out = (int32_t)(a - b); return OGS2_OK;
-    case 0x1f: *out = (int32_t)(a * b); return OGS2_OK;
-    case 0x20: *out = rhs == 0 ? 0 : (int32_t)(lhs / rhs); return OGS2_OK;
-    case 0x21: *out = (int32_t)(a | b); return OGS2_OK;
-    case 0x22: *out = (int32_t)(a & b); return OGS2_OK;
-    case 0x23: *out = (int32_t)(a ^ b); return OGS2_OK;
-    case 0x33: *out = rhs == 0 ? 0 : (int32_t)(lhs % rhs); return OGS2_OK;
-    case 0x3c: *out = lhs >> (rhs & 31); return OGS2_OK;
-    case 0x3d: *out = (int32_t)(a << (rhs & 31)); return OGS2_OK;
-    case 0x2f: case 0x34: case 0x35: case 0x36: case 0x37:
-    case 0x38: case 0x39: case 0x3e: case 0x3f: case 0x40:
-    case 0x41: case 0x42: case 0x43: case 0x44: case 0x45:
-    case 0x46:
-        *out = rhs; return OGS2_OK;
+    ogs2_node node;
+    if (*pos >= count)
+        return OGS2_ERR_FORMAT;
+    node_at(nodes, *pos, &node);
+    (*pos)++;
+    switch (node.kind) {
+    case 1:
+        return apply_binop(node.op, 0, node.value, out);
+    case 4:
+    case 8: {
+        int32_t index;
+        ogs2_err err = var_index(vm, scw, nodes, count, pos, &node, 1,
+                                 &index);
+        if (err != OGS2_OK)
+            return err;
+        if (node.sub == 1 || node.child == 0) {
+            *out = index;
+            return OGS2_OK;
+        }
+        return var_get(vm, node.kind, index, out);
+    }
+    case 16:
+        if (node.sub != 1 && node.child != 0)
+            return OGS2_ERR_FORMAT;
+        return var_index(vm, scw, nodes, count, pos, &node, 1, out);
+    case 32:
+        if (node.sub != 1 && node.child != 0)
+            return OGS2_ERR_FORMAT;
+        vm->name_lookup_miss++;
+        return apply_binop(node.op, 0, 0, out);
     default:
-        *out = lhs; return OGS2_OK; /* 未知 op 原版跳过不改累加器 */
+        return OGS2_ERR_FORMAT;
     }
 }
 
+/* FUN_004087a0：累加器初值 0，逐项以该项 op 并入（首项 op 同样
+   生效：0x1e 取负、0x1f/0x20/0x22 等得 0、赋值/比较类取项值）。 */
 static ogs2_err eval_int(ogs2_vm *vm, const ogs2_scw *scw,
                          const uint8_t *nodes, uint32_t count, int32_t *out)
 {
     uint32_t pos = 0;
-    int32_t acc;
-    ogs2_node first;
-    ogs2_err err;
-    (void)scw;
+    int32_t acc = 0;
     if (!nodes || count == 0)
         return OGS2_ERR_FORMAT;
-    node_at(nodes, 0, &first);
-    err = eval_term(vm, scw, nodes, count, &pos, &acc);
-    if (err != OGS2_OK)
-        return err;
-    if (first.op == 0x1E) { /* 首项取负 */
-        if (acc == INT32_MIN)
-            return OGS2_ERR_RANGE;
-        acc = -acc;
-    }
     while (pos < count) {
         ogs2_node node;
         int32_t term;
+        ogs2_err err;
         node_at(nodes, pos, &node);
         err = eval_term(vm, scw, nodes, count, &pos, &term);
         if (err != OGS2_OK)
             return err;
-        err = apply_binop(node.op, acc, term, &acc);
-        if (err != OGS2_OK)
-            return err;
+        apply_binop(node.op, acc, term, &acc);
     }
     *out = acc;
     return OGS2_OK;
 }
 
-/* 字符串表达式：字面量 / S 变量 / 标签名拼接，按字节处理。 */
+/* 字符串表达式（408c00/408c80/408e60）：字面量 / S 变量（下标可
+   嵌套）/ 按名引用（命名表未实现，退化为字面字符串本身，与
+   标签名用法一致）。拼接规则：项序号 z1=0 覆盖；其后 op
+   0x1d/0x3e 追加、0x2f 覆盖、其余原版 408e60 返回 0 且调用方
+   忽略——该项不并入。缓冲上限 512（原版 strncpy/strncat 0x200）。 */
 static ogs2_err eval_str(ogs2_vm *vm, const ogs2_scw *scw,
                          const uint8_t *nodes, uint32_t count,
                          uint8_t *buf, size_t cap, size_t *out_len)
 {
-    uint32_t i;
+    uint32_t pos = 0;
     size_t len = 0;
     if (!nodes || count == 0)
         return OGS2_ERR_FORMAT;
-    for (i = 0; i < count; i++) {
+    while (pos < count) {
         ogs2_node node;
         const uint8_t *ptr;
         size_t plen;
-        node_at(nodes, i, &node);
-        if (i > 0 && node.op == 0x2F)
-            len = 0; /* 覆盖 */
-        else if (i > 0 && node.op != 0x1D && node.op != 0x3E)
-            return OGS2_ERR_FORMAT;
+        int overwrite;
+        node_at(nodes, pos, &node);
+        pos++;
         if (node.kind == 2 || node.kind == 32) {
             ogs2_err err;
             if (node.value < 0)
@@ -335,11 +442,16 @@ static ogs2_err eval_str(ogs2_vm *vm, const ogs2_scw *scw,
             err = ogs2_scw_string_at(scw, (uint32_t)node.value, &ptr, &plen);
             if (err != OGS2_OK)
                 return err;
-        } else if (node.kind == 16 && node.subkind == 1) {
-            if (node.value < 0 || node.value >= OGS2_VM_STR_COUNT)
+        } else if (node.kind == 16) {
+            int32_t index;
+            ogs2_err err = var_index(vm, scw, nodes, count, &pos, &node, 1,
+                                     &index);
+            if (err != OGS2_OK)
+                return err;
+            if (index < 0 || index >= OGS2_VM_STR_COUNT)
                 return OGS2_ERR_RANGE;
-            ptr = vm->str_vars[node.value];
-            plen = vm->str_var_lens[node.value];
+            ptr = vm->str_vars[index];
+            plen = vm->str_var_lens[index];
             if (!ptr) {
                 ptr = (const uint8_t *)"";
                 plen = 0;
@@ -347,8 +459,16 @@ static ogs2_err eval_str(ogs2_vm *vm, const ogs2_scw *scw,
         } else {
             return OGS2_ERR_FORMAT;
         }
+        if (node.z1 == 0 || node.op == 0x2F)
+            overwrite = 1;
+        else if (node.op == 0x1D || node.op == 0x3E)
+            overwrite = 0;
+        else
+            continue; /* 原版不并入该项 */
+        if (overwrite)
+            len = 0;
         if (plen > cap - len)
-            return OGS2_ERR_RANGE;
+            plen = cap - len; /* 原版截断到 512 */
         memcpy(buf + len, ptr, plen);
         len += plen;
     }
@@ -356,68 +476,63 @@ static ogs2_err eval_str(ogs2_vm *vm, const ogs2_scw *scw,
     return OGS2_OK;
 }
 
-static int expr_is_string(const uint8_t *nodes, uint32_t count)
-{
-    ogs2_node node;
-    if (!nodes || count == 0)
-        return 0;
-    node_at(nodes, 0, &node);
-    return node.kind == 2 || node.kind == 16 || node.kind == 32;
-}
-
+/* 条件单项比较（408ed0/405a00）：左参须 V/G/S 变量，经 4084a0
+   解析下标后取值；右参整数表达式或字符串表达式；比较符取右参
+   首节点 op（sub_4094f0：34> 35>= 36< 37<= 38!= 39==，
+   字符串只认 ==/!=，其余恒假）。 */
 static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
                          const uint8_t *lnodes, uint32_t lcount,
                          const uint8_t *rnodes, uint32_t rcount, int *out)
 {
-    ogs2_node rfirst;
-    uint32_t cmp;
+    ogs2_node lfirst, rfirst;
+    uint32_t cmp, pos = 0;
+    int32_t index;
+    ogs2_err err;
     if (!lnodes || !rnodes || lcount == 0 || rcount == 0)
         return OGS2_ERR_FORMAT;
+    node_at(lnodes, 0, &lfirst);
     node_at(rnodes, 0, &rfirst);
     cmp = rfirst.op;
-    if (cmp < 0x34 || cmp > 0x39) {
-        *out = 0; /* 非法比较符 sub_4094f0 返回 0 */
-        return OGS2_OK;
-    }
-    {
-        ogs2_node lfirst;
-        node_at(lnodes, 0, &lfirst);
-        if (lfirst.kind != 4 && lfirst.kind != 8 && lfirst.kind != 16)
-            return OGS2_ERR_FORMAT; /* 原版左参必须是V/G/S变量 */
-    }
-    if (expr_is_string(lnodes, lcount) || expr_is_string(rnodes, rcount)) {
-        uint8_t lbuf[512], rbuf[512];
-        size_t llen = 0, rlen = 0, min_len;
+    if (lfirst.kind != 4 && lfirst.kind != 8 && lfirst.kind != 16)
+        return OGS2_ERR_FORMAT;
+    err = resolve_ref(vm, scw, lnodes, lcount, &pos, &index);
+    if (err != OGS2_OK)
+        return err;
+    if (lfirst.kind == 16) {
+        uint8_t rbuf[512];
+        size_t rlen = 0, llen, min_len;
+        const uint8_t *lptr;
         int c;
-        ogs2_err err = eval_str(vm, scw, lnodes, lcount,
-                                lbuf, sizeof(lbuf), &llen);
-        if (err != OGS2_OK)
-            return err;
+        if (index < 0 || index >= OGS2_VM_STR_COUNT)
+            return OGS2_ERR_RANGE;
         err = eval_str(vm, scw, rnodes, rcount, rbuf, sizeof(rbuf), &rlen);
         if (err != OGS2_OK)
             return err;
+        lptr = vm->str_vars[index] ? vm->str_vars[index]
+                                   : (const uint8_t *)"";
+        llen = vm->str_var_lens[index];
+        if (llen > 128)
+            llen = 128; /* 原版 strncmp 0x80 */
+        if (rlen > 128)
+            rlen = 128;
         min_len = llen < rlen ? llen : rlen;
-        c = min_len ? memcmp(lbuf, rbuf, min_len) : 0;
+        c = min_len ? memcmp(lptr, rbuf, min_len) : 0;
         if (c == 0)
             c = llen < rlen ? -1 : (llen > rlen ? 1 : 0);
-        /* 字符串只认 ==/!=，其它比较符恒假（sub_4094f0） */
-        if (cmp == 0x39)
-            *out = c == 0;
-        else if (cmp == 0x38)
-            *out = c != 0;
-        else
-            *out = 0;
+        *out = cmp == 0x39 ? c == 0 : cmp == 0x38 ? c != 0 : 0;
         return OGS2_OK;
     }
     {
         int32_t lhs, rhs;
-        ogs2_err err = eval_int(vm, scw, lnodes, lcount, &lhs);
+        if (index < 0 || index >= OGS2_VM_VAR_COUNT)
+            return OGS2_ERR_RANGE;
+        err = var_get(vm, lfirst.kind, index, &lhs);
         if (err != OGS2_OK)
             return err;
         err = eval_int(vm, scw, rnodes, rcount, &rhs);
         if (err != OGS2_OK)
             return err;
-        switch (cmp) { /* sub_4094f0 跳表：34:> 35:>= 36:< 37:<= 38:!= 39:== */
+        switch (cmp) {
         case 0x34: *out = lhs > rhs; break;
         case 0x35: *out = lhs >= rhs; break;
         case 0x36: *out = lhs < rhs; break;
@@ -430,19 +545,106 @@ static ogs2_err eval_cmp(ogs2_vm *vm, const ogs2_scw *scw,
     }
 }
 
-/* IF/ELIF 条件体：u32 条件数 + 每条件（左参、右参、dep u32、logic u32）。 */
+/* 条件链布尔栈（FUN_004095e0/409660/409770 照抄）：栈元素位
+   2=真、4=假、8=后接 &&、0x10=后接 ||。dep 变化时压 0/归约，
+   每条件以其后 logic 位并入栈顶，末尾全部归约，result 位2 为真。
+   真 SCR：单条件 dep=1、多条件 dep 恒 2、logic 仅 &&/||。 */
+typedef struct cond_stack {
+    uint32_t vals[64];
+    int count;
+    uint32_t result;
+} cond_stack;
+
+static void cond_merge(cond_stack *st, uint32_t x)
+{
+    uint32_t *top, u;
+    if (st->count <= 0)
+        return;
+    top = &st->vals[st->count - 1];
+    *top |= x & 6;
+    if ((x & 2) == 0 && (x & 4) == 0) {
+        *top = x;
+    } else {
+        u = *top;
+        if ((u & 8) == 0) {
+            if ((u & 0x10) == 0) {
+                *top = x;
+            } else {
+                if ((x & 2) != 0 || (u & 2) != 0)
+                    *top = (u & ~4u) | 2;
+                if (x & 4) {
+                    u = *top;
+                    if (u & 4)
+                        *top = (u & ~2u) | 4;
+                }
+                *top &= ~0x10u;
+            }
+        } else {
+            if ((x & 4) != 0 || (u & 4) != 0)
+                *top = (u & ~2u) | 4;
+            if (x & 2) {
+                u = *top;
+                if (u & 2)
+                    *top = (u & ~4u) | 2;
+            }
+            *top &= ~8u;
+        }
+    }
+    *top |= x & 0x18;
+}
+
+static void cond_pop(cond_stack *st)
+{
+    uint32_t u4 = 0, u5 = 4, u6;
+    int n;
+    if (st->count <= 0)
+        return;
+    u6 = st->vals[st->count - 1];
+    if ((u6 & 8) || (u6 & 0x10)) {
+        if (u6 & 8) {
+            if (!(u6 & 4)) {
+                if (u6 & 2)
+                    u5 = 2;
+            } else {
+                u5 = 4;
+            }
+            u4 = 8;
+            st->vals[st->count - 1] = u6 & ~6u;
+            st->vals[st->count - 1] &= ~8u;
+        }
+        u6 = u5;
+        u5 = st->vals[st->count - 1];
+        if (u5 & 0x10) {
+            if (!(u5 & 2)) {
+                if (u5 & 4)
+                    u6 = 4;
+            } else {
+                u6 = 2;
+            }
+            u4 = 0x10;
+            st->vals[st->count - 1] = u5 & ~6u;
+            st->vals[st->count - 1] &= ~0x10u;
+        }
+    }
+    n = st->count;
+    st->count--;
+    if (st->count == 0)
+        st->result = u6;
+    if (n - 2 >= 0) {
+        if ((st->vals[st->count - 1] & 0x18) == 0)
+            st->vals[st->count - 1] |= u4;
+        st->vals[st->count - 1] |= u6;
+    }
+}
+
+/* IF/ELIF 条件体：24B 头 + u32 条件数 + 每条件（左参、右参、
+   dep u32、logic u32）。dep/logic 处理照 FUN_00408ed0。 */
 static ogs2_err eval_conds(ogs2_vm *vm, const ogs2_scw *scw,
                            const uint8_t *body, size_t body_len, int *out)
 {
     ogs2_cursor cur;
-    uint32_t ncond, i;
-    int result = 0;
-    uint32_t pending_logic = 0;
-    /* dep 括号层级布尔栈：dep 增大开新层，减小归约 */
-    int stack_val[32];
-    uint32_t stack_logic[32];
-    int stack_depth = 0;
-    uint32_t cur_dep = 0;
+    uint32_t ncond, i, cur_dep = 0;
+    cond_stack st;
     if (body_len < 24)
         return OGS2_ERR_TRUNCATED;
     cur.p = body + 24;
@@ -451,9 +653,10 @@ static ogs2_err eval_conds(ogs2_vm *vm, const ogs2_scw *scw,
         return OGS2_ERR_TRUNCATED;
     if (ncond == 0 || ncond > 256)
         return OGS2_ERR_FORMAT;
+    memset(&st, 0, sizeof(st));
     for (i = 0; i < ncond; i++) {
         const uint8_t *lnodes, *rnodes;
-        uint32_t lcount, rcount, dep, logic;
+        uint32_t lcount, rcount, dep, logic, bits;
         int value;
         ogs2_err err = cur_arg(&cur, &lnodes, &lcount);
         if (err != OGS2_OK)
@@ -467,43 +670,30 @@ static ogs2_err eval_conds(ogs2_vm *vm, const ogs2_scw *scw,
         err = eval_cmp(vm, scw, lnodes, lcount, rnodes, rcount, &value);
         if (err != OGS2_OK)
             return err;
-        if (i == 0) {
-            result = value;
+        if (cur_dep < dep) {
+            if (cur_dep < dep - cur_dep) {
+                uint32_t pushes = (dep - cur_dep) - cur_dep, k;
+                for (k = 0; k < pushes; k++) {
+                    if (st.count >= 64)
+                        return OGS2_ERR_RANGE;
+                    st.vals[st.count++] = 0;
+                }
+            }
             cur_dep = dep;
-        } else {
-            while (dep < cur_dep && stack_depth > 0) {
-                int outer = stack_val[--stack_depth];
-                uint32_t outer_logic = stack_logic[stack_depth];
-                result = outer_logic == 0x47 ? (outer && result)
-                                              : (outer || result);
-                cur_dep--;
-            }
-            if (dep > cur_dep) {
-                if (stack_depth >= 32)
-                    return OGS2_ERR_RANGE;
-                stack_val[stack_depth] = result;
-                stack_logic[stack_depth] = pending_logic;
-                stack_depth++;
-                result = value;
-                cur_dep = dep;
-            } else if (pending_logic == 0x47) {
-                result = result && value;
-            } else if (pending_logic == 0x48) {
-                result = result || value;
-            } else {
-                return OGS2_ERR_FORMAT;
-            }
+        } else if (dep < cur_dep) {
+            uint32_t pops = cur_dep - dep, k;
+            for (k = 0; k < pops; k++)
+                cond_pop(&st);
+            cur_dep = dep;
         }
-        pending_logic = logic;
+        bits = logic == 0x47 ? 8 : logic == 0x48 ? 0x10 : 0;
+        cond_merge(&st, bits | (value ? 2u : 4u));
     }
     if (cur.left != 0)
         return OGS2_ERR_FORMAT;
-    while (stack_depth > 0) {
-        int outer = stack_val[--stack_depth];
-        uint32_t outer_logic = stack_logic[stack_depth];
-        result = outer_logic == 0x47 ? (outer && result) : (outer || result);
-    }
-    *out = result;
+    while (st.count > 0)
+        cond_pop(&st);
+    *out = (st.result & 2) != 0;
     return OGS2_OK;
 }
 
@@ -587,7 +777,8 @@ static ogs2_err push_script(ogs2_vm *vm, const ogs2_scw *scw,
 
 /* ---------- 赋值类 ---------- */
 
-/* 解析左值变量节点，返回 kind 与下标。 */
+/* 解析左值变量节点，返回 kind 与下标（FUN_004084a0：sub=1 返回
+   下标本身，嵌套下标如 G[V[n]] 在此正确解引用内层）。 */
 static ogs2_err lhs_var(ogs2_vm *vm, const ogs2_scw *scw,
                         const uint8_t *nodes, uint32_t count,
                         int *kind, int32_t *index)
@@ -600,18 +791,7 @@ static ogs2_err lhs_var(ogs2_vm *vm, const ogs2_scw *scw,
     if (node.kind != 4 && node.kind != 8 && node.kind != 16)
         return OGS2_ERR_FORMAT;
     *kind = node.kind;
-    pos = 1;
-    if (node.subkind == 1) {
-        *index = node.value;
-    } else if (node.subkind == 4 || node.subkind == 8 ||
-               node.subkind == 16) {
-        if (node.sub == 0 || node.sub > count - pos)
-            return OGS2_ERR_FORMAT;
-        return eval_int(vm, scw, nodes + (size_t)pos * 32, node.sub, index);
-    } else {
-        return OGS2_ERR_FORMAT;
-    }
-    return OGS2_OK;
+    return resolve_ref(vm, scw, nodes, count, &pos, index);
 }
 
 /* SET(96) 与字符串赋值(97，本游戏未用)：左参 + assign op + 右参。 */
@@ -734,9 +914,12 @@ static ogs2_err exec_fill(ogs2_vm *vm, const ogs2_scw *scw,
     err = eval_int(vm, scw, cnodes, ccount, &value);
     if (err != OGS2_OK)
         return err;
-    if (count <= 0)
-        return OGS2_OK;
-    if (start < 0 || count > (OGS2_VM_VAR_COUNT - 1) - start) /* 原版差一：填满末槽整条拒绝 */
+    /* FUN_004057a0：start 须在 [0,cap-1]，end=start+count 须在
+       [0,cap-1]（差一：填满末槽整条拒绝）；count<=0 时循环不执行
+       但边界仍先判。 */
+    if (start < 0 || start > OGS2_VM_VAR_COUNT - 1 ||
+        (int64_t)start + count < 0 ||
+        (int64_t)start + count > OGS2_VM_VAR_COUNT - 1)
         return OGS2_ERR_RANGE;
     for (i = start; i < start + count; i++) {
         err = var_set(vm, kind, i, value);
@@ -779,8 +962,12 @@ static ogs2_err exec_random(ogs2_vm *vm, const ogs2_scw *scw,
     vm->rng ^= vm->rng << 13;
     vm->rng ^= vm->rng >> 17;
     vm->rng ^= vm->rng << 5;
+    /* 原版 CRT rand() 非负，rand()%range 符号随被除数恒非负；
+       本移植 xorshift 序列与 CRT 不同（种子可复现优先）。 */
     return var_set(vm, kind, index,
-                   base + (int32_t)(vm->rng % (uint32_t)(range < 0 ? -range : range)));
+                   (int32_t)((uint32_t)base +
+                             vm->rng % (range < 0 ? 0u - (uint32_t)range
+                                                   : (uint32_t)range)));
 }
 
 /* 读全部通用参数到数组（最多 max 个），返回参数个数或负错误。 */
@@ -950,13 +1137,18 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         {
             ogs2_vm_status st =
                 vm_event(ev, instr.opcode, value, NULL, 0, NULL, 0);
-            if (ev) { /* WAIT_ALT arg2=clickSkip（原版 sub_406830） */
+            if (ev) { /* WAIT_ALT arg2=clickSkip（原版 FUN_00406830，
+                          省略=0）；其余单参指令同走此路 */
                 ev->args[0] = value;
                 ev->arg_count = 1;
+                if (argc >= 1 && counts[0] > 0)
+                    ev->arg_present |= 1;
                 if (argc >= 2 && counts[1] > 0 &&
                     eval_int(vm, scw, args[1], counts[1],
-                             &ev->args[1]) == OGS2_OK)
+                             &ev->args[1]) == OGS2_OK) {
                     ev->arg_count = 2;
+                    ev->arg_present |= 2;
+                }
             }
             return st;
         }
@@ -985,29 +1177,21 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             if (err != OGS2_OK)
                 break;
             label[label_len] = '\0';
-            /* 标签名拷贝进事件不安全（栈上），改抛字符串区指针 */
             {
-                ogs2_node node;
-                const uint8_t *ptr;
-                size_t plen;
-                node_at(args[2], 0, &node);
-                if (node.value < 0 ||
-                    ogs2_scw_string_at(scw, (uint32_t)node.value,
-                                       &ptr, &plen) != OGS2_OK) {
-                    err = OGS2_ERR_RANGE;
-                    break;
+                /* 标签经字符串表达式求值（含拼接），拷贝进事件自有
+                   缓冲；原版 FUN_00405ee0 存 kind+1/ms/标签(0x100)。 */
+                ogs2_vm_status st =
+                    vm_event(ev, instr.opcode, key, NULL, 0, NULL, 0);
+                if (ev) {
+                    memcpy(ev->text_buf, label, label_len);
+                    ev->text = ev->text_buf;
+                    ev->text_len = label_len;
+                    ev->args[0] = key;
+                    ev->args[1] = ms;
+                    ev->arg_count = 2;
+                    ev->arg_present = counts[1] > 0 ? 3 : 1;
                 }
-                {
-                    ogs2_vm_status st =
-                        vm_event(ev, instr.opcode, key, ptr, plen, NULL, 0);
-                    if (ev) {
-                        ev->args[0] = key;
-                        ev->args[1] = ms;
-                        ev->arg_count = 2;
-                        ev->arg_present = 3;
-                    }
-                    return st;
-                }
+                return st;
             }
         }
     case 91: /* FILL */
@@ -1020,7 +1204,9 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
     case 97: /* 字符串赋值（未命名，本游戏未用） */
         err = exec_assign(vm, scw, instr.opcode, instr.body, instr.body_len);
         break;
-    case 103: { /* MSG：正文字符串下标 + 语音名字符串下标（-1 无） */
+    case 103: /* MSG */
+    case 104: { /* MSG 变体（dispatch 0x67/0x68 同 handler FUN_00409860）：
+                   正文字符串下标 + 语音名字符串下标（-1 无） */
         uint32_t si;
         int32_t vi;
         const uint8_t *text, *voice = NULL;
@@ -1146,28 +1332,31 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             break;
         }
         argc = read_args(instr.body, instr.body_len, args, counts, 16);
-        if (argc != 3) {
+        if (argc < 2 || argc > 3) {
             err = OGS2_ERR_FORMAT;
             break;
         }
         choice = &vm->choices[vm->choice_count];
         {
+            /* 文本经字符串表达式求值（含 S 变量/拼接）后自有拷贝，
+               原版 FUN_00407020 strncpy 截断 0x80；旧实现只取首段。 */
             uint8_t text_buf[512];
             size_t text_len = 0;
-            ogs2_node node;
             err = eval_str(vm, scw, args[0], counts[0],
                            text_buf, sizeof(text_buf), &text_len);
             if (err != OGS2_OK)
                 break;
-            /* 文本指针指向脚本字符串区（单字面量时）；拼接时退化为首段 */
-            node_at(args[0], 0, &node);
-            if (node.value < 0 ||
-                ogs2_scw_string_at(scw, (uint32_t)node.value,
-                                   &choice->text, &choice->text_len) !=
-                    OGS2_OK) {
-                err = OGS2_ERR_RANGE;
+            if (text_len > 128)
+                text_len = 128;
+            free(choice->owned_text);
+            choice->owned_text = (uint8_t *)malloc(text_len ? text_len : 1);
+            if (!choice->owned_text) {
+                err = OGS2_ERR_NOMEM;
                 break;
             }
+            memcpy(choice->owned_text, text_buf, text_len);
+            choice->text = choice->owned_text;
+            choice->text_len = text_len;
         }
         err = arg_label(vm, scw, args[1], counts[1],
                         label, sizeof(label) - 1, &label_len);
@@ -1176,7 +1365,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         label[label_len] = '\0';
         memcpy(choice->label, label, label_len + 1);
         choice->color = 0xA2A2A2; /* type1默认灰，第三参是颜色 */
-        if (counts[2] > 0) {
+        if (argc >= 3 && counts[2] > 0) {
             int32_t color = 0;
             err = eval_int(vm, scw, args[2], counts[2], &color);
             if (err != OGS2_OK)
@@ -1190,14 +1379,10 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
         vm->collecting = 0;
         vm->pending_choice = 1;
         if (ev) {
+            memset(ev, 0, sizeof(*ev));
             ev->opcode = instr.opcode;
             ev->arg = (int32_t)vm->choice_count;
-            ev->text = NULL;
-            ev->text_len = 0;
-            ev->aux = NULL;
-            ev->aux_len = 0;
-            memset(ev->args, 0, sizeof(ev->args));
-            ev->arg_count = 0;
+            ev->text_index = -1;
         }
         return OGS2_VM_CHOICE;
     case 152: { /* IF：头 24 字节，f1=嵌套深度，f2=下一分支指令下标 */

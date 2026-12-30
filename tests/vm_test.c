@@ -285,6 +285,190 @@ static void synthetic_test(void)
     ogs2_scw_free(&scw);
 }
 
+
+/* ---------- 表达式/流程对账回归（伪 C FUN_004087a0/408820/4084a0/
+   408c80/408ed0/4057a0/4058f0） ---------- */
+
+static void put_node_full(buf *b, int kind, int subkind, int32_t value,
+                          uint32_t op, uint32_t z1, uint32_t sub,
+                          uint32_t child)
+{
+    b->data[b->len++] = (uint8_t)kind;
+    b->data[b->len++] = (uint8_t)(kind >> 8);
+    b->data[b->len++] = (uint8_t)subkind;
+    b->data[b->len++] = (uint8_t)(subkind >> 8);
+    put32(b, (uint32_t)value);
+    put32(b, op);
+    put32(b, z1);
+    put32(b, 0);
+    put32(b, sub);
+    put32(b, child);
+    put32(b, 0);
+}
+
+/* G[V[idx]] 两节点（真 SCR 编码：外 sub=1/child=1，内 sub=2） */
+static void put_g_of_v(buf *b, int idx, uint32_t op)
+{
+    put_node_full(b, 8, 4, 0, op, 0, 1, 1);
+    put_node_full(b, 4, 1, idx, 0x1D, 1, 2, 1);
+}
+
+static void synth_cond3(buf *body, const int vars[3], const int32_t vals[3],
+                        const uint32_t logics[3])
+{
+    int i;
+    put32(body, 3);
+    for (i = 0; i < 3; i++) {
+        put32(body, 1);
+        put_node(body, 4, 1, vars[i], 0x1D);
+        put32(body, 1);
+        put_node(body, 1, 1, vals[i], 0x39); /* == */
+        put32(body, 2); /* dep：多条件恒 2 */
+        put32(body, logics[i]);
+    }
+}
+
+static void expr_flow_test(void)
+{
+    static synth s;
+    ogs2_scw scw;
+    ogs2_vm *vm;
+    ogs2_vm_status status;
+    uint32_t steps = 0;
+    int32_t v = 0;
+    buf *body;
+    int if1, else1, endif1, if2, else2, endif2;
+    int if3, elif3, else3, endif3;
+    const uint8_t *text;
+    size_t text_len;
+    static const int cvars[3] = { 1, 2, 3 };
+    static const int32_t cvals1[3] = { 43, 0, 999 };
+    static const uint32_t clogic1[3] = { 0x47, 0x48, 0 };
+    static const int32_t cvals2[3] = { 999, 43, 999 };
+    static const uint32_t clogic2[3] = { 0x48, 0x47, 0 };
+
+    memset(&s, 0, sizeof(s));
+    synth_set(&s, 15, 7, 0, 0);            /* V[15]=7 */
+    body = synth_add(&s, 96);               /* G[V[15]] = 42 */
+    put32(body, 2); put_g_of_v(body, 15, 0x1D);
+    put32(body, 0x2F);
+    put32(body, 1); put_node(body, 1, 1, 42, 0x1D);
+    body = synth_add(&s, 96);               /* V[1] = G[V[15]] + 1 = 43 */
+    put32(body, 1); put_node(body, 4, 1, 1, 0x1D);
+    put32(body, 0x2F);
+    put32(body, 3); put_g_of_v(body, 15, 0x1D);
+    put_node_full(body, 1, 1, 1, 0x1D, 2, 0, 0);
+    body = synth_add(&s, 96);               /* V[2] = (首项 op=*)5 = 0 */
+    put32(body, 1); put_node(body, 4, 1, 2, 0x1D);
+    put32(body, 0x2F);
+    put32(body, 1); put_node(body, 1, 1, 5, 0x1F);
+    body = synth_add(&s, 96);               /* V[3] = -5（首项 op=-） */
+    put32(body, 1); put_node(body, 4, 1, 3, 0x1D);
+    put32(body, 0x2F);
+    put32(body, 1); put_node(body, 1, 1, 5, 0x1E);
+    body = synth_add(&s, 91);               /* FILL V[4998],1,9 */
+    put32(body, 1); put_node(body, 4, 1, 4998, 0x1D);
+    put32(body, 1); put_node(body, 1, 1, 1, 0x1D);
+    put32(body, 1); put_node(body, 1, 1, 9, 0x1D);
+    /* IF (V1==43 && V2==0) || V3==999 -> V[4]=1 else 2 */
+    if1 = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if1, 0); synth_cond3(body, cvars, cvals1, clogic1);
+    synth_set(&s, 4, 1, 0, 0);
+    else1 = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else1, 0);
+    synth_set(&s, 4, 2, 0, 0);
+    endif1 = s.count; synth_add(&s, 155);
+    /* 回填 IF/ELSE 目标（body 头 +8） */
+    memcpy(s.bodies[if1].data + 8, &(uint32_t){ (uint32_t)else1 }, 4);
+    memcpy(s.bodies[else1].data + 8, &(uint32_t){ (uint32_t)endif1 }, 4);
+    /* IF V1==999 || V2... 左结合：((F||T)&&F)=F -> V[5]=2
+       （条件变量序 V1,V1,V3 值 999,43,999） */
+    {
+        static const int vars2[3] = { 1, 1, 3 };
+        if2 = s.count; body = synth_add(&s, 152);
+        synth_if_head(body, if2, 0);
+        synth_cond3(body, vars2, cvals2, clogic2);
+    }
+    synth_set(&s, 5, 1, 0, 0);
+    else2 = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else2, 0);
+    synth_set(&s, 5, 2, 0, 0);
+    endif2 = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if2].data + 8, &(uint32_t){ (uint32_t)else2 }, 4);
+    memcpy(s.bodies[else2].data + 8, &(uint32_t){ (uint32_t)endif2 }, 4);
+    /* IF V1==43 -> V[6]=1 ELIF V1==43 -> 2 ELSE -> 3 */
+    if3 = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if3, 0); synth_cond(body, 1, 0x39, 43);
+    synth_set(&s, 6, 1, 0, 0);
+    elif3 = s.count; body = synth_add(&s, 154);
+    synth_if_head(body, elif3, 0); synth_cond(body, 1, 0x39, 43);
+    synth_set(&s, 6, 2, 0, 0);
+    else3 = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else3, 0);
+    synth_set(&s, 6, 3, 0, 0);
+    endif3 = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if3].data + 8, &(uint32_t){ (uint32_t)elif3 }, 4);
+    memcpy(s.bodies[elif3].data + 8, &(uint32_t){ (uint32_t)else3 }, 4);
+    memcpy(s.bodies[else3].data + 8, &(uint32_t){ (uint32_t)endif3 }, 4);
+    /* S[0]="AB"；S[0]+="CD"（97，右参首节点 op 决定追加/覆盖） */
+    body = synth_add(&s, 97);
+    put32(body, 1); put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put32(body, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "AB"), 0x2F, 0, 0, 0);
+    body = synth_add(&s, 97);
+    put32(body, 1); put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put32(body, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "CD"), 0x1D, 0, 0, 0);
+    /* GOTO_IF S[0]=="ABCD" @SKIP；V[7]=99；SKIP: V[7]=1 */
+    body = synth_add(&s, 141);
+    put32(body, 1); put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put32(body, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "ABCD"), 0x39, 0, 0, 0);
+    put32(body, 1);
+    put_node(body, 32, 32, synth_str(&s, "SKIP"), 0x1D);
+    synth_set(&s, 7, 99, 0, 0);
+    s.labels[s.label_count].name = "SKIP";
+    s.labels[s.label_count++].instr = s.count;
+    synth_set(&s, 7, 1, 0, 0);
+    /* SEL_ITEM S[0]+"EF" 拼接文本 */
+    synth_add(&s, 146);
+    body = synth_add(&s, 148);
+    put32(body, 2);
+    put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "EF"), 0x1D, 1, 0, 0);
+    put32(body, 1);
+    put_node(body, 32, 32, synth_str(&s, "LA"), 0x1D);
+    put32(body, 0xFFFFFFFFu);
+    synth_add(&s, 147);
+    s.labels[s.label_count].name = "LA";
+    s.labels[s.label_count++].instr = s.count;
+    synth_add(&s, 2);
+
+    CHECK(synth_build(&s, &scw) == OGS2_OK);
+    vm = ogs2_vm_new(NULL);
+    CHECK(vm != NULL);
+    CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+    status = ogs2_vm_run(vm, 1000, NULL, NULL, &steps);
+    CHECK(status == OGS2_VM_CHOICE);
+    CHECK(ogs2_vm_get_var(vm, 8, 7, &v) == OGS2_OK && v == 42);
+    CHECK(ogs2_vm_get_var(vm, 4, 1, &v) == OGS2_OK && v == 43);
+    CHECK(ogs2_vm_get_var(vm, 4, 2, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 3, &v) == OGS2_OK && v == -5);
+    CHECK(ogs2_vm_get_var(vm, 4, 4998, &v) == OGS2_OK && v == 9);
+    CHECK(ogs2_vm_get_var(vm, 4, 4, &v) == OGS2_OK && v == 1);
+    CHECK(ogs2_vm_get_var(vm, 4, 5, &v) == OGS2_OK && v == 2);
+    CHECK(ogs2_vm_get_var(vm, 4, 6, &v) == OGS2_OK && v == 1);
+    CHECK(ogs2_vm_get_var(vm, 4, 7, &v) == OGS2_OK && v == 1);
+    CHECK(ogs2_vm_choice_text(vm, 0, &text, &text_len) == OGS2_OK &&
+          text_len == 6 && memcmp(text, "ABCDEF", 6) == 0);
+    CHECK(ogs2_vm_choose(vm, 0) == OGS2_OK);
+    status = ogs2_vm_run(vm, 1000, NULL, NULL, &steps);
+    CHECK(status == OGS2_VM_DONE);
+    printf("expr/flow: ok\n");
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&scw);
+}
+
 /* ---------- 真 SCR.pak ---------- */
 
 typedef struct cache {
@@ -361,6 +545,7 @@ int main(int argc, char **argv)
     uint32_t steps = 0;
 
     synthetic_test();
+    expr_flow_test();
     if (argc != 2) {
         fprintf(stderr, "usage: %s <SCR.pak>\n", argv[0]);
         return fails ? 1 : 2;
