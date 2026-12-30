@@ -207,17 +207,17 @@ SE_WAIT_ALL 等待范围、STAFF 滚动（脚本 BG+WAIT 驱动，本身只等�
   真包参数如 SysInitFlag [1,0,10000,0]、SysInitStrFlag [1,0,500]。
 - IF 栈原版每脚本上下文深度上限 31，taken[32]；ELIF/ELSE 已取不求值/跳段尾。
 - 调用栈原版最多 15 层压栈（FUN_00419abf 超限报错钳制）；
-  RET_SCR 按栈帧脚本名重载调用者后恢复；RET_MAIN 清调用深度后
-  Advance 继续当前脚本下一条（非返回根帧）；ENTRY_SCR 系统复位后
+  RET_SCR 按栈帧脚本名重载调用者后恢复；RET_MAIN 回根帧继续
+  （真包 Main->SysReset->RET_MAIN 回 Main 确证）；ENTRY_SCR 系统复位后
   新建上下文加载入口（清状态范围未完全确证）。
 - 脚本名查找大小写不敏感；悬空引用（如 SysSceneMode02 包内缺失）
   原版报错，移植容忍跳过并计数。
 
 未做/偏差：
-- 字符串拼接/比较/&&|| 表达式降级为 0（本包零使用，通用 GsWin5 缺）；
-  实现需 ogs5_value 自有字符串缓冲。
-- 调用栈上限移植 64 与原版 15 不符；RET_MAIN/RET_RESET/ENTRY_SCR
-  复位细节为近似；RET_SCR 栈空原版报错不停机，移植置 done。
+- 字符串拼接/比较/&&|| 表达式已实现（ogs5_value 自有缓冲）；
+  int 转字符串格式、字符串其他运算符未逐一确证。
+- RET_RESET/ENTRY_SCR 复位细节为近似（ENTRY 已清调用栈/IF/选择，
+  变量组未清）；RET_SCR 栈空原版报错后 Advance，移植照此。
 - 140 个未用 opcode 未命名未实现；渲染/音频/菜单类 opcode 由
   后端事件接线（见上表），非 VM 内部实现。
 - 未验：原版 PC 实测、真机、除零复合赋值细节、随机赋值 0x00CA。

@@ -1,5 +1,6 @@
 #include "ogs_gswin5.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +37,42 @@ static int value_int(ogs5_vm *vm, const ogs5_value *v, int32_t *out)
     return 0;
 }
 
+/* variant 类型即 token kind：左字符串类走字符串语义
+   （FUN_00451fb0 拼接、比较 strcmp、&&/|| 非空为真）。 */
+static int is_str_class(const ogs5_value *v)
+{
+    return v->type == 2 || v->type == 3 ||
+           v->var_kind == 0x20 || v->var_kind == 0x40;
+}
+static const char *value_str(ogs5_vm *vm, const ogs5_value *v,
+                             char *tmp, size_t cap)
+{
+    int32_t i;
+    if (v->s)
+        return v->s;
+    if (value_int(vm, v, &i)) {
+        /* int 转字符串（原版 FUN_00451b30 反向转换的对应物） */
+        char rev[16];
+        int n = 0, neg = i < 0;
+        uint32_t u = neg ? 0u - (uint32_t)i : (uint32_t)i;
+        size_t k = 0;
+        do { rev[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+        if (neg && k + 1 < cap) tmp[k++] = '-';
+        while (n > 0 && k + 1 < cap) tmp[k++] = rev[--n];
+        tmp[k] = 0;
+        return tmp;
+    }
+    tmp[0] = 0;
+    return tmp;
+}
+static int value_truthy(ogs5_vm *vm, const ogs5_value *v)
+{
+    int32_t i;
+    if (is_str_class(v))
+        return v->s && v->s[0] != 0;
+    return value_int(vm, v, &i) && i != 0;
+}
+
 static int assign_value(ogs5_vm *vm, const ogs5_value *dst,
                         const ogs5_value *src)
 {
@@ -47,14 +84,18 @@ static int assign_value(ogs5_vm *vm, const ogs5_value *dst,
         if (!arr || dst->var_index < 0 || dst->var_index >= OGS5_VAR_COUNT)
             return 0;
         if (!value_int(vm, src, &v))
-            return 0;
+            v = 0; /* 字符串转 int 原版为 0 */
         arr[dst->var_index] = v;
         return 1;
     }
     slot = str_slot(vm, dst->var_kind, dst->var_index);
-    if (slot && src->s) {
-        strncpy(slot, src->s, OGS5_STR_SIZE - 1);
-        slot[OGS5_STR_SIZE - 1] = 0;
+    if (slot) {
+        char tmp[32];
+        const char *src_s = value_str(vm, src, tmp, sizeof(tmp));
+        if (src_s != slot) {
+            strncpy(slot, src_s, OGS5_STR_SIZE - 1);
+            slot[OGS5_STR_SIZE - 1] = 0;
+        }
         return 1;
     }
     return 0;
@@ -109,11 +150,15 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
             int32_t a = 0, b = 0, r = 0;
             ogs5_value lhs, rhs;
             if (val == 22 || val == 44) { /* 一元 - / ~ */
-                if (sp < 1 || !value_int(vm, &stack[sp - 1], &a))
+                if (sp < 1)
                     return OGS2_ERR_FORMAT;
+                if (!value_int(vm, &stack[sp - 1], &a))
+                    a = 0; /* 字符串转 int 为 0 */
                 stack[sp - 1].var_kind = 0;
                 stack[sp - 1].type = 1;
-                stack[sp - 1].i = val == 22 ? -a : ~a;
+                stack[sp - 1].s = NULL;
+                stack[sp - 1].i = val == 22 ? (int32_t)(0u - (uint32_t)a)
+                                             : ~a;
                 continue;
             }
             if (sp < 2)
@@ -123,26 +168,84 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
             if (val == 39) { /* = */
                 if (!assign_value(vm, &lhs, &rhs))
                     return OGS2_ERR_FORMAT;
-                value_int(vm, &lhs, &r);
-                stack[sp - 1].i = r;
-                stack[sp - 1].type = 1;
+                if (lhs.var_kind == 0x20 || lhs.var_kind == 0x40) {
+                    stack[sp - 1].type = 2;
+                    stack[sp - 1].s =
+                        str_slot(vm, lhs.var_kind, lhs.var_index);
+                } else {
+                    value_int(vm, &lhs, &r);
+                    stack[sp - 1].i = r;
+                    stack[sp - 1].type = 1;
+                    stack[sp - 1].s = NULL;
+                }
                 continue;
             }
-            if (!value_int(vm, &lhs, &a) || !value_int(vm, &rhs, &b)) {
-                /* 字符串 + 拼接、比较：本包未用，降级为 0 不崩 */
+            if (is_str_class(&lhs) && (val == 20 || val == 53)) {
+                /* 字符串拼接（53 为 += 并写回字符串变量） */
+                char lbuf[OGS5_STR_SIZE], tmp[32];
+                const char *ls = value_str(vm, &lhs, tmp, sizeof(tmp));
+                const char *rs = value_str(vm, &rhs, tmp, sizeof(tmp));
+                size_t ll, rl;
+                strncpy(lbuf, ls, sizeof(lbuf) - 1);
+                lbuf[sizeof(lbuf) - 1] = 0;
+                if (rs == tmp) { /* rhs 已格式化进 tmp，ls 在 lbuf 安全 */ }
+                ll = strlen(lbuf);
+                rl = strlen(rs);
+                if (ll + rl >= OGS5_STR_SIZE)
+                    rl = OGS5_STR_SIZE - 1 - ll;
+                memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
+                memcpy(stack[sp - 1].buf, lbuf, ll);
+                memcpy(stack[sp - 1].buf + ll, rs, rl);
+                stack[sp - 1].buf[ll + rl] = 0;
+                stack[sp - 1].type = 2;
+                stack[sp - 1].s = stack[sp - 1].buf;
+                if (val == 53)
+                    assign_value(vm, &lhs, &stack[sp - 1]);
+                continue;
+            }
+            if (is_str_class(&lhs) && val >= 45 && val <= 50) {
+                char tmp[32];
+                const char *ls = value_str(vm, &lhs, tmp, sizeof(tmp));
+                char lbuf[OGS5_STR_SIZE];
+                const char *rs;
+                int cmp;
+                strncpy(lbuf, ls, sizeof(lbuf) - 1);
+                lbuf[sizeof(lbuf) - 1] = 0;
+                rs = value_str(vm, &rhs, tmp, sizeof(tmp));
+                cmp = strcmp(lbuf, rs);
+                r = val == 45 ? cmp < 0 : val == 46 ? cmp <= 0 :
+                    val == 47 ? cmp > 0 : val == 48 ? cmp >= 0 :
+                    val == 49 ? cmp != 0 : cmp == 0;
                 memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
                 stack[sp - 1].type = 1;
+                stack[sp - 1].i = r;
                 continue;
             }
+            if (val == 62 || val == 63) {
+                r = val == 62 ? (value_truthy(vm, &lhs) &&
+                                 value_truthy(vm, &rhs))
+                              : (value_truthy(vm, &lhs) ||
+                                 value_truthy(vm, &rhs));
+                memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
+                stack[sp - 1].type = 1;
+                stack[sp - 1].i = r;
+                continue;
+            }
+            if (!value_int(vm, &lhs, &a))
+                a = 0;
+            if (!value_int(vm, &rhs, &b))
+                b = 0;
             switch (val) {
-            case 20: r = a + b; break;
-            case 21: r = a - b; break;
-            case 23: r = a * b; break;
-            case 24: r = b == 0 ? a : a / b; break;
+            case 20: r = (int32_t)((uint32_t)a + (uint32_t)b); break;
+            case 21: r = (int32_t)((uint32_t)a - (uint32_t)b); break;
+            case 23: r = (int32_t)((uint32_t)a * (uint32_t)b); break;
+            case 24: r = b == 0 ? a : (a == INT32_MIN && b == -1)
+                                         ? INT32_MIN : a / b; break;
             case 25: r = a | b; break;
             case 26: r = a & b; break;
             case 27: r = a ^ b; break;
-            case 43: r = b == 0 ? a : a % b; break;
+            case 43: r = b == 0 ? a : (a == INT32_MIN && b == -1)
+                                         ? 0 : a % b; break;
             case 45: r = a < b; break;
             case 46: r = a <= b; break;
             case 47: r = a > b; break;
@@ -150,18 +253,24 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
             case 49: r = a != b; break;
             case 50: r = a == b; break;
             case 51: r = a >> (b & 31); break;
-            case 52: r = a << (b & 31); break;
-            case 53: r = a + b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 54: r = a - b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 55: r = a * b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 56: r = b == 0 ? a : a / b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 57: r = a >> (b & 31); assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 58: r = a << (b & 31); assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 59: r = a & b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 60: r = a | b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 61: r = a ^ b; assign_value(vm, &lhs, &(ogs5_value){1, r, NULL, 0, 0}); break;
-            case 62: r = (a != 0) && (b != 0); break;
-            case 63: r = (a != 0) || (b != 0); break;
+            case 52: r = (int32_t)((uint32_t)a << (b & 31)); break;
+            case 53: case 54: case 55: case 56: case 57: case 58:
+            case 59: case 60: case 61: {
+                ogs5_value nv;
+                r = val == 53 ? (int32_t)((uint32_t)a + (uint32_t)b) :
+                    val == 54 ? (int32_t)((uint32_t)a - (uint32_t)b) :
+                    val == 55 ? (int32_t)((uint32_t)a * (uint32_t)b) :
+                    val == 56 ? (b == 0 ? a : (a == INT32_MIN && b == -1)
+                                                  ? INT32_MIN : a / b) :
+                    val == 57 ? a >> (b & 31) :
+                    val == 58 ? (int32_t)((uint32_t)a << (b & 31)) :
+                    val == 59 ? a & b : val == 60 ? a | b : a ^ b;
+                memset(&nv, 0, sizeof(nv));
+                nv.type = 1;
+                nv.i = r;
+                assign_value(vm, &lhs, &nv);
+                break;
+            }
             default: return OGS2_ERR_FORMAT;
             }
             memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
@@ -174,6 +283,8 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
     if (sp != 1)
         return OGS2_ERR_FORMAT;
     *out = stack[0];
+    if (out->s == stack[0].buf)
+        out->s = out->buf; /* 拼接结果自有缓冲随 out 拷贝重定位 */
     if (out->var_kind == 2 || out->var_kind == 4)
         value_int(vm, out, &out->i);
     return OGS2_OK;
@@ -397,20 +508,35 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
             return OGS2_ERR_FORMAT;
         strncpy(vm->entry, ev->args[0].s, sizeof(vm->entry) - 1);
         vm->entry[sizeof(vm->entry) - 1] = 0;
-        err = load_frame(vm, vm->depth - 1, ev->args[0].s);
+        /* 原版 FUN_00424240 系统复位后新建上下文：清调用栈/IF/选择，
+           只留入口帧（复位变量范围未完全确证，不清变量组） */
+        {
+            int i;
+            for (i = 1; i < vm->depth; i++)
+                ogs5_scw_free(&vm->frames[i].scw);
+            vm->depth = 1;
+            vm->if_depth = 0;
+            vm->sel_active = 0;
+            vm->sel_waiting = 0;
+            vm->sel_count = 0;
+        }
+        err = load_frame(vm, 0, ev->args[0].s);
         if (err != OGS2_OK)
             return err;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
-    case 0x01C6: /* RET_SCR */
+    case 0x01C6: /* RET_SCR：栈空原版报错后 Advance 继续，不停机 */
+        if (vm->depth <= 1) {
+            memset(ev, 0, sizeof(*ev));
+            return ogs5_vm_step(vm, ev);
+        }
         ogs5_scw_free(&fr->scw);
         vm->depth--;
-        if (vm->depth == 0)
-            vm->done = 1;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
-    case 0x01C7: /* RET_MAIN */
-    case 0x01C8: /* RET_RESET：清栈（脚本开头出现时仅标记） */
+    case 0x01C7: /* RET_MAIN：回根帧继续（真包 Main->SysReset->RET_MAIN
+                     回 Main 下一条确证；伪 C 清深度后由根上下文恢复） */
+    case 0x01C8: /* RET_RESET：系统复位近似同上（细节未确证） */
         if (vm->depth > 1) {
             int i;
             for (i = 1; i < vm->depth; i++)

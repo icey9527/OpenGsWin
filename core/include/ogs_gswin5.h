@@ -265,7 +265,7 @@ ogs2_err ogs5_msgflag_build(const ogs5_msgflag_entry *entries,
 #define OGS5_VAR_COUNT 10000
 #define OGS5_STR_COUNT 500
 #define OGS5_STR_SIZE 512
-#define OGS5_CALL_MAX 64
+#define OGS5_CALL_MAX 16 /* 当前帧+原版最多15层压栈(FUN_00419abf) */
 #define OGS5_SEL_MAX 32
 
 typedef struct ogs5_value {
@@ -274,6 +274,7 @@ typedef struct ogs5_value {
     const char *s;   /* 指向脚本字符串表或变量字符串 */
     int var_kind;    /* 变量引用 kind（2/4/0x20/0x40），否则 0 */
     int var_index;
+    char buf[OGS5_STR_SIZE]; /* 字符串拼接结果自有缓冲，s 可指向此 */
 } ogs5_value;
 
 typedef struct ogs5_event {
@@ -312,7 +313,7 @@ typedef struct ogs5_vm {
     int sel_waiting;
     char scene[128];           /* 最近 SCENE 标题 */
     char entry[65];            /* ENTRY_SCR 登记的入口脚本 */
-    int if_stack[64];          /* IF 分支已执行标志栈 */
+    int if_stack[32];          /* IF 分支已执行标志栈（原版上限31） */
     int if_depth;
     uint64_t missing_scripts;  /* GOTO_LBL/CALL_SCR 目标缺失次数（容忍跳过） */
 } ogs5_vm;

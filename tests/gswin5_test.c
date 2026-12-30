@@ -228,6 +228,62 @@ static size_t sb_build(scw_builder *b, uint8_t *out)
     return 0x1C8 + comp_len;
 }
 
+
+/* 表达式对账回归：字符串拼接/比较/&&||/赋值转换/溢出
+   （FUN_00451fb0 等 variant 语义，本包字符串变量零使用） */
+static void expr5_test(void)
+{
+    static ogs5_vm vm;
+    ogs5_pak pak;
+    ogs5_scw scw;
+    ogs5_inst inst;
+    ogs5_value out;
+    memset(&pak, 0, sizeof(pak));
+    memset(&scw, 0, sizeof(scw));
+    CHECK(ogs5_vm_init(&vm, &pak) == OGS2_OK);
+    strcpy(vm.str40, "AB");
+    strcpy(vm.str40 + OGS5_STR_SIZE, "CD");
+#define TOKS(...) do { \
+    static const ogs5_token toks[] = { __VA_ARGS__ }; \
+    memset(&inst, 0, sizeof(inst)); \
+    inst.arg_count = 1; \
+    inst.arg_tok_count[0] = (int)(sizeof(toks) / sizeof(toks[0])); \
+    memcpy(inst.args[0], toks, sizeof(toks)); \
+    CHECK(ogs5_vm_eval(&vm, &scw, &inst, 0, &out) == OGS2_OK); \
+} while (0)
+    /* S40[0] + 12 = "AB12" */
+    TOKS({1,0},{0x40,0},{1,12},{0x1000,20});
+    CHECK(out.type == 2 && out.s && strcmp(out.s, "AB12") == 0);
+    /* S40[0] < S40[1] = 1（strcmp） */
+    TOKS({1,0},{0x40,0},{1,1},{0x40,0},{0x1000,45});
+    CHECK(out.type == 1 && out.i == 1);
+    /* "AB" && 0 = 0；"AB" || 0 = 1 */
+    TOKS({1,0},{0x40,0},{1,0},{0x1000,62});
+    CHECK(out.i == 0);
+    TOKS({1,0},{0x40,0},{1,0},{0x1000,63});
+    CHECK(out.i == 1);
+    /* var4[5] = S40[0] -> 0 */
+    vm.var4[5] = 99;
+    TOKS({1,5},{4,0},{1,0},{0x40,0},{0x1000,39});
+    CHECK(vm.var4[5] == 0);
+    /* S40[2] = 123 -> "123" */
+    TOKS({1,2},{0x40,0},{1,123},{0x1000,39});
+    CHECK(strcmp(vm.str40 + 2 * OGS5_STR_SIZE, "123") == 0);
+    /* S40[0] += S40[1] -> "ABCD" */
+    TOKS({1,0},{0x40,0},{1,1},{0x40,0},{0x1000,53});
+    CHECK(strcmp(vm.str40, "ABCD") == 0);
+    /* 溢出回绕不 UB：INT_MAX+1、INT_MIN/-1、INT_MIN%-1 */
+    TOKS({1,2147483647},{1,1},{0x1000,20});
+    CHECK(out.i == -2147483647 - 1);
+    TOKS({1,-2147483647 - 1},{1,-1},{0x1000,24});
+    CHECK(out.i == -2147483647 - 1);
+    TOKS({1,-2147483647 - 1},{1,-1},{0x1000,43});
+    CHECK(out.i == 0);
+#undef TOKS
+    ogs5_vm_free(&vm);
+    printf("expr5: ok\n");
+}
+
 int main(int argc, char **argv)
 {
     uint8_t scw[512], pakbuf[1024];
@@ -239,6 +295,7 @@ int main(int argc, char **argv)
     ogs5_event ev;
     ogs_backend *be;
 
+    expr5_test();
     CHECK(ogs5_opcode_name(0x0009) != NULL);
     CHECK(ogs5_opcode_name(0x01A8) != NULL);
     CHECK(ogs5_pak_open(pakbuf, pak_len, &pak) == OGS2_OK);
