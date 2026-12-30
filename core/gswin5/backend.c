@@ -77,6 +77,7 @@ typedef struct {
     int menu_base;
     int menu_z;
     int menu_hover;          /* btn index，-1 无 */
+    int sel_hover;           /* SEL 光标，-1 无（原版 +0x5a3c） */
     int menu_scroll;
     int menu_visible;
     int dirty;
@@ -646,6 +647,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     case 0x01C9: /* SCENE */
         break;
     case 0x01CD: /* SEL_END */
+        im->sel_hover = -1;
         im->wait_kind = OGS5_WAIT_SEL;
         return 1;
 
@@ -930,7 +932,8 @@ static void render(impl5 *im)
         int y0 = (600 - total) / 2;
         for (i = 0; i < count; i++) {
             int y = y0 + i * (bh + 8);
-            ogs2_fb_fill_rect(&im->fb, 200, y, 400, bh, 0x2104);
+            ogs2_fb_fill_rect(&im->fb, 200, y, 400, bh,
+                              i == im->sel_hover ? 0x4A69 : 0x2104);
             ogs2_fb_fill_rect(&im->fb, 200, y, 400, 1, 0xFFFF);
             draw_text(im, im->vm.sel_text[i], 220, y + 8, 20);
         }
@@ -1137,6 +1140,7 @@ static void tap(void *p, int x, int y)
         for (i = 0; i < count; i++) {
             int by = y0 + i * (bh + 8);
             if (x >= 200 && x < 600 && y >= by && y < by + bh) {
+                im->sel_hover = i;
                 if (ogs5_vm_choose(&im->vm, i) == OGS2_OK)
                     im->wait_kind = OGS5_WAIT_NONE;
                 break;
@@ -1178,9 +1182,10 @@ static void cancel(void *p, int x, int y)
             im->wait_kind = OGS5_WAIT_NONE;
             im->menu_visible = 0;
         }
-    } else if (im->wait_kind == OGS5_WAIT_MSG ||
-               im->wait_kind == OGS5_WAIT_TIMER ||
-               im->wait_kind == OGS5_WAIT_KEY) {
+    } else if (im->wait_kind == OGS5_WAIT_KEY) {
+        /* KEY_WAIT 取消是独立结果（原版 arg=1），VM 无结果变量，
+           只结束等待。MSG/TIMER 右键原版开系统菜单（opcode
+           0x259），未实现前不推进正文。 */
         im->wait_kind = OGS5_WAIT_NONE;
     }
     im->dirty = 1;
@@ -1190,14 +1195,77 @@ static void wheel(void *p, int dir, int x, int y)
 {
     impl5 *im = (impl5 *)p;
     (void)x; (void)y;
-    im->menu_scroll = clampi(im->menu_scroll + dir * 30, -600, 600);
+    if (!im->vm_ready || !dir)
+        return;
+    /* 原版滚轮=Up/Down 别名+自定义码（FUN_0040ec09）：MSG 只
+       滚轮下推进（确认集含 wheel-down/PgDn），滚轮上回想
+       （backlog 未实现，不滚动菜单）；SEL 上下移光标
+       （FUN_00416cd8/16d2d：-1 时任一方向先到 0）；MENU
+       上下移按钮光标（可滚动菜单的 PgUp/PgDn 滚动另见文档，
+       此处不改 menu_scroll，脚本 MENU_SCROLL 设定值保留）。 */
+    switch (im->wait_kind) {
+    case OGS5_WAIT_MSG:
+        if (dir > 0 && ogs2_textbox_tap(&im->box))
+            im->wait_kind = OGS5_WAIT_NONE;
+        break;
+    case OGS5_WAIT_SEL: {
+        int count = im->vm.sel_count;
+        if (count > 0) {
+            if (im->sel_hover < 0)
+                im->sel_hover = 0;
+            else
+                im->sel_hover =
+                    (im->sel_hover + (dir > 0 ? 1 : -1) + count) % count;
+        }
+        break;
+    }
+    case OGS5_WAIT_MENU: {
+        int i, cur = im->menu_hover, start;
+        start = cur;
+        for (i = 0; i < BTN_MAX; i++) {
+            cur = (cur + (dir > 0 ? 1 : -1) + BTN_MAX) % BTN_MAX;
+            if (im->btns[cur].used && im->btns[cur].w > 0 &&
+                im->btns[cur].h > 0 && im->btns[cur].enabled &&
+                im->btns[cur].label[0])
+                break;
+        }
+        if (i < BTN_MAX && cur != start) {
+            im->menu_hover = cur;
+            if (im->title_se[0])
+                play_sound(im, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN,
+                           im->title_se, 0, 0, 0);
+        }
+        break;
+    }
+    default:
+        break; /* TIMER/KEY/SE/STAFF 滚轮不推进（确认集不含滚轮下） */
+    }
     im->dirty = 1;
     render(im);
 }
 static void hover(void *p, int x, int y)
 {
     impl5 *im = (impl5 *)p;
-    int idx = btn_at(im, x, y);
+    int idx;
+    if (im->wait_kind == OGS5_WAIT_SEL) {
+        int count = im->vm.sel_count;
+        int bh = 36, total = count * (bh + 8);
+        int y0 = (600 - total) / 2, i, found = -1;
+        for (i = 0; i < count; i++) {
+            int by = y0 + i * (bh + 8);
+            if (x >= 200 && x < 600 && y >= by && y < by + bh)
+                found = i;
+        }
+        if (found != im->sel_hover) {
+            im->sel_hover = found;
+            im->dirty = 1;
+            render(im);
+        }
+        return;
+    }
+    if (im->wait_kind != OGS5_WAIT_MENU)
+        return;
+    idx = btn_at(im, x, y);
     if (idx != im->menu_hover) {
         im->menu_hover = idx;
         if (idx >= 0 && im->title_se[0] && im->btns[idx].enabled)
@@ -1210,9 +1278,15 @@ static void hover(void *p, int x, int y)
 static int command(void *p, int cmd)
 {
     impl5 *im = (impl5 *)p;
-    if (cmd == 1) { tap(p, 400, 300); return 1; }
-    if (cmd == 2) { cancel(p, 0, 0); return 1; }
-    (void)im;
+    /* 与 GsWin2 折叠菜单同编号；GsWin5 系统画面由脚本菜单驱动，
+       存/读/设置等未接壳层时返回 0（不冒充 tap/cancel 推进）。
+       6=隐藏窗口切换可用。 */
+    if (cmd == 6) {
+        im->ui_hidden = !im->ui_hidden;
+        im->dirty = 1;
+        render(im);
+        return 1;
+    }
     return 0;
 }
 static int done(void *p)
@@ -1317,6 +1391,7 @@ void ogs5_backend_get_state(void *impl, ogs5_backend_state *out)
             btns++;
     out->menu_buttons = btns;
     out->sel_items = im->vm_ready ? im->vm.sel_count : 0;
+    out->sel_hover = im->sel_hover;
     out->msg_id = im->msg_id;
     if (im->vm_ready)
         memcpy(out->scene, im->vm.scene, sizeof(out->scene));

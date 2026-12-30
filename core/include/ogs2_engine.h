@@ -103,7 +103,8 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y);
 void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
 /* 返回 1=已执行，0=被原版谓词挡下（壳层此时不要关面板）。
    cmd 1存档 2读档 3设置 4回标题确认 5回想 6隐藏 7重播logo
-   8自动 9快进 10鉴赏 11退出确认。存/读/设置/确认可在系统
+   8自动 9快进 10鉴赏 11退出确认 12上一选择肢(Ctrl+R)
+   13快存(S，槽103) 14快读(L，槽103)。存/读/设置/确认可在系统
    画面间直接切换（原版顶部菜单），存档需 BTN_EN 允许。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
@@ -206,6 +207,17 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y);
 /* 按下（触摸/鼠标左键按下）：TITLE_B 滑杆拖动起点，hover 拖动改值，
    tap 或 hover(-1,-1) 结束。原版滑杆按住拖动/加速步进。 */
 void ogs2_engine_press(ogs2_engine *eng, int x, int y);
+/* 抬起：只结束滑杆/backlog 拇指拖动，不清悬停（原版鼠标悬停在
+   抬起后保留；触屏抬起若清 hover 会误触发 BOOK 移出淡出）。 */
+void ogs2_engine_release(ogs2_engine *eng);
+/* 方向光标（原版 prev=Up/Left/滚轮上、next=Down/Right/滚轮下，
+   FUN_004163c0/16400 环绕 warp）：按当前状态分发到选择肢/chip
+   菜单/BOOK/SYSG400/确认框/系统画面控件。返回 1=已处理（光标
+   态），0=非光标态（壳层再按 backlog/MSG 语义处理方向键）。
+   cursor_confirm 只确认当前 hover，无 hover 返回 0 不误选。 */
+int ogs2_engine_cursor_move(ogs2_engine *eng, int dir);
+int ogs2_engine_cursor_confirm(ogs2_engine *eng);
+int ogs2_engine_menu_hover(const ogs2_engine *eng);
 const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len);
 void ogs2_engine_menu_desc_pos(const ogs2_engine *eng, int *x, int *y);
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);

@@ -569,6 +569,89 @@ int main(int argc, char **argv)
         ogs_backend_free(be2);
     }
 
+    { /* 输入对账：MSG 滚轮下推进/上不推进、cancel 不推进；
+         SEL 滚轮移光标；TIMER 滚轮/cancel 不推进 */
+        static uint8_t scw3[8192], pak3[16384];
+        size_t scw3_len, pak3_len;
+        scw_builder b;
+        ogs_backend *be4;
+        ogs5_backend_state st;
+        memset(&b, 0, sizeof(b));
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 0);
+        sb_strarg(&b, "hello"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CC, 0); sb_end(&b);
+        sb_begin(&b, 0x01CE, 0); sb_strarg(&b, "first");
+        sb_lblarg(&b, "S1"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CE, 0); sb_strarg(&b, "second");
+        sb_lblarg(&b, "S2"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01CD, 0); sb_end(&b);
+        sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
+        sb_label(&b, "S1");
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 1);
+        sb_strarg(&b, "one"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
+        sb_label(&b, "S2");
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 2);
+        sb_strarg(&b, "two"); sb_omit(&b); sb_end(&b);
+        sb_label(&b, "FIN");
+        sb_begin(&b, 0x00DF, 0); sb_int(&b, 5000); sb_end(&b); /* WAIT */
+        sb_begin(&b, 0x01A8, 0); sb_int(&b, 3);
+        sb_strarg(&b, "fin"); sb_omit(&b); sb_end(&b);
+        sb_begin(&b, 0x0009, 0); sb_end(&b);
+        scw3_len = sb_build(&b, scw3);
+        pak3_len = build_pak(pak3, scw3, scw3_len);
+        be4 = ogs_backend_new(&ogs_gswin5_ops);
+        CHECK(be4 != NULL);
+        CHECK(ogs5_backend_attach(be4->impl, pak3, pak3_len, "entry") ==
+              OGS2_OK);
+        be4->ops->update(be4->impl, 100);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 0);
+        be4->ops->wheel(be4->impl, -1, 400, 300); /* 上不推进 */
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 0);
+        be4->ops->cancel(be4->impl, 400, 300);    /* 右键不推进 */
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 0);
+        be4->ops->wheel(be4->impl, 1, 400, 300);  /* 下补全 */
+        be4->ops->wheel(be4->impl, 1, 400, 300);  /* 下推进 */
+        be4->ops->update(be4->impl, 16);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_SEL && st.sel_items == 2);
+        CHECK(st.sel_hover == -1);
+        be4->ops->wheel(be4->impl, 1, 400, 300);  /* -1->0 */
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.sel_hover == 0);
+        be4->ops->wheel(be4->impl, 1, 400, 300);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.sel_hover == 1);
+        be4->ops->wheel(be4->impl, -1, 400, 300);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.sel_hover == 0);
+        be4->ops->hover(be4->impl, 400, 318);     /* hover 第二项 */
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.sel_hover == 1);
+        be4->ops->tap(be4->impl, 400, 318);
+        be4->ops->update(be4->impl, 16);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 2);
+        be4->ops->tap(be4->impl, 400, 300);
+        be4->ops->tap(be4->impl, 400, 300);
+        be4->ops->update(be4->impl, 16);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_TIMER);
+        be4->ops->wheel(be4->impl, 1, 400, 300);  /* TIMER 滚轮不推进 */
+        be4->ops->cancel(be4->impl, 400, 300);    /* TIMER 右键不推进 */
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_TIMER);
+        CHECK(be4->ops->command(be4->impl, 1) == 0); /* 不冒充 tap */
+        be4->ops->update(be4->impl, 6000);
+        be4->ops->update(be4->impl, 16);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 3);
+        ogs_backend_free(be4);
+    }
+
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
         FILE *f = fopen(argv[1], "rb");
         uint8_t *data;
