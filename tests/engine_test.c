@@ -716,6 +716,101 @@ static void test_layers(void)
     free(atlasimg); free(stripimg); free(pak);
 }
 
+/* ---------- 对话框 SYSG001 透明回归（真机：框全纯黑、透明失效） ----------
+   框图 800x210：内区黑、y20..29 品红边框条。三种数据形态：
+   24bpp / 32bpp alpha 全零（解码无 alpha 平面，透明只能靠色键
+   (0,0)=黑）与 32bpp 真 alpha（内区黑 a128 半透明混合）。
+   BG 蓝 + 脸图红 + MSG 文本，断言边框非黑、内区透出/半透、
+   脸图与文本压在框之上可见。 */
+static uint8_t *make_win_grp(int bpp, uint8_t interior_a, uint8_t border_a,
+                             size_t *out_len)
+{
+    uint8_t *file = make_grp_solid(800, 210, bpp, 0, 0, 0,
+                                   interior_a, out_len);
+    int x, y;
+    for (y = 20; y < 30; y++)
+        for (x = 0; x < 800; x++) {
+            uint8_t *p = file + 40 + ((size_t)y * 800 + x) * (bpp / 8);
+            p[0] = 255; p[1] = 0; p[2] = 255; /* BGR 品红 */
+            if (bpp == 32)
+                p[3] = border_a;
+        }
+    return file;
+}
+
+static void test_window_frame(void)
+{
+    const char *strs[] = {"BGIMG", "FACE32", "AB"};
+    uint32_t ops[4];
+    tbuf bodies[4];
+    int n = 0, i, variant;
+    uint8_t *scw, *bg, *face;
+    size_t lscw, lbg, lface;
+    /* 最小字形图集：'A' 1x1 全 alpha，文本像素可断言 */
+    uint8_t atlas_data[32 + 8 + 1];
+    ogs2_atlas atlas;
+    memset(bodies, 0, sizeof(bodies));
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 103; tb32(&bodies[n], 2); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw = make_scw(ops, bodies, n, strs, 3, &lscw);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);     /* 蓝 */
+    face = make_grp_solid(100, 200, 32, 255, 0, 0, 255, &lface); /* 红 */
+    memset(atlas_data, 0, sizeof(atlas_data));
+    memcpy(atlas_data, "OGS2ATLAS1", 10);
+    atlas_data[12] = 1; atlas_data[16] = 1; atlas_data[20] = 1;
+    atlas_data[32] = 'A'; atlas_data[40] = 255;
+    CHECK(ogs2_atlas_load(atlas_data, sizeof(atlas_data), &atlas) == OGS2_OK);
+
+    for (variant = 0; variant < 3; variant++) {
+        /* 0:24bpp 1:32bpp alpha全零 2:32bpp 内区 a128 */
+        size_t lwin0;
+        uint8_t *win = make_win_grp(variant == 0 ? 24 : 32,
+                                    variant == 2 ? 128 : 0,
+                                    variant == 2 ? 255 : 0, &lwin0);
+        size_t lwin = 40 + (size_t)800 * 210 * (variant == 0 ? 3 : 4);
+        pak_entry_in entries[4] = {
+            {"TW", scw, lscw}, {"BGIMG", bg, lbg},
+            {"FACE32", face, lface}, {"SYSG001", win, lwin}};
+        uint8_t *pak;
+        size_t lpak;
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        uint16_t interior;
+        pak = make_pak(entries, 4, &lpak);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_atlas(e, &atlas);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "TW") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        /* 边框条 dst y=390+20..29：品红，非黑 */
+        CHECK(px_at(fb, 400, 415) == ogs2_rgb565(255, 0, 255));
+        interior = px_at(fb, 400, 560);
+        if (variant == 2) {
+            /* 真 alpha：黑 a128 盖蓝 = 暗蓝，半透而非纯黑/全透 */
+            CHECK((interior >> 11) == 0 && ((interior >> 5) & 63) == 0);
+            CHECK((interior & 31) >= 12 && (interior & 31) <= 18);
+        } else {
+            /* 无 alpha 平面：色键黑区透出 BG 蓝，不得纯黑 */
+            CHECK(interior == ogs2_rgb565(0, 0, 255));
+            CHECK(px_at(fb, 700, 395) == ogs2_rgb565(0, 0, 255));
+        }
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(255, 0, 0)); /* 脸图在框上 */
+        /* 文本 'A' 左上 (210,456)：暖白字色，压在框之上 */
+        CHECK(px_at(fb, 210, 456) == ogs2_rgb565(240, 230, 230));
+        ogs2_engine_free(e);
+        free(pak);
+        free(win);
+    }
+    ogs2_atlas_free(&atlas);
+    free(scw); free(bg); free(face);
+}
+
 /* ---------- Ghidra 对账回归 ---------- */
 static int test_write_slot, test_write_count;
 static int test_save_write(void *user, int slot, const uint8_t *data,
@@ -2576,6 +2671,7 @@ int main(int argc, char **argv)
     test_logo_system_load();
     test_text();
     test_layers();
+    test_window_frame();
     test_ghidra();
     test_button_effects();
     test_anim_effect();

@@ -37,13 +37,49 @@
 #define TEXT_Y 456
 #define TEXT_Y2 508
 
-/* 原版贴图模式逐调用点写死（伪C FUN_00428360 分发），不再按
-   图有无 alpha 平面启发式二选一：窗口框逐像素 alpha、窗口按钮/
+/* 原版贴图模式逐调用点写死（伪C FUN_00428360 分发）：窗口按钮/
    等待光标色键、chip/THUMB 矩形模式不透明其余色键、TITLE_A
    面板/页签不透明而数字色键、TITLE_B 全不透明、背景不透明、
    BOOK 说明条仅全局加算、SYSG400 说明条仅全局 alpha/退出 chip
-   不透明/图块 alpha-test、backlog 箭头 alpha/拇指色键、SYSG500
-   面板 alpha-test。模式表见 docs/logo-ui-modes.md。 */
+   不透明。模式表见 docs/logo-ui-modes.md。
+   例外是 alpha 类 UI 面（窗口框 SYSG001 mode 0x21、backlog 面板/
+   箭头 SYSG012、SYSG500/TITLE_A 确认框与 SYSG400 图块 alpha-test）：
+   原版 GRP 加载器 8/24bpp alpha 字节恒 0、32bpp 原样（伪C
+   FUN_0042b329/42bd60/42bdc0），本移植解码把 alpha 全零的平面
+   丢弃（alpha=NULL）。这类图透明信息不在 alpha 通道里，只剩
+   色键 (0,0)（FUN_0042b970）；若仍按 alpha 原语贴，无平面时
+   原语的不透明兜底（为 CHARA alpha 全零立绘保留）会把整框
+   贴成纯黑矩形、透明失效（真机回归，3b28aae 写死 alpha 后）。
+   故 alpha 类 UI 面按数据分流：有 alpha 平面走 alpha 模式，
+   无平面走色键。脸图/覆盖层不走此路（alpha 全零不透明已真机
+   验证）。 */
+static void blit_alpha_or_key(ogs2_fb *fb, const ogs2_image *img,
+                              int x, int y)
+{
+    if (img->alpha)
+        ogs2_fb_blit_alpha(fb, img, x, y, 255);
+    else
+        ogs2_fb_blit_key(fb, img, x, y);
+}
+static void blit_rect_alpha_or_key(ogs2_fb *fb, const ogs2_image *img,
+                                   int dx, int dy, int sx, int sy,
+                                   int w, int h)
+{
+    if (img->alpha)
+        ogs2_fb_blit_rect(fb, img, dx, dy, sx, sy, w, h, 1);
+    else
+        ogs2_fb_blit_rect_key(fb, img, dx, dy, sx, sy, w, h);
+}
+static void blit_rect_alpha_test_or_key(ogs2_fb *fb,
+                                        const ogs2_image *img,
+                                        int dx, int dy, int sx, int sy,
+                                        int w, int h)
+{
+    if (img->alpha)
+        ogs2_fb_blit_rect_alpha_test(fb, img, dx, dy, sx, sy, w, h);
+    else
+        ogs2_fb_blit_rect_key(fb, img, dx, dy, sx, sy, w, h);
+}
 
 typedef struct pak_slot {
     ogs2_pak_kind kind;
@@ -1860,19 +1896,19 @@ static void draw_confirm(ogs2_engine *eng)
     if (!eng->confirm_kind || !eng->has_confirm_img)
         return;
     /* SYSG500 面板/文字条/是/否按钮：alpha-test（alpha==0 跳过，
-       其余不透明，不混合也不色键） */
-    ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->confirm_img, 216, 160,
+       其余不透明不混合；无 alpha 平面时色键，见文件头说明） */
+    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 216, 160,
                                  0, 0, 368, 196);
     if (eng->confirm_kind == 1)
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->confirm_img, 289, 214,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 289, 214,
                                      0, 250, 228, 27);
     else
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->confirm_img, 281, 214,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 281, 214,
                                      0, 277, 248, 26);
-    ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->confirm_img, 316, 290,
+    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 316, 290,
                                  0, eng->confirm_hover == 0 ? 330 : 306,
                                  60, 27);
-    ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->confirm_img, 418, 290,
+    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 418, 290,
                                  72, eng->confirm_hover == 1 ? 330 : 306,
                                  70, 27);
 }
@@ -4706,16 +4742,16 @@ static void draw_title_a(ogs2_engine *eng)
                     (uint16_t)((r << 11) | (g << 5) | b);
             }
         /* 确认面板/文字条/按钮同 SYSG500：alpha-test */
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->title_atlas, 216, 160,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 216, 160,
                                      600, 0, 368, 196);
         /* 确认文字条：存档源y219，读档源y222 */
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->title_atlas, 316, 214,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 316, 214,
                                      600, eng->title_save_mode ? 196 : 222,
                                      185, 23);
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->title_atlas, 316, 290,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 316, 290,
                                      600, eng->title_hover == 101 ? 330 : 306,
                                      60, 27);
-        ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->title_atlas, 418, 290,
+        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 418, 290,
                                      672, eng->title_hover == 102 ? 330 : 306,
                                      70, 27);
     }
@@ -5002,7 +5038,7 @@ ogs2_grp_decode(entry.data, entry.size, &eng->win_img) == OGS2_OK)
 eng->win_state = 1;
 }
 if (eng->win_state == 1) {
-ogs2_fb_blit_alpha(&eng->fb, &eng->win_img, 0, WIN_Y, 255); /* 窗口框 alpha */
+blit_alpha_or_key(&eng->fb, &eng->win_img, 0, WIN_Y); /* 窗口框 alpha/色键 */
 drew_win = 1;
 }
 if (!drew_win) {
@@ -5117,7 +5153,7 @@ for (si = 0; si < 20; si++) {
 const int *c = sysg_chips[si];
 if (!eng->sysg_unlocked[si])
 continue;
-ogs2_fb_blit_rect_alpha_test(&eng->fb, &eng->sysg401, c[0], c[1],
+blit_rect_alpha_test_or_key(&eng->fb, &eng->sysg401, c[0], c[1],
 c[4], c[5], c[2], c[3]);
 if (eng->sysg_pulse[si] > 0)
 ogs2_fb_blit_rect_add(&eng->fb, &eng->sysg401, c[0], c[1],
@@ -5209,7 +5245,7 @@ ogs2_grp_decode(entry.data, entry.size, &eng->backlog_img) == OGS2_OK)
 eng->backlog_img_state = 1;
 }
 if (eng->backlog_img_state == 1)
-ogs2_fb_blit_alpha(&eng->fb, &eng->backlog_img, 685, 40, 255); /* 滚动条面板 alpha */
+blit_alpha_or_key(&eng->fb, &eng->backlog_img, 685, 40); /* 滚动条面板 alpha/色键 */
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
 uint16_t col;
@@ -5226,11 +5262,11 @@ int up_state = 0, down_state = 0;
 /* 箭头状态 0 常/1 悬停（原版另有 2 按下，触屏无按下态跟踪） */
 if (eng->backlog_hover == 3) up_state = 1;
 if (eng->backlog_hover == 4) down_state = 1;
-/* 上下箭头逐像素 alpha */
-ogs2_fb_blit_rect(&eng->fb, &eng->backlog_img, 759, 77,
-up_state * 17, 0x170, 17, 17, 1);
-ogs2_fb_blit_rect(&eng->fb, &eng->backlog_img, 759, 352,
-down_state * 17, 0x181, 17, 17, 1);
+/* 上下箭头逐像素 alpha（无 alpha 平面色键） */
+blit_rect_alpha_or_key(&eng->fb, &eng->backlog_img, 759, 77,
+up_state * 17, 0x170, 17, 17);
+blit_rect_alpha_or_key(&eng->fb, &eng->backlog_img, 759, 352,
+down_state * 17, 0x181, 17, 17);
 if (eng->backlog_count > 3) {
 /* 拇指：源 (0x36,0x170,19x19)，dst x=758，
    y=316-page*204/(count-3)（原版 FUN_0040cd70） */

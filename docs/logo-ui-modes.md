@@ -32,23 +32,23 @@ alpha-test `ogs2_fb_blit_rect_alpha_test`（alpha==0 跳过、其余
 
 | 调用点 | 模式 |
 |---|---|
-| 窗口框 SYSG001 | 逐像素 alpha |
+| 窗口框 SYSG001 | 逐像素 alpha；无 alpha 平面时色键（见下更正） |
 | 窗口按钮 / 等待光标 SYSG013 | 色键 |
 | chip / THUMB | 矩形模式(0x10000000)不透明，其余色键（alpha 命中模式绘制仍色键） |
 | TITLE_A 面板 / 页签 / 章节条 / 返回 | 不透明 |
 | TITLE_A 数字 / 日期分隔符 | 色键 |
-| TITLE_A 确认框（同 SYSG500 美术） | alpha-test |
+| TITLE_A 确认框（同 SYSG500 美术） | alpha-test；无 alpha 平面时色键 |
 | TITLE_B 全部（滑块/开关/单选/返回） | 不透明 |
 | 背景（TITLE/BOOK 系统背景、SYSG400 底图） | 不透明 |
 | BG | 不透明，ANIM 淡变仅全局 alpha |
 | BOOK 说明条 | 仅全局加算 |
 | SYSG400 说明条 | 仅全局 alpha |
 | SYSG400 退出 chip | 不透明 |
-| SYSG400 图块 | alpha-test（悬停脉冲加算不变） |
-| backlog 面板 SYSG012 | alpha |
-| backlog 箭头 | 逐像素 alpha |
+| SYSG400 图块 | alpha-test（悬停脉冲加算不变）；无 alpha 平面时色键 |
+| backlog 面板 SYSG012 | alpha；无 alpha 平面时色键 |
+| backlog 箭头 | 逐像素 alpha；无 alpha 平面时色键 |
 | backlog 拇指 | 色键 |
-| SYSG500 面板/文字条/是/否按钮 | alpha-test |
+| SYSG500 面板/文字条/是/否按钮 | alpha-test；无 alpha 平面时色键 |
 
 层序修正：选择肢 glow（SYSG003 加算）移到文字之上
 （底图→文字→glow）；SYSG400 激活门控全部下层（BG/sprite/
@@ -59,3 +59,18 @@ chip/THUMB/BOOK/TITLE/窗口/脸图/按钮/文本/光标/选择肢不合成，
 回归：render_test 混合图集（色键色/非色键色 × alpha 0/128/255）
 逐原语像素断言 + 新原语极端坐标；ASan 全量真 SCR 测试见提交
 说明。
+
+## 更正（真机：对话框纯黑、透明失效）
+
+上表「窗口框逐像素 alpha」写死后真机对话框整框纯黑。根因：
+SYSG001 透明不在 alpha 通道——GRP 加载器 8/24bpp alpha 字节
+恒 0、32bpp 原样（伪C FUN_0042b329/42bd60/42bdc0），解码把
+alpha 全零平面丢弃；无平面时 `ogs2_fb_blit_alpha` 的不透明
+兜底（为 CHARA alpha 全零立绘保留，真机已验证）把 800x210
+框图整块贴黑，色键 (0,0)（FUN_0042b970）才是这张图的透明
+编码。修：alpha 类 UI 面（SYSG001、SYSG012 面板/箭头、
+SYSG500/TITLE_A 确认框、SYSG400 图块）按数据分流——有 alpha
+平面走原 alpha/alpha-test 模式，无平面走色键；脸图/覆盖层
+不变。engine_test `test_window_frame` 三形态像素回归：
+24bpp / 32bpp alpha 全零内区透出 BG、边框非黑、脸图与文本
+在框上；32bpp 内区 a128 半透混合不被色键误杀。
