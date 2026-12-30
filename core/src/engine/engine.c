@@ -1859,8 +1859,11 @@ eng->pending_overlay_alpha = 0;
 return;
 }
 if (eng->waiting_menu) {
-if (eng->effect_type >= 0)
-return; /* MENU_RUN 阶段0转场不接受点选 */
+if (eng->effect_type >= 0) {
+/* MENU_RUN 转场期点按：跳过转场并继续处理本次点选，不吞点 */
+eng->effect_type = -1;
+eng->effect_progress = 0;
+}
 eng->effect_progress = 0;
 int i;
 for (i = 0; i < eng->chip_count; i++) {

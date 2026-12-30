@@ -371,9 +371,10 @@ static int save_write_cb(void *user, int slot,
     {
         NSString *sysPath = [docs stringByAppendingPathComponent:@"System.sav"];
         NSData *sysData = [NSData dataWithContentsOfFile:sysPath];
-        if (sysData)
+        if (sysData &&
             ogs2_engine_system_load(_engine, [sysData bytes],
-                                    [sysData length]);
+                                    [sysData length]) != OGS2_OK)
+            NSLog(@"System.sav 格式不符（非本移植格式），按首运行处理");
     }
     ogs2_engine_start(_engine);
     ogs2_engine_apply_volume(_engine);
