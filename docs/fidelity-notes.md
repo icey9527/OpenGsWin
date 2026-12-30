@@ -80,9 +80,10 @@
   alpha=256-(t+48i)/(t+48i)，黑填 A 区；type3 p2方向/p3起始slot/
   p4数量，64+12*p4 帧黑填后淡入/出；type5 同参但对 BG 底不黑填；
   type4 BG alpha 128 帧；type10 黑填+BG 特效 128 帧（视觉未解，
-  移植按 alpha 近似）。模糊半径未实现，只做 alpha。
+  移植按 alpha 近似，径向未做）。水平盒模糊已实现
+  （窗口 2r+1、surface 边缘复制，见 docs/render-audit.md）。
 - MASK(120) sub_4071b0：`name`，slot5 8bpp，EFFECT 20/21 掩膜源，
-  跨 BG/重置保留。掩膜公式 430c50：progress p、软边 s（flag，默认64），
+  跨 BG/重置保留。掩膜公式（转场 update 在伪C 缺失段，公式未逐指令确证）：progress p、软边 s（flag，默认64），
   m<p-1 全过渡、软边内线性、之后未过渡，暗处先过渡。
 - EFFECT(126) sub_4075e0 `_G_PUT`：`type,flag,opt2,opt3`，阻塞转场，
   40fps，步长 19/21/89/11 为4、18/20/88/13 为8，点按跳终态。

@@ -414,6 +414,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             l->param[a1] = a2;
             if (a1 == 1)
                 l->visible = a2 != 0;
+            if (a1 == 17) /* param17=alpha，与 SPR_ALPHA 同义 */
+                l->alpha = a2 < 0 ? 256 : clampi(a2, 0, 256);
             if (a1 == 6) { /* 引用另一图层的图（625->46 背景图） */
                 layer5 *src = layer_get(im, a2);
                 if (src && src->has_img && !l->has_img) {
@@ -852,7 +854,7 @@ static void render(impl5 *im)
     }
     for (i = 0; i < n; i++) {
         layer5 *l = &im->layers[order[i]];
-        int alpha = clampi(l->alpha * 255 / 256, 0, 255);
+        int alpha = clampi(l->alpha, 0, 256) * 255 / 256;
         int w = l->w > 0 ? l->w : (l->has_img ? l->img.width : 0);
         int h = l->h > 0 ? l->h : (l->has_img ? l->img.height : 0);
         if (l->has_img) {
@@ -861,27 +863,26 @@ static void render(impl5 *im)
             if (w == sw && h == sh)
                 ogs2_fb_blit_rect_alpha(&im->fb, &l->img, l->x, l->y,
                                         l->sx, l->sy, sw, sh, alpha);
-            else if (w > 0 && h > 0 && l->sx == 0 && l->sy == 0 &&
-                     sw == l->img.width && sh == l->img.height)
-                ogs2_fb_blit_scaled_alpha(&im->fb, &l->img, l->x, l->y,
-                                          w, h, alpha);
-            else
-                ogs2_fb_blit_rect_alpha(&im->fb, &l->img, l->x, l->y,
-                                        l->sx, l->sy,
-                                        sw < w ? sw : w, sh < h ? sh : h,
-                                        alpha);
+            else if (w > 0 && h > 0)
+                /* 源矩形与目标尺寸不一致：原版贴图分发按矩形
+                   缩放（FUN_00433830 + 缩放裁剪），不是裁剪 */
+                ogs2_fb_blit_rect_scaled_alpha(&im->fb, &l->img,
+                                               l->x, l->y, w, h,
+                                               l->sx, l->sy, sw, sh,
+                                               alpha);
         } else if (l->solid >= 0 && w > 0 && h > 0 && alpha >= 255) {
             ogs2_fb_fill_rect(&im->fb, l->x, l->y, w, h,
                               (uint16_t)l->solid);
         } else if (l->solid >= 0 && w > 0 && h > 0) {
             /* 纯色层按 alpha 与底图混合 */
-            int xx, yy;
-            for (yy = l->y; yy < l->y + h; yy++) {
-                if (yy < 0 || yy >= im->fb.height) continue;
-                for (xx = l->x; xx < l->x + w; xx++) {
+            long long xx, yy, x1 = (long long)l->x + w,
+                      y1 = (long long)l->y + h;
+            if (x1 > im->fb.width) x1 = im->fb.width;
+            if (y1 > im->fb.height) y1 = im->fb.height;
+            for (yy = l->y < 0 ? 0 : l->y; yy < y1; yy++) {
+                for (xx = l->x < 0 ? 0 : l->x; xx < x1; xx++) {
                     uint16_t *px, c = (uint16_t)l->solid;
                     int r, g, b;
-                    if (xx < 0 || xx >= im->fb.width) continue;
                     px = &im->fb.px[yy * im->fb.width + xx];
                     r = ((((c >> 11) & 31) * alpha) +
                          (((*px >> 11) & 31) * (255 - alpha))) / 255;

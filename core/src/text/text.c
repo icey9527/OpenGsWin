@@ -159,6 +159,12 @@ void ogs2_text_draw_glyph_alpha(ogs2_fb *fb, const ogs2_atlas *atlas,
     int i, j;
     if (!fb || !fb->px || cell_w <= 0 || cell_h <= 0)
         return;
+    /* 极端坐标/字号防溢出：格子远超帧缓冲时钳制（逐像素仍裁剪） */
+    if (cell_w > fb->width + 4096) cell_w = fb->width + 4096;
+    if (cell_h > fb->height + 4096) cell_h = fb->height + 4096;
+    if (x < -4096 || y < -4096 || x > fb->width + 4096 ||
+        y > fb->height + 4096)
+        return;
     glyph = atlas_glyph(atlas, key);
     if (!glyph)
         return; /* 缺字不画占位框（壳层原生文字叠加时避免双写格子） */
@@ -383,12 +389,14 @@ void ogs2_textbox_draw(ogs2_fb *fb, const ogs2_textbox *box,
     size_t pos = 0, shown = 0;
     if (!fb || !box || !box->visible || w <= 0 || h <= 0)
         return;
-    /* 半透明黑底 */
+    /* 半透明黑底（64 位求界，w/h 极端值不溢出） */
     {
-        int i, j;
-        for (j = y; j < y + h; j++)
-            for (i = x; i < x + w; i++)
-                blend_px(fb, i, j, 0, 170);
+        long long i, j, x1 = (long long)x + w, y1 = (long long)y + h;
+        if (x1 > fb->width) x1 = fb->width;
+        if (y1 > fb->height) y1 = fb->height;
+        for (j = y < 0 ? 0 : y; j < y1; j++)
+            for (i = x < 0 ? 0 : x; i < x1; i++)
+                blend_px(fb, (int)i, (int)j, 0, 170);
     }
     cell = h / 4;
     if (cell < 12)

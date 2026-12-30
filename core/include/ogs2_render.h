@@ -88,6 +88,12 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
 void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                                int dx, int dy, int dw, int dh,
                                int global_alpha);
+/* 源矩形缩放贴图：源矩形 (sx,sy,sw,sh) 最近邻缩放到目标
+   (dx,dy,dw,dh) 并乘全局 alpha（GsWin5 图层矩形不一致时）。 */
+void ogs2_fb_blit_rect_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int dw, int dh,
+                                    int sx, int sy, int sw, int sh,
+                                    int global_alpha);
 /* dst = src 按 alpha 0..255 与纯色混合（淡入/淡出/压暗）。 */
 void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
                          uint16_t color, int alpha);

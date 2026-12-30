@@ -227,6 +227,7 @@ struct ogs2_engine {
     int effect_opt2;
     int pending_effect_type;
     int pending_effect_flag;
+    int pending_effect_opt3;  /* 第二段速度档（87 原版 idx2） */
     int pending_overlay_alpha;
     ogs2_image title_bg;
     int has_title_bg;
@@ -1329,10 +1330,12 @@ static int effect_range_for(int type, int opt3, int *cur, int *end,
         *step = 2 * base; return 1;
     case 13: case 17:            /* 旧显示 -> 黑/白，快 */
         *step = 4 * base; return 1;
-    case 18: case 20: case 26: case 48: case 50: case 52: case 54:
+    case 18: case 20: case 26: case 49: case 51: case 53: case 55:
         *step = 4 * base; return 1;   /* 快档交叉（18/20 快于 19/21） */
-    case 19: case 21: case 24: case 49: case 51: case 53: case 55:
-        *step = 2 * base; return 1;   /* 慢档交叉 */
+    case 19: case 21: case 24: case 48: case 50: case 52: case 54:
+        *step = 2 * base; return 1;   /* 慢档交叉（48-55 偶慢奇快，
+                                         与 18/19 组方向相反，伪C
+                                         case 0x30-0x37 逐个核对） */
     case 25: case 27:            /* 反向交叉 256->0 */
         *cur = 256; *end = 0;
         *step = (type == 25 ? -2 : -4) * base; return 1;
@@ -1363,14 +1366,16 @@ static int effect_range_for(int type, int opt3, int *cur, int *end,
         *step = 2 * base; return 1;
     case 68:                     /* 256->0 步长-4，64帧 */
         *cur = 256; *end = 0; *step = -4; return 1;
-    case 82: case 83:            /* 压暗 0->160 步长8，20帧 */
-        *end = 160; *step = 8; return 1;
-    case 84:                     /* 压暗 0->128 步长8，16帧 */
-        *end = 128; *step = 8; return 1;
-    case 85: case 86:            /* 解除压暗 160->0 步长-8，20帧 */
-        *cur = 160; *end = 0; *step = -8; return 1;
-    case 87:                     /* 解除压暗 128->0 步长-16，8帧 */
-        *cur = 128; *end = 0; *step = -16; return 1;
+    case 82: case 83:            /* 压暗 0->160 步长4*base（默认8，20帧） */
+        *end = 160; *step = 4 * base; return 1;
+    case 84:                     /* 压暗 0->128 步长4*base（默认8，16帧） */
+        *end = 128; *step = 4 * base; return 1;
+    case 85: case 86:            /* 解除压暗 160->0 步长-4*base */
+        *cur = 160; *end = 0; *step = -4 * base; return 1;
+    case 87:                     /* 解除压暗 128->0 步长-4*base（默认-8，
+                                    16帧；旧 -16 读错，伪C case 0x57
+                                    step=base*-4） */
+        *cur = 128; *end = 0; *step = -4 * base; return 1;
     case 88:                     /* 旧显示 -> 黑，慢 */
         *cur = 256; *end = 0; *step = -2 * base; return 1;
     case 89:                     /* 旧显示 -> 黑，快 */
@@ -1399,9 +1404,13 @@ static int effect_is_shake(int type)
     return type >= 100 && type <= 106;
 }
 
-/* 终态保留（原版 bypass 路径 LAB_00421375 同表）：11/13/88/89
-   停黑、15/17 停白、82/83 停压暗160、84 停压暗128；其余终态
-   为新画面全亮不保留。BG/新 EFFECT 时清除。 */
+/* 终态保留：11/13/88/89 停黑、15/17 停白、82/83 停压暗160、
+   84 停压暗128；其余终态为新画面全亮不保留。BG/新 EFFECT 时
+   清除。注意 bypass（skip/特效关在启动时瞬时落终态）与自然
+   播完不同：原版 LAB_00421375 对 88/89 不贴新画面也不填黑
+   （直接 return，显示面保持旧画面），对 >=100 震动同样不贴；
+   本移植保留式合成下旧画面即当前合成，故 bypass 时 88/89
+   不设停黑。自然播完/点按跳到终帧则停黑（update cur=end）。 */
 static int effect_hold_for(int type)
 {
     if (type == 11 || type == 13 || type == 88 || type == 89) return 1;
@@ -1434,7 +1443,9 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
                 eng->overlay_alpha = eng->pending_overlay_alpha;
             eng->pending_overlay_alpha = 0;
         }
-        eng->effect_hold = effect_hold_for(type);
+        eng->effect_hold = (type == 88 || type == 89)
+                               ? 0
+                               : effect_hold_for(type);
         if (flag == 1)
             eng->window_visible = 1; /* 即时 type flag=1 恢复窗口 */
         else if (flag >= 0) {
@@ -1606,23 +1617,31 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
     eng->anim_active = 1;
     switch (type) {
     case 1:
+        /* 原版 p2 是位掩码（FUN_00402fd0）：&2 淡出（优先）、
+           &1 后台闪烁、&4 淡入；handler 仅 p2==2/4 阻塞。
+           真 SCR type1 p2 只出现 0/2/4，0=停闪烁须隐藏 slot7
+           （旧代码只停 active，保留式合成下 slot7 残留）。 */
         eng->flicker_mode = p2;
-        eng->flicker_active = p2 == 1 || p2 == 2 || p2 == 4;
+        eng->flicker_active = (p2 & 7) != 0;
         if (p2 == 2) {
             eng->anim_t = 256; eng->anim_step = -4; eng->anim_end = 0;
         } else if (p2 == 4) {
             eng->anim_t = 0; eng->anim_step = 4; eng->anim_end = 256;
         } else {
-            /* p2=1 直呼后台闪烁（原版不设阻塞位）：BG 全亮 +
-               slot7 加色表值；其余 p2 后台空转等同关。 */
+            /* p2&1 且无 &2：直呼后台闪烁（原版不设阻塞位）：
+               BG 全亮 + slot7 加色表值。p2=0 停闪烁隐藏 slot7；
+               其余组合（如 3/6/7）原版以陈旧 t 淡出，不模拟，
+               按后台/停处理。 */
             eng->anim_active = 0;
-            if (p2 == 1) {
+            if ((p2 & 1) && !(p2 & 2)) {
                 eng->bg_alpha = 255;
                 if (eng->sprites[7].has) {
                     eng->sprites[7].visible = 1;
                     eng->sprites[7].alpha = flicker_alpha_now(eng);
                     eng->sprites[7].blur = 0;
                 }
+            } else if (p2 == 0 && eng->sprites[7].has) {
+                eng->sprites[7].visible = 0;
             }
             eng->frame_dirty = 1;
             return;
@@ -1875,16 +1894,22 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         if (load_image(eng, &img, ev->text, ev->text_len, name)) {
             eng->menu_visible = 0; /* 选中保留的 chip/book 至此清除 */
             eng->book_retained = 0;
-            { int si; for (si = 0; si < 8; si++) {
-                eng->sprites[si].has = 0; eng->sprites[si].visible = 0;
-                eng->sprites[si].name[0] = 0;
-                ogs2_image_free(&eng->sprites[si].img); } } /* BG清全部sprite防残留 */
+            /* 原版 BG 只清 slot2/3 名字（FUN_00410120 递归），
+               sprite 表面图全部保留，后续 ANIM 可直接复用旧图
+               （真 SCR 同脚本 BG 后复用 20 处）。保留式合成下
+               只隐藏不释放：新 BG 不透明覆盖旧 sprite 视觉，
+               ANIM 再显示时图还在。slot2/3 名字按原版清空。 */
+            { int si; for (si = 0; si < 8; si++)
+                eng->sprites[si].visible = 0;
+              eng->sprites[2].name[0] = 0;
+              eng->sprites[3].name[0] = 0; }
             eng->has_overlay = 0;
             eng->overlay_name[0] = 0;
             ogs2_image_free(&eng->overlay);
             eng->thumb_count = 0;
             eng->bg_alpha = 255;
             eng->bg_black = 0;
+            eng->anim_black_mask = 0; /* ANIM 黑填只属旧场景 */
             eng->effect_hold = 0; /* BG 清终态保留 */
             ogs2_image_free(&eng->bg);
             eng->bg = img;
@@ -1968,9 +1993,12 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             /* 两段式：先 type84 压暗，再脚本 type 转场 */
             eng->pending_effect_type = type;
             eng->pending_effect_flag = flag;
+            eng->pending_effect_opt3 = -1;
             eng->pending_overlay_alpha = 255;
             eng->overlay_alpha = 128;
-            start_effect(eng, 84, 1);
+            /* 原版 BG_FADE 两段式第一段 type84 速度档 idx2
+               （FUN_00420690 param6=2），非默认 idx1 */
+            start_effect_opt(eng, 84, 1, 0, 2);
         } else {
             start_effect(eng, type, flag);
         }
@@ -1984,6 +2012,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         ogs2_image_free(&eng->overlay);
         eng->pending_effect_type = 87;
         eng->pending_effect_flag = 1;
+        eng->pending_effect_opt3 = 2; /* 原版 EFFECT2 第二段 idx2 */
         start_effect(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0));
         break;
     case 131: { /* CHARA: name,visible=1；同名不重载不更新 visible */
@@ -2688,7 +2717,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         anim_advance(eng, dt_ms);
         return; /* ANIM 阻塞 VM，点按不可跳过 */
     }
-    if (eng->flicker_active && eng->flicker_mode == 1) {
+    if (eng->flicker_active && (eng->flicker_mode & 1) &&
+        !(eng->flicker_mode & 2)) {
         /* 后台闪烁：50fps 帧计数，表索引每 4 帧进 1（原版
            FUN_00402fd0 p2&1 路径，BG 不透明 + slot7 加色表值） */
         eng->flicker_accum_ms += (int)dt_ms;
@@ -2729,7 +2759,9 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             if (eng->pending_effect_type > 0) {
                 int pt = eng->pending_effect_type;
                 int pf = eng->pending_effect_flag;
+                int po = eng->pending_effect_opt3;
                 eng->pending_effect_type = 0;
+                eng->pending_effect_opt3 = -1;
                 /* 先以第一段终值(alpha=128)合成快照，再升终值起第二段，
                    否则第二段是最终画面->最终画面的假转场 */
                 eng->frame_dirty = 1;
@@ -2737,7 +2769,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 eng->overlay_alpha = eng->pending_overlay_alpha
                     ? eng->pending_overlay_alpha : 255;
                 eng->pending_overlay_alpha = 0;
-                start_effect(eng, pt, pf);
+                start_effect_opt(eng, pt, pf, 0, po);
                 return;
             }
         } else {
