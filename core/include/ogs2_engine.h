@@ -162,6 +162,9 @@ int ogs2_engine_msg_text_x(const ogs2_engine *eng);
 /* 菜单悬停（鼠标/方向键）：更新悬停 chip 并置脏；说明文为当前悬停
    chip 的 MENU_BTN 说明（flags 0x1000 时原版显示），无则 NULL。 */
 void ogs2_engine_hover(ogs2_engine *eng, int x, int y);
+/* 按下（触摸/鼠标左键按下）：TITLE_B 滑杆拖动起点，hover 拖动改值，
+   tap 或 hover(-1,-1) 结束。原版滑杆按住拖动/加速步进。 */
+void ogs2_engine_press(ogs2_engine *eng, int x, int y);
 const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len);
 void ogs2_engine_menu_desc_pos(const ogs2_engine *eng, int *x, int *y);
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);

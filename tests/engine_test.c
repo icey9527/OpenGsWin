@@ -546,6 +546,12 @@ static void test_layers(void)
         CHECK(px_at(fb, 540, 125) == ogs2_rgb565(255, 0, 255)); /* 滑块 */
         ogs2_engine_tap(e, 346, 125); /* 轨道左端 */
         CHECK(ogs2_engine_settings(e)->volume == 0);
+        ogs2_engine_press(e, 346, 125); /* 滑杆拖动：按下+hover 到右端 */
+        ogs2_engine_hover(e, 586, 125);
+        CHECK(ogs2_engine_settings(e)->volume >= 99);
+        ogs2_engine_hover(e, -1, -1); /* 抬手结束拖动 */
+        ogs2_engine_hover(e, 346, 125);
+        CHECK(ogs2_engine_settings(e)->volume >= 99);
         ogs2_engine_tap(e, 680, 556); /* 返回 */
         CHECK(ogs2_engine_title_active(e) == 0);
         ogs2_engine_free(e);

@@ -753,8 +753,10 @@ int main(int argc, char **argv)
                         if (ev.type == SDL_MOUSEBUTTONDOWN &&
                             ev.button.button == SDL_BUTTON_RIGHT)
                             ogs2_engine_cancel(sh.eng, lx, ly);
-                        else
+                        else {
+                            ogs2_engine_press(sh.eng, lx, ly);
                             ogs2_engine_tap(sh.eng, lx, ly);
+                        }
                         sh.force_draw = 1;
                     }
                 }

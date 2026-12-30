@@ -989,6 +989,15 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     _longPressed = NO;
     _maxTouches = (int)[[event allTouches] count];
     [self hoverAt:_touchStart];
+    { /* TITLE_B 滑杆拖动起点 */
+        CGRect gr = [self gameRect];
+        CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+        if (CGRectContainsPoint(gr, _touchStart) &&
+            !CGRectContainsPoint([_menuBtn frame], _touchStart))
+            ogs2_engine_press(_engine,
+                (int)((_touchStart.x - gr.origin.x) / scale),
+                (int)((_touchStart.y - gr.origin.y) / scale));
+    }
     [super touchesBegan:touches withEvent:event];
 }
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
