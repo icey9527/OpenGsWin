@@ -134,6 +134,7 @@ struct ogs2_engine {
     ogs2_engine_system_write_cb system_write_cb;
     void *save_user;
     int quick_exists_cache;
+    int sys_flags_saved; /* G70/G100 已即时落盘位图 */
     int64_t quick_exists_until; /* 快存存在缓存（悬停谓词防逐帧查盘） */
     int window_visible;     /* 消息窗口框显示（WIN_CLR 不关、WIN_HIDE 不关） */
     int book_chips;
@@ -546,8 +547,6 @@ ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
     if (!eng || !name)
         return OGS2_ERR_INVAL;
     engine_reset_run(eng);
-    if (strcmp(name, "TITLE") == 0)
-        ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 每次冷启动播 logo（用户预期；原版仅首运行） */
     if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
         snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", name);
         set_status(eng, "running");
@@ -582,7 +581,6 @@ ogs2_err ogs2_engine_start(ogs2_engine *eng)
     static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" }; /* 原版入口 TITLE */
     size_t i;
     int p;
-    ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 每次冷启动播 logo（用户预期；原版仅首运行） */
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (ogs2_vm_start(eng->vm, names[i]) == OGS2_OK) {
             snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", names[i]);
@@ -1650,6 +1648,28 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (!eng)
         return;
     eng->elapsed_ms += dt_ms;
+    { /* G70/G100 一置位立即落盘 System.sav，防杀进程每次首运行 */
+        int32_t g70 = 0, g100 = 0;
+        int flags;
+        ogs2_vm_get_var(eng->vm, 8, 70, &g70);
+        ogs2_vm_get_var(eng->vm, 8, 100, &g100);
+        flags = (g70 ? 1 : 0) | (g100 ? 2 : 0);
+        if (flags && flags != eng->sys_flags_saved &&
+            eng->system_write_cb) {
+            size_t size = 0;
+            if (ogs2_engine_system_save(eng, NULL, 0, &size) == OGS2_OK) {
+                uint8_t *buf = (uint8_t *)malloc(size);
+                if (buf) {
+                    if (ogs2_engine_system_save(eng, buf, size, &size) == OGS2_OK &&
+                        eng->system_write_cb(eng->save_user, buf, size))
+                        eng->sys_flags_saved = flags;
+                    free(buf);
+                }
+            }
+        } else if (!flags) {
+            eng->sys_flags_saved = 0;
+        }
+    }
     if (eng->title_save_stay_until &&
         eng->elapsed_ms >= eng->title_save_stay_until) {
         eng->title_save_stay_until = 0;
