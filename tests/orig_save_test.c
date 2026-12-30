@@ -272,8 +272,8 @@ static void test_system_write(void)
     s->switches[2] = 0;          /* 字节5 */
     s->text_shadow = 0;          /* 字节9 */
     s->bgm_enabled = 0;          /* 字节24 */
-    s->voice_enabled = 1;        /* 字节25 */
-    s->se_enabled = 0;           /* 字节26 */
+    s->se_enabled = 1;           /* 字节25（原版 25=SE） */
+    s->voice_enabled = 0;        /* 字节26（26=VOICE） */
     s->text_speed_level = 3;     /* 260 */
     s->auto_speed_level = 1;     /* 264 */
     s->volume = 75;              /* 268 直值: 75*256/100 = 192 */
@@ -378,7 +378,7 @@ static void test_system_read(void)
           s->switches[2] == 1 && s->switches[3] == 0 &&
           s->switches[4] == 1);
     CHECK(s->text_shadow == 1 && s->bgm_enabled == 1 &&
-          s->voice_enabled == 0 && s->se_enabled == 1);
+          s->se_enabled == 0 && s->voice_enabled == 1);
     CHECK(s->text_speed_level == 0 && s->auto_speed_level == 3);
     CHECK(s->volume == 75 && s->bgm_volume == 216 &&
           s->se_volume == 236 && s->voice_volume == 256);
@@ -713,7 +713,7 @@ static void test_legacy(void)
         CHECK(ogs2_engine_system_save(e, sys, need, &written) == OGS2_OK);
         CHECK(memcmp(sys, "Yami SAVE", 9) == 0);
         CHECK(sys[0x10 + 5] == 0);   /* switches[2]=0 -> 字节5 */
-        CHECK(sys[0x10 + 26] == 0);  /* se_enabled=0 -> 字节26 */
+        CHECK(sys[0x10 + 25] == 0);  /* se_enabled=0 -> 字节25 */
         CHECK((int32_t)rd32(sys + 0x10 + 408) == 2);
         plain = (uint8_t *)malloc(20000);
         dec_seg(sys + 900, need - 900, 1, plain, 20000);

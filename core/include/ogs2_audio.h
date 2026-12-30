@@ -7,9 +7,12 @@
 extern "C" {
 #endif
 
-/* 混音器：BGM 1 路循环、SE 8 路、语音 1 路，输出 44100Hz 16-bit 立体声 PCM，
-   平台层拉取（pull）。资源无扩展名，按 magic 判定：OggS=Vorbis（stb_vorbis
-   流式解码），RIFF/WAVE=PCM。淡入淡出按渲染帧步进。 */
+/* 混音器：原版通道模型 BGM 2 / SE 5（+UI 独立 1）/ 语音 5，输出
+   44100Hz 16-bit 立体声 PCM，平台层拉取（pull）。资源无扩展名，按 magic
+   判定：OggS=Vorbis（stb_vorbis 流式解码），RIFF/WAVE=PCM/float
+   （原版 ACM 压缩 WAVE 未支持）。淡变按渲染帧步进（原版墙钟，见
+   docs/audio-audit.md）。增益/声像按 DirectSound 0.01dB 语义：
+   音量 clamp((3*cfg-脚本vol)*10,-10000,0)，声像对侧衰减。 */
 #define OGS2_AUDIO_RATE 44100
 #define OGS2_AUDIO_SE_SLOTS 6 /* 0..4 脚本通道，5=UI 独立通道（绕 skip 抑制） */
 #define OGS2_AUDIO_UI_SE_CHAN 5
@@ -27,8 +30,9 @@ typedef struct ogs2_audio ogs2_audio;
 ogs2_audio *ogs2_audio_new(void);
 void ogs2_audio_free(ogs2_audio *audio);
 
-/* 播放一段资源（data 复制持有，调用方随后可释放）。loop 仅 BGM 用；
-   fade_ms>0 淡入。SE 满槽时顶掉最旧一路。格式不对返回 OGS2_ERR_FORMAT。 */
+/* 播放一段资源（data 复制持有，调用方随后可释放）。fade_ms>0 淡入
+   （移植便利入口，原版脚本无淡入）。SE 满槽时顶掉最旧一路。
+   格式不对返回 OGS2_ERR_FORMAT。 */
 ogs2_err ogs2_audio_play(ogs2_audio *audio, ogs2_audio_kind kind,
                          const uint8_t *data, size_t size,
                          int loop, int fade_ms);
@@ -37,7 +41,10 @@ void ogs2_audio_stop(ogs2_audio *audio, ogs2_audio_kind kind, int fade_ms);
 void ogs2_audio_stop_all(ogs2_audio *audio);
 /* 是否还有声音在响（SE_WAIT 用；淡出中也算）。 */
 int ogs2_audio_playing(const ogs2_audio *audio, ogs2_audio_kind kind);
-/* 分路音量与主音量 0..100。 */
+/* 分路音量百分比 0..100（兼容入口，内部换算 config 偏移）与主音量
+   0..100（原版主音量走 Windows 混音器，此处百分比近似）。 */
+void ogs2_audio_set_cfg_volume(ogs2_audio *audio, ogs2_audio_kind kind,
+                               int cfg); /* 原版 config 偏移：滑杆-256 */
 void ogs2_audio_set_volume(ogs2_audio *audio, ogs2_audio_kind kind, int vol);
 void ogs2_audio_set_master_volume(ogs2_audio *audio, int vol);
 /* 通道化 API（原版 BGM2/SE5/VOICE5）：vol_atten 为脚本衰减量，

@@ -49,10 +49,10 @@
 |157|BGM_PLAY|name,chan,loop=1,pan,vol,loopPoint(PCM帧)|全参数，pan×10|
 |158|SE_STOP|chan=0 立停|按通道|
 |159|SE_WAIT|chan；点按/skip/播完停该通道|按通道（本游戏 chan2-4，原版 ch0/1 查 BGM bug 不触发）|
-|160|SE_PLAY|name,chan,loop,vol,pan,loopPoint（vol/pan 与 BGM 反）|全参数|
-|168|SE_VOL_FADE|chan,target,dur=1000 音量淡变不停止|增益插值|
-|169|SE_PAN_FADE|同上声像淡变（旧记录 168/169 对调）|声像插值|
-|180/181|VOICE_PAN_FADE|两者都是声像（原版 bug）|声像插值|
+|160|SE_PLAY|name,chan,loop,pan,vol,loopPoint（与 BGM 同序）|全参数|
+|168|SE_PAN_FADE|chan,target,dur=1000 声像淡变不停止|声像插值|
+|169|SE_VOL_FADE|同上音量淡变（2026-12-31 对账纠正）|增益插值|
+|180/181|VOICE_FADE|落 SE 同索引通道音量（原版双重 bug）|增益插值|
 |171|BGM_VOL_FADE|同上 BGM|增益插值|
 |172|MENU_INIT|flags，清 chip/图集|清 atlas/thumb|
 |173|MENU_FREE|抑制位 0x01000000 不初绘 chip|一致|
