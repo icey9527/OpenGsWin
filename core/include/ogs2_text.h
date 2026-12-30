@@ -42,6 +42,11 @@ int ogs2_msg_parse_name(ogs2_text_encoding enc, const uint8_t *s, size_t len,
                         const uint8_t **name, size_t *name_len,
                         const uint8_t **body, size_t *body_len);
 
+/* MSG 控制码（零宽，不占逐字进度）：#F 即时段开关、#B 第二流、
+   #N/#D/#S/#M/#W 零宽（#M 展开语义未确证，只零宽不展开）。 */
+int ogs2_text_is_control(uint32_t key, uint8_t next);
+int ogs2_text_is_kinsoku(ogs2_text_encoding enc, uint32_t key);
+
 /* 对话框逐字显示状态机。 */
 typedef struct ogs2_textbox {
     const uint8_t *text;   /* 正文原始字节（已剥名字头），调用方持有 */
@@ -51,6 +56,7 @@ typedef struct ogs2_textbox {
     ogs2_text_encoding enc;
     size_t total_chars;
     size_t shown_chars;
+    size_t base_chars;   /* 分页起始显示字符（清屏继续时推进） */
     uint32_t elapsed_ms;
     int visible;
 } ogs2_textbox;

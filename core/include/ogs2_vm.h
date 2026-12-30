@@ -41,6 +41,7 @@ typedef struct ogs2_vm_event {
        宿主必须用它区分「省略」与「显式 0」——如 CHARA visible 省略
        表示默认显示，读成 0 会让立绘全消失（真机 bug 根因）。 */
     uint32_t arg_present;
+    int32_t text_index;     /* MSG 正文字符串索引（已读 bitset 用），其余 -1 */
 } ogs2_vm_event;
 
 /* 宿主按名加载脚本（名字无扩展名，精确匹配）。返回的 scw 由宿主持有，

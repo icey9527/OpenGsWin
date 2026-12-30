@@ -358,6 +358,17 @@ int ogs2_audio_chan_vol(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
     return r;
 }
 
+int ogs2_audio_chan_pan(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
+{
+    voice *v; int r = 0;
+    if (!a) return 0;
+    audio_lock((ogs2_audio *)a);
+    v = chan_voice((ogs2_audio *)a, kind, chan);
+    if (v) r = (int)v->pan;
+    audio_unlock((ogs2_audio *)a);
+    return r;
+}
+
 ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
                          const uint8_t *data, size_t size,
                          int loop, int fade_ms)

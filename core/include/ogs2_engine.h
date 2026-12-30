@@ -121,6 +121,10 @@ size_t ogs2_engine_msg_shown(const ogs2_engine *eng);
    两流各自已显示字符数（控制码不计）。 */
 const uint8_t *ogs2_engine_msg_text2(const ogs2_engine *eng, size_t *len);
 size_t ogs2_engine_msg_shown1(const ogs2_engine *eng);
+size_t ogs2_engine_msg_page_start(const ogs2_engine *eng); /* 分页起始显示字符 */
+/* 解析存档元数据尾（章节 V50+日期六字段）；无尾部返回 0 */
+int ogs2_engine_save_info_parse(const uint8_t *buf, size_t size,
+                                ogs2_save_info *info);
 size_t ogs2_engine_msg_shown2(const ogs2_engine *eng);
 uint32_t ogs2_engine_msg_color2(const ogs2_engine *eng);
 uint32_t ogs2_engine_choice_count(const ogs2_engine *eng);

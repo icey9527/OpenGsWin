@@ -32,8 +32,9 @@ void ogs2_settings_default(ogs2_settings *settings)
     settings->bgm_enabled = 1;
     settings->se_enabled = 1;
     settings->voice_enabled = 1;
-    settings->text_speed_level = 2;
-    settings->auto_speed_level = 2;
+    settings->auto_speed_level = 2; /* 组A 自动等待 */
+    settings->text_speed_level = 2; /* 组B 文字速度 tick=1 => 40ms/字 */
+    settings->text_shadow = 1;      /* config 字节9 */
     settings->fullscreen = 1;
     settings->switches[0] = 1;
     settings->switches[1] = 1;

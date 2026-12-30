@@ -37,7 +37,7 @@
 |141|GOTO_IF|左,右,标签；标签先求值，真清 IF|一致|
 |143|GOSUB|单槽返回点，嵌套覆盖|一致|
 |144|RETSUB|跳单槽不清槽|一致|
-|146|SEL_START|停 skip，收集选择肢|一致|
+|146|SEL_START|收集选择肢，不清 skip/auto|一致|
 |147|SEL_END|呈现等待，悬停/键盘/点选 sse001|坐标表 x170，SYSG002/003，命中内缩|
 |148|SEL_ITEM|文本,标签,颜色=0xA2A2A2，上限6|颜色非禁用，全部可点|
 |151|WIN_CLR|清文本，选择呈现中 no-op|一致|
@@ -50,13 +50,15 @@
 |158|SE_STOP|chan=0 立停|按通道|
 |159|SE_WAIT|chan；点按/skip/播完停该通道|按通道（本游戏 chan2-4，原版 ch0/1 查 BGM bug 不触发）|
 |160|SE_PLAY|name,chan,loop,vol,pan,loopPoint（vol/pan 与 BGM 反）|全参数|
-|169|SE_VOL_FADE|chan,target,dur=1000 音量淡变不停止|增益插值|
+|168|SE_VOL_FADE|chan,target,dur=1000 音量淡变不停止|增益插值|
+|169|SE_PAN_FADE|同上声像淡变（旧记录 168/169 对调）|声像插值|
+|180/181|VOICE_PAN_FADE|两者都是声像（原版 bug）|声像插值|
 |171|BGM_VOL_FADE|同上 BGM|增益插值|
 |172|MENU_INIT|flags，清 chip/图集|清 atlas/thumb|
-|173|MENU_FREE|flags 0x1000000 不画 chip|一致|
+|173|MENU_FREE|抑制位 0x01000000 不初绘 chip|一致|
 |174|MENU_RUN|type,flag,opt2,opt3；转场期不点选|两阶段，真实 flag|
 |175|MENU_BG|name 只装图集|一致|
-|177|MENU_BTN|N≤10,x,y,w,h,src×N,label,[desc]；alpha 命中|states10，alpha>0 命中|
+|177|MENU_BTN|N≤10,x,y,w,h,src×N,label,[desc]；三命中模式|0x10000000 矩形/0x20000000 alpha/色键|
 |186|MOVIE|实为 BG 平移 x0,y0,dx,dy,x1,y1,clickSkip|平移状态机|
 |208|TITLE_A|读档系统画面独立面|title_bg 独立，5页×20槽|
 |210|TITLE_B|设置系统画面独立面|滑杆/开关/单选|

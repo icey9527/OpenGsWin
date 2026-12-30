@@ -294,36 +294,19 @@ static int save_write_cb(void *user, int slot,
 }
 
 /* TITLE_A 存档槽：100 槽与壳层小菜单前 4 槽共用同一批文件。
-   章节未知（自定存档未存章节），日期取文件修改时间。 */
+   章节/日期读存档元数据尾（不用 mtime）；旧档无元数据只报 exists。 */
 - (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
 {
-    NSString *path;
-    NSDictionary *attrs;
-    NSDate *date;
-    NSDateComponents *c;
+    NSData *d;
     if (!info || slot < 0 || slot >= 100)
         return 0;
     memset(info, 0, sizeof(*info));
     info->chapter = -1;
-    path = [self savePathForSlot:slot];
-    attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path
-                                                             error:NULL];
-    if (!attrs)
+    d = [NSData dataWithContentsOfFile:[self savePathForSlot:slot]];
+    if (!d)
         return 1;
     info->exists = 1;
-    date = [attrs fileModificationDate];
-    if (date) {
-        c = [[NSCalendar currentCalendar]
-            components:(NSYearCalendarUnit | NSMonthCalendarUnit |
-                        NSDayCalendarUnit | NSHourCalendarUnit |
-                        NSMinuteCalendarUnit)
-              fromDate:date];
-        info->year = (int)[c year];
-        info->month = (int)[c month];
-        info->day = (int)[c day];
-        info->hour = (int)[c hour];
-        info->minute = (int)[c minute];
-    }
+    ogs2_engine_save_info_parse([d bytes], [d length], info);
     return 1;
 }
 
@@ -606,16 +589,19 @@ static int save_write_cb(void *user, int slot,
     return s ? s : @"";
 }
 
-/* 剥 #F/#B/#N 控制码（核心 shown 只计显示字符，与此对齐） */
+/* 剥 #F/#B/#N/#D/#S/#M/#W 控制码（核心 shown 只计显示字符，与此对齐） */
 - (NSString *)cleanText:(NSString *)text
 {
     NSMutableString *m = [NSMutableString stringWithString:text];
-    [m replaceOccurrencesOfString:@"#F" withString:@""
-                          options:0 range:NSMakeRange(0, [m length])];
-    [m replaceOccurrencesOfString:@"#B" withString:@""
-                          options:0 range:NSMakeRange(0, [m length])];
-    [m replaceOccurrencesOfString:@"#N" withString:@""
-                          options:0 range:NSMakeRange(0, [m length])];
+    const char *codes = "FBN DSMW";
+    int i;
+    for (i = 0; codes[i]; i++) {
+        if (codes[i] == ' ')
+            continue;
+        [m replaceOccurrencesOfString:
+            [NSString stringWithFormat:@"#%c", codes[i]] withString:@""
+                              options:0 range:NSMakeRange(0, [m length])];
+    }
     return m;
 }
 
@@ -635,7 +621,10 @@ static int save_write_cb(void *user, int slot,
             continue;
         }
         w = (c >= 0x1100 && c != 0x2014) ? 2 : 1;
-        if (units + w > 42) {
+        /* 禁则：、。・！？」』】）］｝等不落行首，挂在本行末 */
+        if (units + w > 42 &&
+            ![@"、。・！？」』】）］｝，．：；…‥ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ"
+                containsString:[NSString stringWithFormat:@"%C", c]]) {
             [out appendString:@"\n"];
             units = 0;
         }
@@ -723,8 +712,12 @@ static int save_write_cb(void *user, int slot,
         const uint8_t *text = ogs2_engine_msg_text(_engine, &len);
         NSString *full = [self cleanText:[self decodeText:text length:len]];
         NSUInteger shown = (NSUInteger)ogs2_engine_msg_shown1(_engine);
+        NSUInteger pageStart =
+            (NSUInteger)ogs2_engine_msg_page_start(_engine);
         if (shown > [full length])
             shown = [full length];
+        if (pageStart > shown)
+            pageStart = shown;
         size_t nameLen;
         const uint8_t *name = ogs2_engine_msg_name(_engine, &nameLen);
         /* 原版几何：x=210(EV 150)、名字 y=456、正文 y=482、第二流
@@ -733,9 +726,13 @@ static int save_write_cb(void *user, int slot,
         CGFloat fontPx = OGS2_MSG_FONT_PX * scale;
         [_msgLabel setFont:[UIFont systemFontOfSize:fontPx]];
         [_nameLabel setFont:[UIFont systemFontOfSize:fontPx]];
-        [_msgLabel setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
+        /* config 字节9 阴影开关 */
+        BOOL shadow = ogs2_engine_settings(_engine)->text_shadow;
+        [_msgLabel setShadowColor:shadow
+            ? [UIColor colorWithWhite:0.12 alpha:1] : nil];
         [_msgLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
-        [_nameLabel setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
+        [_nameLabel setShadowColor:shadow
+            ? [UIColor colorWithWhite:0.12 alpha:1] : nil];
         [_nameLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         uint32_t argb = ogs2_engine_msg_color(_engine);
         UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0
@@ -743,7 +740,10 @@ static int save_write_cb(void *user, int slot,
                                              blue:(argb & 255) / 255.0 alpha:1];
         [_msgLabel setTextColor:msgColor];
         [_nameLabel setTextColor:msgColor];
-        NSString *wrapped = [self wrapText:[full substringToIndex:shown]];
+        /* 分页：只显示当前页（pageStart..shown），清屏继续 */
+        NSString *wrapped = [self wrapText:
+            [full substringWithRange:NSMakeRange(pageStart,
+                                                 shown - pageStart)]];
         int msgLines = [self lineCount:wrapped];
         [self setLabel:_msgLabel text:wrapped
               fontSize:fontPx lineHeight:OGS2_MSG_LINE_H * scale];
@@ -762,8 +762,8 @@ static int save_write_cb(void *user, int slot,
                     [UIColor colorWithRed:((argb2 >> 16) & 255) / 255.0
                                     green:((argb2 >> 8) & 255) / 255.0
                                      blue:(argb2 & 255) / 255.0 alpha:1]];
-                [_msg2Label setShadowColor:
-                    [UIColor colorWithWhite:0.12 alpha:1]];
+                [_msg2Label setShadowColor:shadow
+                    ? [UIColor colorWithWhite:0.12 alpha:1] : nil];
                 [_msg2Label setShadowOffset:
                     CGSizeMake(2 * scale, 2 * scale)];
                 NSString *wrapped2 = [self wrapText:

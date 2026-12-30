@@ -103,13 +103,15 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     return buf;
 }
 
-/* TITLE_A 存档槽回调：save_dir/slotN.sav，日期取 mtime，章节未知。 */
+/* TITLE_A 存档槽回调：save_dir/slotN.sav，章节/日期读存档元数据尾
+   （不用 mtime）；无元数据的旧档只报 exists。 */
 static int save_info_cb(void *user, int slot, ogs2_save_info *info)
 {
     shell *sh = (shell *)user;
     char path[PATH_MAX];
     struct stat st;
-    struct tm tmv;
+    size_t size = 0;
+    uint8_t *buf;
     if (!info || slot < 0 || slot >= 100)
         return 0;
     memset(info, 0, sizeof(*info));
@@ -118,12 +120,10 @@ static int save_info_cb(void *user, int slot, ogs2_save_info *info)
     if (stat(path, &st) != 0)
         return 1;
     info->exists = 1;
-    if (localtime_r(&st.st_mtime, &tmv)) {
-        info->year = tmv.tm_year + 1900;
-        info->month = tmv.tm_mon + 1;
-        info->day = tmv.tm_mday;
-        info->hour = tmv.tm_hour;
-        info->minute = tmv.tm_min;
+    buf = read_file(path, &size);
+    if (buf) {
+        ogs2_engine_save_info_parse(buf, size, info);
+        free(buf);
     }
     return 1;
 }
@@ -354,10 +354,11 @@ static int menu_adjust(shell *sh, int dir)
     case 0:
         st->encoding = (ogs2_text_encoding)((st->encoding + dir + 3) % 3);
         break;
-    case 1:
-        st->text_speed += dir * 10;
-        if (st->text_speed < 0) st->text_speed = 0;
-        if (st->text_speed > 200) st->text_speed = 200;
+    case 1: /* 文字速度档位 0/20/40/60ms，与组B tick 表一致 */
+        st->text_speed_level += dir;
+        if (st->text_speed_level < 0) st->text_speed_level = 0;
+        if (st->text_speed_level > 3) st->text_speed_level = 3;
+        st->text_speed = st->text_speed_level * 20;
         break;
     case 2:
         st->scale = st->scale == OGS2_SCALE_FIT ? OGS2_SCALE_INTEGER

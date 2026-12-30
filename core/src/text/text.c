@@ -223,6 +223,46 @@ int ogs2_msg_parse_name(ogs2_text_encoding enc, const uint8_t *s, size_t len,
     return 0;
 }
 
+int ogs2_text_is_control(uint32_t key, uint8_t next)
+{
+    return key == '#' && (next == 'F' || next == 'B' || next == 'N' ||
+                          next == 'D' || next == 'S' || next == 'M' ||
+                          next == 'W');
+}
+
+/* 禁则：行首禁字（原版表 0x45fa28）。CP932 键为双字节打包值，
+   UTF-8 键为码点，CP936 常见标点。 */
+int ogs2_text_is_kinsoku(ogs2_text_encoding enc, uint32_t key)
+{
+    static const uint32_t cp932[] = {
+        0x8141,0x8142,0x8143,0x8144,0x8145,0x8146,0x8147,0x8148,0x8149,
+        0x815B,0x8163,0x8164,0x816A,0x816E,0x8170,0x8176,0x8178,0x817A,
+        0x82A1,0x82A3,0x82A5,0x82A7,0x82A9,0x82C1,0x82E1,0x82E3,0x82E5,
+        0x8340,0x8342,0x8344,0x8346,0x8348,
+        0x8362,0x8383,0x8385,0x8387,0x838E,0x8395,0x8396
+    };
+    static const uint32_t utf8[] = {
+        0x3001,0x3002,0x30FB,0xFF01,0xFF1F,0x300D,0x300F,0x3011,0xFF09,
+        0xFF3D,0xFF5D,0xFF0C,0xFF0E,0xFF1A,0xFF1B,0x2026,0x2025,0x30FC,
+        0x3041,0x3043,0x3045,0x3047,0x3049,0x3063,0x3083,0x3085,0x3087,
+        0x308E,0x30A1,0x30A3,0x30A5,0x30A7,0x30A9,0x30C3,0x30E3,0x30E5,
+        0x30E7,0x30EE,0x30F5,0x30F6,0x3005
+    };
+    static const uint32_t cp936[] = {
+        0xA1A2,0xA1A3,0xA3AC,0xA3AE,0xA3A1,0xA3BF,0xA3A9,0xA3DD,0xA1B9,
+        0xA1BB,0xA1BD,0xA3BA,0xA3BB
+    };
+    const uint32_t *tab;
+    size_t i, n;
+    if (enc == OGS2_ENCODING_UTF8) { tab = utf8; n = sizeof(utf8)/sizeof(utf8[0]); }
+    else if (enc == OGS2_ENCODING_CP936) { tab = cp936; n = sizeof(cp936)/sizeof(cp936[0]); }
+    else { tab = cp932; n = sizeof(cp932)/sizeof(cp932[0]); }
+    for (i = 0; i < n; i++)
+        if (tab[i] == key)
+            return 1;
+    return 0;
+}
+
 void ogs2_textbox_set(ogs2_textbox *box, const uint8_t *text, size_t len,
                       ogs2_text_encoding enc)
 {
@@ -240,9 +280,8 @@ void ogs2_textbox_set(ogs2_textbox *box, const uint8_t *text, size_t len,
             uint32_t key = ogs2_text_decode_next(enc, box->text + pos,
                                                  box->text_len - pos, &adv);
             pos += adv ? adv : 1;
-            if (key == '#' && pos < box->text_len &&
-                (box->text[pos] == 'F' || box->text[pos] == 'B' ||
-                 box->text[pos] == 'N')) {
+            if (pos < box->text_len &&
+                ogs2_text_is_control(key, box->text[pos])) {
                 pos++;
                 continue;
             }
@@ -251,6 +290,7 @@ void ogs2_textbox_set(ogs2_textbox *box, const uint8_t *text, size_t len,
         box->total_chars = count;
     }
     box->shown_chars = 0;
+    box->base_chars = 0;
     box->elapsed_ms = 0;
     box->visible = 1;
 }
@@ -265,12 +305,49 @@ void ogs2_textbox_clear(ogs2_textbox *box)
     box->name_len = 0;
     box->total_chars = 0;
     box->shown_chars = 0;
+    box->base_chars = 0;
     box->elapsed_ms = 0;
 }
 
 int ogs2_textbox_done(const ogs2_textbox *box)
 {
     return !box || box->shown_chars >= box->total_chars;
+}
+
+/* #F...#F 即时段：shown 落入段内（或段首）时整段一次显示。
+   段外逐字；未闭合 #F 段到文末。 */
+static size_t expand_instant(const ogs2_textbox *box, size_t shown)
+{
+    size_t pos = 0, count = 0;
+    int instant = 0;
+    size_t seg_start = 0;
+    while (pos < box->text_len) {
+        size_t adv = 1;
+        uint32_t key = ogs2_text_decode_next(box->enc, box->text + pos,
+                                             box->text_len - pos, &adv);
+        pos += adv ? adv : 1;
+        if (pos < box->text_len &&
+            ogs2_text_is_control(key, box->text[pos])) {
+            if (box->text[pos] == 'F') {
+                if (!instant) {
+                    instant = 1;
+                    seg_start = count;
+                } else {
+                    instant = 0;
+                    if (shown > seg_start && shown < count)
+                        return count;
+                    if (shown == seg_start && count > seg_start)
+                        return count;
+                }
+            }
+            pos++;
+            continue;
+        }
+        count++;
+    }
+    if (instant && shown >= seg_start && shown < count)
+        return count;
+    return shown;
 }
 
 int ogs2_textbox_update(ogs2_textbox *box, uint32_t dt_ms,
@@ -283,7 +360,15 @@ int ogs2_textbox_update(ogs2_textbox *box, uint32_t dt_ms,
         return 1;
     }
     box->elapsed_ms += dt_ms;
-    box->shown_chars = box->elapsed_ms / (uint32_t)speed_ms_per_char;
+    {
+        size_t want = box->base_chars +
+                      box->elapsed_ms / (uint32_t)speed_ms_per_char;
+        if (want > box->total_chars)
+            want = box->total_chars;
+        if (want > box->shown_chars)
+            box->shown_chars = want;
+    }
+    box->shown_chars = expand_instant(box, box->shown_chars);
     if (box->shown_chars > box->total_chars)
         box->shown_chars = box->total_chars;
     return ogs2_textbox_done(box);

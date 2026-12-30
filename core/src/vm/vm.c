@@ -817,6 +817,7 @@ static ogs2_vm_status vm_event(ogs2_vm_event *ev, uint32_t opcode,
         memset(ev->args, 0, sizeof(ev->args));
         ev->arg_count = 0;
         ev->arg_present = 0;
+        ev->text_index = -1;
     }
     return OGS2_VM_EVENT;
 }
@@ -834,6 +835,7 @@ static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
         memset(ev, 0, sizeof(*ev));
         ev->opcode = opcode;
         ev->arg = -1;
+        ev->text_index = -1;
         /* 通用参数尽力解析：字符串首参进 text，整数参进 args。
            尾部 -1 填充等非通用尾巴解析失败就停，已得参数保留。 */
         argc = read_args(instr->body, instr->body_len, args, counts, 32);
@@ -1036,8 +1038,13 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             if (err != OGS2_OK)
                 break;
         }
-        return vm_event(ev, instr.opcode, vi, text, text_len,
-                        voice, voice_len);
+        {
+            ogs2_vm_status st = vm_event(ev, instr.opcode, vi, text,
+                                         text_len, voice, voice_len);
+            if (ev)
+                ev->text_index = (int32_t)si;
+            return st;
+        }
     }
     case 137: /* JUMP_SCR */
     case 138: { /* CALL_SCR */

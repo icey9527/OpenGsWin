@@ -82,10 +82,11 @@ typedef struct ogs2_settings {
     int bgm_enabled;
     int se_enabled;
     int voice_enabled;
-    int text_speed_level; /* 单选组A 1..3，默认2；推测文字速度 */
-    int auto_speed_level; /* 单选组B 0..3，默认2；推测自动速度 */
+    int auto_speed_level; /* 单选组A 1..3，默认2；自动等待（Ghidra确证） */
+    int text_speed_level; /* 单选组B 0..3，默认2；文字速度 tick表0,0,1,2,3 */
     int fullscreen;
     int switches[5];      /* config 字节16/12/5/6/11，默认全1 */
+    int text_shadow;      /* config 字节9 文字阴影，默认1（不在五开关内） */
 } ogs2_settings;
 
 void ogs2_settings_default(ogs2_settings *settings);

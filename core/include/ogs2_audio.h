@@ -49,6 +49,7 @@ int ogs2_audio_playing_chan(const ogs2_audio *audio, ogs2_audio_kind kind, int c
 void ogs2_audio_fade_chan(ogs2_audio *audio, ogs2_audio_kind kind, int chan,
                           int is_pan, int target, int dur_ms);
 int ogs2_audio_chan_vol(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
+int ogs2_audio_chan_pan(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
 
 /* 渲染 frames 帧立体声到 out（2*frames 个 int16），无声填 0。 */
 void ogs2_audio_render(ogs2_audio *audio, int16_t *out, size_t frames);
