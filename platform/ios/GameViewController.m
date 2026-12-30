@@ -52,6 +52,10 @@
     int _lastScale;    /* 缩放模式变化必须重贴（gen 不变也会变） */
     UIButton *_menuBtn;
     unsigned _frameCount;
+    CGPoint _touchStart;
+    CFTimeInterval _touchStartTime;
+    BOOL _longPressed;
+    int _maxTouches;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -446,11 +450,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
     [[self view] addSubview:menuBtn];
     _menuBtn = menuBtn;
 
-    tap = [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                  action:@selector(onTap:)];
-    [tap setCancelsTouchesInView:NO]; /* 否则左上角菜单按钮收不到 TouchUpInside */
-    [[self view] addGestureRecognizer:tap];
-    [tap release];
+    (void)tap; /* 点按走 touchesEnded 直达引擎，不被手势 requireFailure 拖住 */
     /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
        下滑=滚轮下(推进) */
     UILongPressGestureRecognizer *lp =
@@ -458,7 +458,6 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
                                                       action:@selector(onCancel:)];
     [lp setMinimumPressDuration:0.45];
     [lp setCancelsTouchesInView:NO];
-    [tap requireGestureRecognizerToFail:lp]; /* 长按取消后松手不补点按推进 */
     [[self view] addGestureRecognizer:lp];
     [lp release];
     UITapGestureRecognizer *twoTap =
@@ -466,25 +465,9 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
                                                 action:@selector(onCancel:)];
     [twoTap setNumberOfTouchesRequired:2];
     [twoTap setCancelsTouchesInView:NO];
-    [tap requireGestureRecognizerToFail:twoTap];
     [[self view] addGestureRecognizer:twoTap];
     [twoTap release];
-    UISwipeGestureRecognizer *swUp =
-        [[UISwipeGestureRecognizer alloc] initWithTarget:self
-                                                  action:@selector(onSwipeUp:)];
-    [swUp setDirection:UISwipeGestureRecognizerDirectionUp];
-    [swUp setCancelsTouchesInView:NO];
-    [tap requireGestureRecognizerToFail:swUp];
-    [[self view] addGestureRecognizer:swUp];
-    [swUp release];
-    UISwipeGestureRecognizer *swDown =
-        [[UISwipeGestureRecognizer alloc] initWithTarget:self
-                                                  action:@selector(onSwipeDown:)];
-    [swDown setDirection:UISwipeGestureRecognizerDirectionDown];
-    [swDown setCancelsTouchesInView:NO];
-    [tap requireGestureRecognizerToFail:swDown];
-    [[self view] addGestureRecognizer:swDown];
-    [swDown release];
+    /* 上/下滑在 touchesEnded 按位移判定滚轮 */
 
     /* iOS 后台/杀进程不走 viewWillDisappear/dealloc：System.sav 必须
        在 resign/background/terminate 时落盘，否则 G[70]/G[100] 每次
@@ -956,9 +939,10 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 - (void)onCancel:(UIGestureRecognizer *)g
 {
     if (_menuPanel && ![_menuPanel isHidden]) return;
-    if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
-        [g state] != UIGestureRecognizerStateBegan)
-        return;
+    if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) {
+        if ([g state] != UIGestureRecognizerStateBegan) return;
+        _longPressed = YES; /* 松手不补点按 */
+    }
     CGPoint p = [g locationInView:[self view]];
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
@@ -970,7 +954,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 - (void)onSwipeUp:(UIGestureRecognizer *)g
 {
     if (_menuPanel && ![_menuPanel isHidden]) return;
-    CGPoint p = [g locationInView:[self view]];
+    CGPoint p = g ? [g locationInView:[self view]] : _touchStart;
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
     if (!CGRectContainsPoint(gr, p)) return;
@@ -980,7 +964,7 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 - (void)onSwipeDown:(UIGestureRecognizer *)g
 {
     if (_menuPanel && ![_menuPanel isHidden]) return;
-    CGPoint p = [g locationInView:[self view]];
+    CGPoint p = g ? [g locationInView:[self view]] : _touchStart;
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
     if (!CGRectContainsPoint(gr, p)) return;
@@ -1000,17 +984,46 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
 }
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
-    [self hoverAt:[[touches anyObject] locationInView:[self view]]];
+    _touchStart = [[touches anyObject] locationInView:[self view]];
+    _touchStartTime = CACurrentMediaTime();
+    _longPressed = NO;
+    _maxTouches = (int)[[event allTouches] count];
+    [self hoverAt:_touchStart];
     [super touchesBegan:touches withEvent:event];
 }
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if ((int)[[event allTouches] count] > _maxTouches)
+        _maxTouches = (int)[[event allTouches] count];
     [self hoverAt:[[touches anyObject] locationInView:[self view]]];
     [super touchesMoved:touches withEvent:event];
 }
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    CGPoint p = [[touches anyObject] locationInView:[self view]];
+    CGFloat dy = p.y - _touchStart.y;
     ogs2_engine_hover(_engine, -1, -1); /* 抬手释放 hover/说明文 */
+    if (!_longPressed && _maxTouches < 2 &&
+        CACurrentMediaTime() - _touchStartTime < 0.45) {
+        if (dy < -40) [self onSwipeUp:nil];
+        else if (dy > 40) [self onSwipeDown:nil];
+        else if (fabs(p.x - _touchStart.x) < 40) {
+            /* 复用 onTap 逻辑：构造假手势不可行，直接内联 */
+            CGRect gr = [self gameRect];
+            CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+            if (_menuPanel && ![_menuPanel isHidden]) {
+                if (!CGRectContainsPoint([_menuPanel frame], p) &&
+                    !CGRectContainsPoint([_menuBtn frame], p))
+                    [_menuPanel setHidden:YES];
+            } else if (!CGRectContainsPoint([_menuBtn frame], p) &&
+                       CGRectContainsPoint(gr, p)) {
+                ogs2_engine_tap(_engine,
+                    (int)((p.x - gr.origin.x) / scale),
+                    (int)((p.y - gr.origin.y) / scale));
+            }
+        }
+    }
+    _longPressed = NO; _maxTouches = 0;
     [super touchesEnded:touches withEvent:event];
 }
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event

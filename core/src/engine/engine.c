@@ -546,6 +546,8 @@ ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
     if (!eng || !name)
         return OGS2_ERR_INVAL;
     engine_reset_run(eng);
+    if (strcmp(name, "TITLE") == 0)
+        ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 每次冷启动播 logo（用户预期；原版仅首运行） */
     if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
         snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", name);
         set_status(eng, "running");
@@ -580,8 +582,10 @@ ogs2_err ogs2_engine_start(ogs2_engine *eng)
     static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" }; /* 原版入口 TITLE */
     size_t i;
     int p;
+    ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 每次冷启动播 logo（用户预期；原版仅首运行） */
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (ogs2_vm_start(eng->vm, names[i]) == OGS2_OK) {
+            snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", names[i]);
             set_status(eng, "running");
             return OGS2_OK;
         }
@@ -2652,7 +2656,8 @@ if (eng->anim_active)
 return; /* ANIM 点按不可跳过（原版无输入检查） */
 if (eng->waiting_menu) {
 if (eng->effect_type >= 0) {
-/* MENU_RUN 转场 tap 只跳过转场，不顺带选中 */
+/* MENU_RUN 转场 tap：跳过转场并处理本次点选（触屏体感，
+   只跳过会让真机点菜单像没反应） */
 eng->effect_type = -1;
 eng->effect_progress = 0;
 if (eng->pending_menu_hover0 && eng->chip_count > 0) {
@@ -2660,7 +2665,6 @@ eng->hover_chip = 0;
 eng->chips[0].drawn = !eng->chips[0].dead;
 eng->pending_menu_hover0 = 0;
 }
-return;
 }
 {
 int i;
