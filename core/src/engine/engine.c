@@ -1742,16 +1742,23 @@ static const int win_btn_dst[7][4] = {
 static const int win_btn_srcx[7] = {0,0,17,34,51,68,104};
 static int win_btn_hit(ogs2_engine *eng, int x, int y)
 {
-    int i;
+    /* 触屏命中扩张：原版 17x17 逻辑像素太小，点偏会落到推进分支。
+       扩张 14px、重叠取中心最近；绘制仍原版尺寸。 */
+    int i, best = 0, best_d = 0;
     if (!eng->window_visible || x <= 0 || x >= 800 || y <= 390 || y >= 600)
         return 0;
     for (i = 1; i <= 6; i++) {
         const int *r = win_btn_dst[i];
-        if (x >= r[0] && x < r[0] + r[2] &&
-            y >= r[1] + 390 && y < r[1] + 390 + r[3])
-            return i;
+        int cx = r[0] + r[2] / 2, cy = r[1] + 390 + r[3] / 2;
+        int dx = x - cx, dy = y - cy, d = dx * dx + dy * dy;
+        if (x >= r[0] - 14 && x < r[0] + r[2] + 14 &&
+            y >= r[1] + 390 - 14 && y < r[1] + 390 + r[3] + 14 &&
+            (!best || d < best_d)) {
+            best = i;
+            best_d = d;
+        }
     }
-    return 0;
+    return best;
 }
 
 static int win_btn_tap(ogs2_engine *eng, int x, int y)

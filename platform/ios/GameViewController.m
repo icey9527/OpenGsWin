@@ -45,6 +45,7 @@
     CGSize _lastBounds;
     int _lastScale;    /* 缩放模式变化必须重贴（gen 不变也会变） */
     UIButton *_menuBtn;
+    unsigned _frameCount;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -132,8 +133,14 @@ static int save_write_cb(void *user, int slot,
             continue;
         if ([[file lowercaseString] isEqualToString:@"font.atlas"]) {
             data = [NSData dataWithContentsOfFile:path];
-            if (data)
-                ogs2_atlas_load([data bytes], [data length], &_atlas);
+            if (data) {
+                ogs2_atlas tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                if (ogs2_atlas_load([data bytes], [data length], &tmp) == OGS2_OK) {
+                    ogs2_atlas_free(&_atlas);
+                    _atlas = tmp;
+                }
+            }
             continue;
         }
         data = [NSData dataWithContentsOfFile:path];
@@ -324,6 +331,7 @@ static int save_write_cb(void *user, int slot,
 {
     [_flashMessage release];
     [_loadData release];
+    _loadData = nil;
     _flashMessage = [message retain];
     _flashUntil = CACurrentMediaTime() + 2.5;
 }
@@ -425,6 +433,19 @@ static int save_write_cb(void *user, int slot,
     [[self view] addGestureRecognizer:tap];
     [tap release];
 
+    /* iOS 后台/杀进程不走 viewWillDisappear/dealloc：System.sav 必须
+       在 resign/background/terminate 时落盘，否则 G[70]/G[100] 每次
+       启动都是首运行（logo 反复、永远进不了主菜单）。 */
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(saveSystem)
+               name:UIApplicationWillResignActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(saveSystem)
+               name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(saveSystem)
+               name:UIApplicationWillTerminateNotification object:nil];
+    [[_imageView layer] setMagnificationFilter:kCAFilterNearest];
     _link = [CADisplayLink displayLinkWithTarget:self
                                         selector:@selector(frame:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
@@ -512,6 +533,41 @@ static int save_write_cb(void *user, int slot,
     return m;
 }
 
+/* 按原版步进手动断行：每行 21 全角（42 半角单位），不靠 UILabel
+   比例字体 wrapping（换行点会与核心分叉）。 */
+- (NSString *)wrapText:(NSString *)text
+{
+    NSMutableString *out = [NSMutableString string];
+    int units = 0;
+    NSUInteger i, n = [text length];
+    for (i = 0; i < n; i++) {
+        unichar c = [text characterAtIndex:i];
+        int w;
+        if (c == '\n') {
+            [out appendString:@"\n"];
+            units = 0;
+            continue;
+        }
+        w = (c >= 0x1100 && c != 0x2014) ? 2 : 1;
+        if (units + w > 42) {
+            [out appendString:@"\n"];
+            units = 0;
+        }
+        [out appendFormat:@"%C", c];
+        units += w;
+    }
+    return out;
+}
+- (int)lineCount:(NSString *)text
+{
+    int lines = 1;
+    NSUInteger i;
+    for (i = 0; i < [text length]; i++)
+        if ([text characterAtIndex:i] == '\n')
+            lines++;
+    return lines;
+}
+
 /* UILabel 行高锁原版 26*scale（默认行高约1.19em 会把坐标撑开） */
 - (void)setLabel:(UILabel *)label text:(NSString *)text
         fontSize:(CGFloat)fontSize lineHeight:(CGFloat)lineHeight
@@ -570,7 +626,7 @@ static int save_write_cb(void *user, int slot,
     CGColorSpaceRelease(cs);
 
     /* 原生文字叠加（核心占位字形之上的可读层） */
-    if (ogs2_engine_msg_active(_engine)) {
+    if (ogs2_engine_msg_active(_engine) && !_atlas.data) { /* 有图集核心已画字，UILabel 不双写 */
         size_t len;
         const uint8_t *text = ogs2_engine_msg_text(_engine, &len);
         NSString *full = [self cleanText:[self decodeText:text length:len]];
@@ -595,7 +651,9 @@ static int save_write_cb(void *user, int slot,
                                              blue:(argb & 255) / 255.0 alpha:1];
         [_msgLabel setTextColor:msgColor];
         [_nameLabel setTextColor:msgColor];
-        [self setLabel:_msgLabel text:[full substringToIndex:shown]
+        NSString *wrapped = [self wrapText:[full substringToIndex:shown]];
+        int msgLines = [self lineCount:wrapped];
+        [self setLabel:_msgLabel text:wrapped
               fontSize:fontPx lineHeight:OGS2_MSG_LINE_H * scale];
         {
             size_t len2;
@@ -616,14 +674,17 @@ static int save_write_cb(void *user, int slot,
                     [UIColor colorWithWhite:0.12 alpha:1]];
                 [_msg2Label setShadowOffset:
                     CGSizeMake(2 * scale, 2 * scale)];
-                [self setLabel:_msg2Label
-                          text:[full2 substringToIndex:shown2]
+                NSString *wrapped2 = [self wrapText:
+                    [full2 substringToIndex:shown2]];
+                [self setLabel:_msg2Label text:wrapped2
                       fontSize:fontPx
                     lineHeight:OGS2_MSG_LINE_H * scale];
+                /* frame 高=实际行数：UILabel 垂直居中，固定高会让
+                   单行下沉、逐行上跳（坐标 bug 主因） */
                 [_msg2Label setFrame:CGRectMake(
                     gr.origin.x + textX, gr.origin.y + 508 * scale,
-                    OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
-                    3 * OGS2_MSG_LINE_H * scale)];
+                    (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
+                    [self lineCount:wrapped2] * OGS2_MSG_LINE_H * scale)];
                 [_msg2Label setHidden:NO];
             } else {
                 [_msg2Label setHidden:YES];
@@ -641,14 +702,14 @@ static int save_write_cb(void *user, int slot,
             [_nameLabel setHidden:NO];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
                                            gr.origin.y + (OGS2_MSG_TEXT_Y + OGS2_MSG_LINE_H) * scale,
-                                           OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
-                                           3 * OGS2_MSG_LINE_H * scale)];
+                                           (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
+                                           (msgLines > 3 ? 3 : msgLines) * OGS2_MSG_LINE_H * scale)];
         } else {
             [_nameLabel setHidden:YES];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
                                            gr.origin.y + OGS2_MSG_TEXT_Y * scale,
-                                           OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
-                                           4 * OGS2_MSG_LINE_H * scale)];
+                                           (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
+                                           (msgLines > 4 ? 4 : msgLines) * OGS2_MSG_LINE_H * scale)];
         }
         [_msgLabel setHidden:NO];
     } else {
@@ -669,7 +730,7 @@ static int save_write_cb(void *user, int slot,
             ogs2_engine_menu_desc_pos(_engine, &descX, &descY);
             [_descLabel setFrame:CGRectMake(gr.origin.x + descX * scale,
                                             gr.origin.y + descY * scale,
-                                            410 * scale, 40 * scale)];
+                                            410 * scale, OGS2_MSG_LINE_H * scale)];
             [_descLabel setHidden:NO];
         } else {
             [_descLabel setHidden:YES];
@@ -710,6 +771,9 @@ static int save_write_cb(void *user, int slot,
     if (dt > 100)
         dt = 100;
     ogs2_engine_update(_engine, dt);
+    _frameCount++;
+    if (_frameCount == 120 || _frameCount % 600 == 0)
+        [self saveSystem]; /* 首运行 G[70]/G[100] 尽早落盘，防杀进程重演 logo */
     [self presentFrame];
 }
 
@@ -718,13 +782,38 @@ static int save_write_cb(void *user, int slot,
     CGPoint p = [tap locationInView:[self view]];
     CGRect gr = [self gameRect];
     CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (_menuPanel && ![_menuPanel isHidden])
+    if (_menuPanel && ![_menuPanel isHidden] &&
+        CGRectContainsPoint([_menuPanel frame], p))
         return;
-    if (p.x < 70 && p.y < 44)
-        return; /* 菜单按钮区 */
+    if (CGRectContainsPoint([_menuBtn frame], p))
+        return; /* 壳菜单按钮区（实际 frame，不写死排除区） */
+    if (!CGRectContainsPoint(gr, p))
+        return; /* letterbox 黑边不进引擎 */
     ogs2_engine_tap(_engine,
                     (int)((p.x - gr.origin.x) / scale),
                     (int)((p.y - gr.origin.y) / scale));
+}
+
+/* 触摸按下/移动即 hover（菜单说明文/chip 悬停态），抬起由 tap 手势点选 */
+- (void)hoverAt:(CGPoint)p
+{
+    CGRect gr = [self gameRect];
+    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    if (!CGRectContainsPoint(gr, p) ||
+        CGRectContainsPoint([_menuBtn frame], p))
+        return;
+    ogs2_engine_hover(_engine, (int)((p.x - gr.origin.x) / scale),
+                      (int)((p.y - gr.origin.y) / scale));
+}
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
+{
+    [self hoverAt:[[touches anyObject] locationInView:[self view]]];
+    [super touchesBegan:touches withEvent:event];
+}
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
+{
+    [self hoverAt:[[touches anyObject] locationInView:[self view]]];
+    [super touchesMoved:touches withEvent:event];
 }
 
 - (void)onChoice:(UIButton *)btn

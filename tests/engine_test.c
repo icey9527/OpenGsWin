@@ -694,6 +694,61 @@ int main(int argc, char **argv)
                ogs2_engine_done(eng), ogs2_engine_status(eng));
         CHECK(msgs > 0);
         CHECK(named > 0);
+        /* 首运行/二次运行：首运行 TITLE logo 后跳 MAINLOOP（不进菜单），
+           System.sav 落盘后二次运行直接主菜单 chip 可见可点。
+           真机 logo 三回根因是壳层没在后台/杀进程前保存 System.sav。 */
+        {
+            ogs2_engine *e1 = ogs2_engine_new();
+            size_t sys_size = 0;
+            uint8_t *sys;
+            int j, saw_mainloop = 0;
+            CHECK(ogs2_engine_add_pak(e1, OGS2_PAK_SCR, data,
+                                      (size_t)size) == OGS2_OK);
+            CHECK(ogs2_engine_start(e1) == OGS2_OK);
+            for (j = 0; j < 20000 && !saw_mainloop; j++) {
+                ogs2_engine_update(e1, 16);
+                CHECK(!ogs2_engine_menu_active(e1)); /* 首运行无菜单 */
+                if (strcmp(ogs2_engine_script_name(e1), "MAINLOOP") == 0)
+                    saw_mainloop = 1;
+                if (j % 30 == 0)
+                    ogs2_engine_tap(e1, 400, 300);
+            }
+            CHECK(saw_mainloop);
+            CHECK(ogs2_engine_system_save(e1, NULL, 0, &sys_size) == OGS2_OK);
+            sys = (uint8_t *)malloc(sys_size);
+            CHECK(ogs2_engine_system_save(e1, sys, sys_size,
+                                          &sys_size) == OGS2_OK);
+            CHECK(sys[80 + 70 * 4] == 1 && sys[80 + 100 * 4] == 1);
+            ogs2_engine_free(e1);
+            e1 = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e1, OGS2_PAK_SCR, data,
+                                      (size_t)size) == OGS2_OK);
+            CHECK(ogs2_engine_system_load(e1, sys, sys_size) == OGS2_OK);
+            free(sys);
+            CHECK(ogs2_engine_start(e1) == OGS2_OK);
+            for (j = 0; j < 20000 && !ogs2_engine_menu_active(e1); j++) {
+                ogs2_engine_update(e1, 16);
+                if (j % 30 == 0)
+                    ogs2_engine_tap(e1, 400, 300);
+            }
+            CHECK(ogs2_engine_menu_active(e1));
+            CHECK(ogs2_engine_menu_visible(e1));
+            CHECK(ogs2_engine_menu_chip_count(e1) >= 4);
+            {
+                int x, y, w, h, k;
+                ogs2_engine_menu_chip_rect(e1, 0, &x, &y, &w, &h);
+                for (k = 0; k < 200; k++)
+                    ogs2_engine_update(e1, 16); /* 等 MENU_RUN 转场完 */
+                ogs2_engine_tap(e1, x + w / 2, y + h / 2);
+                for (k = 0; k < 200; k++)
+                    ogs2_engine_update(e1, 16);
+                CHECK(!ogs2_engine_menu_active(e1));
+                /* START -> MAINLOOP -> T001，200 帧内已离开 TITLE */
+                CHECK(strcmp(ogs2_engine_script_name(e1),
+                             "TITLE") != 0);
+            }
+            ogs2_engine_free(e1);
+        }
         /* TITLE 菜单路径：MENU_INIT/BG/BTN/FREE/RUN 应等点击 */
         {
             ogs2_engine *e2 = ogs2_engine_new();

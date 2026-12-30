@@ -781,6 +781,12 @@ int main(int argc, char **argv)
 
         if (max_frames > 0 && --max_frames == 0)
             running = 0;
+        {
+            static unsigned frame_count;
+            frame_count++;
+            if (frame_count == 120 || frame_count % 600 == 0)
+                system_save(&sh); /* G[70]/G[100] 尽早落盘，防杀进程重演 logo */
+        }
         SDL_Delay(16); /* 约 60fps 上限，变化才重绘 */
     }
 
