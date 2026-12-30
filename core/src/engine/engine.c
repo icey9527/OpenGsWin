@@ -812,7 +812,7 @@ static int effect_step_for(int type)
        其余慢档4（19/21/89）、快档8（18/20/88）。 */
     switch (type) {
     case 10: case 11: case 14: case 15:
-    case 19: case 21: case 89:
+    case 19: case 21: case 88:
         return 4;
     default:
         return 8;
@@ -1875,7 +1875,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             int ci, count = (int)ogs2_vm_choice_count(eng->vm);
             eng->choice_accum_ms -= 20;
             if (eng->choice_exiting) {
-                eng->choice_exit_progress += 8;
+                eng->choice_exit_progress += (eng->skip_mode || !effect_enabled(eng)) ? 256 : 8;
                 eng->frame_dirty = 1;
                 if (eng->choice_exit_progress >= eng->choice_exit_total) {
                     int sel = eng->choice_exit_sel;
@@ -2745,8 +2745,7 @@ eng->choice_hover = (int)i;
 eng->choice_cursor = (int)i;
 eng->choice_exiting = 1; /* 退出动画 512 步8，VM 阻塞 */
 eng->choice_exit_progress = 0;
-eng->choice_exit_total =
-(eng->skip_mode || !effect_enabled(eng)) ? 256 : 512;
+eng->choice_exit_total = 512;
 eng->choice_exit_sel = (int)i;
 eng->choice_accum_ms = 0;
 play_ui_se(eng, "SSE001");
@@ -3578,6 +3577,10 @@ eng->effect_opt2 > 0 ? eng->effect_opt2 : 64);
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, t * (255 - 160) / 255);
 } else if (eng->effect_type == 84) {
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, t * (255 - 128) / 255);
+} else if (eng->effect_type == 85 || eng->effect_type == 86) {
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, (255 - t) * (255 - 160) / 255);
+} else if (eng->effect_type == 87) {
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, (255 - t) * (255 - 128) / 255);
 } else if (eng->effect_type == 69) {
 ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, t);
 } else {
