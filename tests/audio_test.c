@@ -62,6 +62,19 @@ static long peak(const int16_t *pcm, size_t frames)
     return m;
 }
 
+static long peak_ch(const int16_t *pcm, size_t frames, int ch)
+{
+    long m = 0;
+    size_t i;
+    for (i = 0; i < frames; i++) {
+        long v = pcm[i * 2 + ch] < 0 ? -(long)pcm[i * 2 + ch]
+                                     : pcm[i * 2 + ch];
+        if (v > m)
+            m = v;
+    }
+    return m;
+}
+
 int main(void)
 {
     ogs2_audio *a = ogs2_audio_new();
@@ -107,9 +120,12 @@ int main(void)
     ogs2_audio_render(a, pcm, 4410);
     CHECK(peak(pcm, 4410) == 0);
     ogs2_audio_set_master_volume(a, 100);
-    ogs2_audio_set_volume(a, OGS2_AUDIO_VOICE, 25);
+    /* 原版增益：cfg=-40、脚本vol=0 -> SetVolume(-1200)= -12dB，
+       峰值 16000*10^(-12/20)≈4019 */
+    ogs2_audio_set_cfg_volume(a, OGS2_AUDIO_VOICE, -40);
     ogs2_audio_render(a, pcm, 4410);
-    CHECK(peak(pcm, 4410) > 1000 && peak(pcm, 4410) < 9000 /* dB 公式 */);
+    CHECK(peak(pcm, 4410) > 3600 && peak(pcm, 4410) < 4400);
+    ogs2_audio_set_cfg_volume(a, OGS2_AUDIO_VOICE, 0);
     ogs2_audio_stop_all(a);
     CHECK(!ogs2_audio_playing(a, OGS2_AUDIO_VOICE));
     free(wav);
@@ -128,6 +144,56 @@ int main(void)
     CHECK(ogs2_audio_playing(a, OGS2_AUDIO_BGM));
     CHECK(peak(pcm + 33075 * 2, 11025) > 1000); /* 第二圈仍有声 */
     ogs2_audio_stop_all(a);
+
+    /* 通道增益/声像/淡变（原版 DirectSound 0.01dB 语义） */
+    wav = make_wav(44100, 1, 44100, 16000, &wav_size);
+    ogs2_audio_set_cfg_volume(a, OGS2_AUDIO_SE, 0);
+    /* 脚本 vol=100 -> -10dB；pan=+10000 -> 左声道 -100dB 近静音 */
+    CHECK(ogs2_audio_play_chan(a, OGS2_AUDIO_SE, 2, wav, wav_size,
+                               1, 100, 10000, 0) == OGS2_OK);
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak_ch(pcm, 4410, 1) > 4500 && peak_ch(pcm, 4410, 1) < 5600);
+    CHECK(peak_ch(pcm, 4410, 0) < 10);
+    CHECK(ogs2_audio_chan_vol(a, OGS2_AUDIO_SE, 2) == 100);
+    CHECK(ogs2_audio_chan_pan(a, OGS2_AUDIO_SE, 2) == 10000);
+    /* 音量淡变：槽字段立即=目标；渲染 100ms 后可听值到达 */
+    ogs2_audio_fade_chan(a, OGS2_AUDIO_SE, 2, 0, 0, 100);
+    CHECK(ogs2_audio_chan_vol(a, OGS2_AUDIO_SE, 2) == 0);
+    ogs2_audio_render(a, pcm, 4410);
+    CHECK(peak_ch(pcm + 4000 * 2, 410, 1) > 14000);
+    /* 中途再淡变以旧目标为起点：先淡到 200（1s），未渲染即改淡回 0，
+       起点应为 200 而非当前可听 0，首帧近静音 */
+    ogs2_audio_fade_chan(a, OGS2_AUDIO_SE, 2, 0, 200, 1000);
+    ogs2_audio_fade_chan(a, OGS2_AUDIO_SE, 2, 0, 0, 1000);
+    ogs2_audio_render(a, pcm, 441);
+    CHECK(peak_ch(pcm, 441, 1) < 3000);
+    ogs2_audio_stop_chan(a, OGS2_AUDIO_SE, 2);
+    /* 未播通道淡变只登记槽，不产生声音 */
+    ogs2_audio_fade_chan(a, OGS2_AUDIO_SE, 3, 0, 55, 100);
+    CHECK(ogs2_audio_chan_vol(a, OGS2_AUDIO_SE, 3) == 55);
+    CHECK(!ogs2_audio_playing_chan(a, OGS2_AUDIO_SE, 3));
+    /* dur<=0 按原版 1000ms */
+    CHECK(ogs2_audio_play_chan(a, OGS2_AUDIO_SE, 3, wav, wav_size,
+                               1, 0, 0, 0) == OGS2_OK);
+    ogs2_audio_fade_chan(a, OGS2_AUDIO_SE, 3, 0, 100, 0);
+    ogs2_audio_render(a, pcm, 4410); /* 100ms 后仅走完 1/10 */
+    CHECK(peak_ch(pcm + 4000 * 2, 410, 1) > 12000);
+    ogs2_audio_stop_all(a);
+    /* SE 满槽顶最旧：填满 0..4 后再播，通道 0 被顶、其余保留 */
+    {
+        int i;
+        for (i = 0; i < 5; i++)
+            CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, wav, wav_size,
+                                  1, 0) == OGS2_OK);
+        CHECK(ogs2_audio_play(a, OGS2_AUDIO_SE, wav, wav_size,
+                              1, 0) == OGS2_OK);
+        for (i = 0; i < 5; i++)
+            CHECK(ogs2_audio_playing_chan(a, OGS2_AUDIO_SE, i));
+        CHECK(!ogs2_audio_playing_chan(a, OGS2_AUDIO_SE,
+                                       OGS2_AUDIO_UI_SE_CHAN));
+        ogs2_audio_stop_all(a);
+    }
+    free(wav);
 
     /* 坏数据被拒不崩 */
     {

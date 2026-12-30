@@ -57,7 +57,7 @@ VM 对象关键偏移：`+0xb08` IP，`+0xb0c` 脚本基址，`+0xb10` 当前指
 - 音频资源【确证】：独立 `BGM.PAK`/`SE.PAK`/`VOICE.PAK`，另有散文件路径 `%s\BGM`、`%s\VOICE` 与
   `%s\%s.OGG`；类名 `CGsOggVorbisStream`（OGG 流式）、`CGsWaveStream`+MSACM（WAVE/ACM 解码）、DSOUND 输出。
 - 通道行为【确证】：BGM 2 槽、SE 5 槽、语音 5 槽（80B/槽）；loopPoint 为 PCM 帧，仅流通道。
-  168 SE 音量/169 SE 声像/170 BGM 声像/171 BGM 音量淡变，chan,target,durMs；180/181 语音两者声像（原版 bug）。
+  168 SE 声像/169 SE 音量/170 BGM 声像/171 BGM 音量淡变，chan,target,durMs；180/181 语音淡变落 SE 同索引音量（原版双重 bug）。详见 docs/audio-audit.md。
 
 ## 资源与加载
 

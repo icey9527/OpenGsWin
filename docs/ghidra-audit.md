@@ -34,8 +34,8 @@
   存档/System 文件槽位序保持组A,组B，旧档兼容。
 
 ## 音频 opcode
-- SE 淡变 168=音量、169=声像（旧记录对调）。
-- 语音淡变 180/181 两者都是声像：原版 bug（handler 误判 0xa8），照抄。
+- SE 淡变 168=声像、169=音量（2026-12-31 音频对账纠正，见 audio-audit.md）。
+- 语音淡变 180/181 落 SE 同索引音量：原版双重 bug（handler 误判 0xa8 + 更新调 SE setter），照抄。
 - 语音 PLAY(163) 参数序 name,chan,loop,vol,pan,loopPoint。
 
 ## 模式/已读/字节开关

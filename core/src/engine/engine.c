@@ -838,12 +838,13 @@ void ogs2_engine_apply_volume(ogs2_engine *eng)
         return;
     s = &eng->settings;
     ogs2_audio_set_master_volume(eng->audio, s->volume);
-    ogs2_audio_set_volume(eng->audio, OGS2_AUDIO_BGM,
-                          s->bgm_enabled ? s->bgm_volume * 100 / 256 : 0);
-    ogs2_audio_set_volume(eng->audio, OGS2_AUDIO_SE,
-                          s->se_enabled ? s->se_volume * 100 / 256 : 0);
-    ogs2_audio_set_volume(eng->audio, OGS2_AUDIO_VOICE,
-                          s->voice_enabled ? s->voice_volume * 100 / 256 : 0);
+    /* 原版 config 偏移直传（FUN_0041ca10：滑杆-256；通道层
+       3*cfg-脚本vol）。启用开关在 PLAY 处判（原版开关
+       24 BGM/25 SE/26 VOICE），不在音量上清零。 */
+    ogs2_audio_set_cfg_volume(eng->audio, OGS2_AUDIO_BGM, s->bgm_volume - 256);
+    ogs2_audio_set_cfg_volume(eng->audio, OGS2_AUDIO_SE, s->se_volume - 256);
+    ogs2_audio_set_cfg_volume(eng->audio, OGS2_AUDIO_VOICE,
+                              s->voice_volume - 256);
 }
 
 void ogs2_engine_set_save_cb(ogs2_engine *eng,
@@ -1076,9 +1077,15 @@ static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
                  sizeof(eng->audio_name[kind][chan]), "%s", buf);
         eng->audio_loop[kind][chan] = loop != 0;
         eng->audio_vol[kind][chan] = vol_atten;
-        eng->audio_pan[kind][chan] = pan;
+        eng->audio_pan[kind][chan] = pan; /* 脚本单位（BGM 未乘 10） */
         eng->audio_loop_point[kind][chan] = loop_point;
     }
+    /* 原版 PLAY 先判启用开关（24/25/26），关则只登记槽不播、
+       也不停该通道旧声（FUN_00423dc0/424050/424250） */
+    if ((kind == OGS2_AUDIO_BGM && !eng->settings.bgm_enabled) ||
+        (kind == OGS2_AUDIO_SE && !eng->settings.se_enabled) ||
+        (kind == OGS2_AUDIO_VOICE && !eng->settings.voice_enabled))
+        return;
     /* skip 高速(0x10)：BGM/SE 只登记延迟补播，语音不播 */
     if (eng->skip_mode == 2 && kind != OGS2_AUDIO_VOICE) {
         if (kind == OGS2_AUDIO_BGM && chan >= 0 && chan < 2)
@@ -1103,7 +1110,9 @@ static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
         if (eng->file_cb(eng->file_user, pk, buf, &data, &size) &&
             data && size > 0) {
             ogs2_audio_play_chan(eng->audio, kind, chan, data, size,
-                                 loop, vol_atten, pan, loop_point);
+                                 loop, vol_atten,
+                                 kind == OGS2_AUDIO_BGM ? pan * 10 : pan,
+                                 loop_point);
             return;
         }
     }
@@ -1146,8 +1155,13 @@ static void replay_deferred(ogs2_engine *eng)
             char name[64];
             snprintf(name, sizeof(name), "%s", eng->deferred_bgm[i]);
             eng->deferred_bgm[i][0] = '\0';
+            /* 原版补播走槽登记值（FUN_0040e5f0），不重置 vol/pan/lp */
             play_audio_chan(eng, OGS2_AUDIO_BGM, i,
-                            (const uint8_t *)name, strlen(name), 1, 0, 0, 0);
+                            (const uint8_t *)name, strlen(name),
+                            eng->audio_loop[OGS2_AUDIO_BGM][i],
+                            eng->audio_vol[OGS2_AUDIO_BGM][i],
+                            eng->audio_pan[OGS2_AUDIO_BGM][i],
+                            eng->audio_loop_point[OGS2_AUDIO_BGM][i]);
         }
     for (i = 0; i < 5; i++)
         if (eng->deferred_se[i][0] && eng->deferred_se_loop[i]) {
@@ -1155,7 +1169,10 @@ static void replay_deferred(ogs2_engine *eng)
             snprintf(name, sizeof(name), "%s", eng->deferred_se[i]);
             eng->deferred_se[i][0] = '\0';
             play_audio_chan(eng, OGS2_AUDIO_SE, i,
-                            (const uint8_t *)name, strlen(name), 1, 0, 0, 0);
+                            (const uint8_t *)name, strlen(name), 1,
+                            eng->audio_vol[OGS2_AUDIO_SE][i],
+                            eng->audio_pan[OGS2_AUDIO_SE][i],
+                            eng->audio_loop_point[OGS2_AUDIO_SE][i]);
         }
 }
 
@@ -1614,15 +1631,32 @@ static void apply_title_b(ogs2_engine *eng)
         if (!s->voice_enabled) ogs2_audio_stop(eng->audio, OGS2_AUDIO_VOICE, 0);
         if (!s->se_enabled) ogs2_audio_stop(eng->audio, OGS2_AUDIO_SE, 0);
         ogs2_engine_apply_volume(eng);
-        /* 提交重新启用 BGM/SE：重启播放 */
-        if (bgm_re && eng->bgm_name[0])
-            play_audio_chan(eng, OGS2_AUDIO_BGM, 0,
-                            (const uint8_t *)eng->bgm_name,
-                            strlen(eng->bgm_name), 1, 0, 0, 0);
-        if (se_re && eng->se_name[0])
-            play_audio_chan(eng, OGS2_AUDIO_SE, 0,
-                            (const uint8_t *)eng->se_name,
-                            strlen(eng->se_name), 0, 0, 0, 0);
+        /* 提交重新启用 BGM/SE：原版 FUN_0041cd50 重播全部
+           名非空+loop 槽（40edf0/40ee30），语音重启用不重播 */
+        if (bgm_re) {
+            int i;
+            for (i = 0; i < 2; i++)
+                if (eng->audio_name[OGS2_AUDIO_BGM][i][0] &&
+                    eng->audio_loop[OGS2_AUDIO_BGM][i])
+                    play_audio_chan(eng, OGS2_AUDIO_BGM, i,
+                        (const uint8_t *)eng->audio_name[OGS2_AUDIO_BGM][i],
+                        strlen(eng->audio_name[OGS2_AUDIO_BGM][i]), 1,
+                        eng->audio_vol[OGS2_AUDIO_BGM][i],
+                        eng->audio_pan[OGS2_AUDIO_BGM][i],
+                        eng->audio_loop_point[OGS2_AUDIO_BGM][i]);
+        }
+        if (se_re) {
+            int i;
+            for (i = 0; i < 5; i++)
+                if (eng->audio_name[OGS2_AUDIO_SE][i][0] &&
+                    eng->audio_loop[OGS2_AUDIO_SE][i])
+                    play_audio_chan(eng, OGS2_AUDIO_SE, i,
+                        (const uint8_t *)eng->audio_name[OGS2_AUDIO_SE][i],
+                        strlen(eng->audio_name[OGS2_AUDIO_SE][i]), 1,
+                        eng->audio_vol[OGS2_AUDIO_SE][i],
+                        eng->audio_pan[OGS2_AUDIO_SE][i],
+                        eng->audio_loop_point[OGS2_AUDIO_SE][i]);
+        }
     }
     eng->title_staged_valid = 0;
 }
@@ -1779,32 +1813,46 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         if (!eng->waiting_choice)
             ogs2_textbox_clear(&eng->box);
         break;
-    case 157: { /* BGM_PLAY name,chan,loop,pan,vol,loopPoint */
+    case 157: { /* BGM_PLAY name,chan,loop,pan,vol,loopPoint（pan 脚本单位，混音器处 x10） */
         int chan = arg_seq(ev, 1, 0);
         play_audio_chan(eng, OGS2_AUDIO_BGM, chan, ev->text, ev->text_len,
                         arg_seq(ev, 2, 1), arg_seq(ev, 4, 0),
-                        arg_seq(ev, 3, 0) * 10, arg_seq(ev, 5, 0));
+                        arg_seq(ev, 3, 0), arg_seq(ev, 5, 0));
         break;
     }
-    case 156: /* BGM_STOP chan */
-        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0));
-        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
-            eng->audio_name[OGS2_AUDIO_BGM][arg_seq(ev, 0, 0)][0] = 0;
-        if (arg_seq(ev, 0, 0) == 0) eng->bgm_name[0] = 0;
-        eng->deferred_bgm[0][0] = eng->deferred_bgm[1][0] = 0;
+    case 156: { /* BGM_STOP chan：原版 FUN_0040e650 名非空才停+登记空槽(loop=1,pan/vol/lp=0) */
+        int chan = arg_seq(ev, 0, 0);
+        if (chan >= 0 && chan < 2 && eng->audio_name[OGS2_AUDIO_BGM][chan][0]) {
+            ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_BGM, chan);
+            eng->audio_name[OGS2_AUDIO_BGM][chan][0] = 0;
+            eng->audio_loop[OGS2_AUDIO_BGM][chan] = 1;
+            eng->audio_vol[OGS2_AUDIO_BGM][chan] = 0;
+            eng->audio_pan[OGS2_AUDIO_BGM][chan] = 0;
+            eng->audio_loop_point[OGS2_AUDIO_BGM][chan] = 0;
+            eng->deferred_bgm[chan][0] = 0;
+        }
+        if (chan == 0) eng->bgm_name[0] = 0;
         break;
-    case 160: { /* SE_PLAY name,chan,loop,vol,pan,loopPoint（vol/pan 与 BGM 反） */
+    }
+    case 160: { /* SE_PLAY name,chan,loop,pan,vol,loopPoint（与 BGM 同序，FUN_00407d90->40e6a0/40e7c0 确证） */
         int chan = arg_seq(ev, 1, 0);
         play_audio_chan(eng, OGS2_AUDIO_SE, chan, ev->text, ev->text_len,
-                        arg_seq(ev, 2, 0), arg_seq(ev, 3, 0),
-                        arg_seq(ev, 4, 0), arg_seq(ev, 5, 0));
+                        arg_seq(ev, 2, 0), arg_seq(ev, 4, 0),
+                        arg_seq(ev, 3, 0), arg_seq(ev, 5, 0));
         break;
     }
-    case 158: /* SE_STOP chan */
-        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0));
-        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
-            eng->audio_name[OGS2_AUDIO_SE][arg_seq(ev, 0, 0)][0] = 0;
+    case 158: { /* SE_STOP chan：原版 FUN_0040e780 恒停+登记空槽 */
+        int chan = arg_seq(ev, 0, 0);
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, chan);
+        if (chan >= 0 && chan < 5) {
+            eng->audio_name[OGS2_AUDIO_SE][chan][0] = 0;
+            eng->audio_vol[OGS2_AUDIO_SE][chan] = 0;
+            eng->audio_pan[OGS2_AUDIO_SE][chan] = 0;
+            eng->audio_loop_point[OGS2_AUDIO_SE][chan] = 0;
+            eng->deferred_se[chan][0] = 0;
+        }
         break;
+    }
     case 159: /* SE_WAIT chan：点按/skip/播完都停该通道（原版） */
         eng->waiting_se_chan = arg_seq(ev, 0, 0);
         if (eng->skip_mode) {
@@ -1814,26 +1862,34 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->waiting_se = 1;
         }
         break;
-    case 168: /* SE_VOL_FADE chan,target,dur（与旧记录对调，Ghidra确证） */
-        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 0,
-                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
-        break;
-    case 169: /* SE_PAN_FADE */
+    case 168: /* SE_PAN_FADE chan,target,dur（FUN_00407d90 flag4=声像） */
         ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 1,
                              arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
+            eng->audio_pan[OGS2_AUDIO_SE][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
         break;
-    case 170: /* BGM_PAN_FADE */
+    case 169: /* SE_VOL_FADE（flag2=音量） */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 0,
+                             arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
+            eng->audio_vol[OGS2_AUDIO_SE][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
+        break;
+    case 170: /* BGM_PAN_FADE（脚本单位，混音器 x10；槽登记脚本值） */
         ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0), 1,
                              arg_seq(ev, 1, 0) * 10, arg_seq(ev, 2, 1000));
+        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 2)
+            eng->audio_pan[OGS2_AUDIO_BGM][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
         break;
     case 171: /* BGM_VOL_FADE */
         ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0), 0,
                              arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 2)
+            eng->audio_vol[OGS2_AUDIO_BGM][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
         break;
-    case 163: { /* VOICE_PLAY name,chan,loop,vol,pan,loopPoint */
+    case 163: { /* VOICE_PLAY name,chan,loop,pan,vol,loopPoint（同序） */
         play_audio_chan(eng, OGS2_AUDIO_VOICE, arg_seq(ev, 1, 0),
                         ev->text, ev->text_len, arg_seq(ev, 2, 0),
-                        arg_seq(ev, 3, 0), arg_seq(ev, 4, 0),
+                        arg_seq(ev, 4, 0), arg_seq(ev, 3, 0),
                         arg_seq(ev, 5, 0));
         break;
     }
@@ -1843,16 +1899,26 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_VOICE, eng->waiting_se_chan);
         else { eng->waiting_se = 1; eng->waiting_voice = 1; }
         break;
-    case 161: /* VOICE_STOP chan */
-        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_VOICE, arg_seq(ev, 0, 0));
-        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
-            eng->audio_name[OGS2_AUDIO_VOICE][arg_seq(ev, 0, 0)][0] = 0;
+    case 161: { /* VOICE_STOP chan：原版 FUN_0040ea40 登记空槽+停 */
+        int chan = arg_seq(ev, 0, 0);
+        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_VOICE, chan);
+        if (chan >= 0 && chan < 5) {
+            eng->audio_name[OGS2_AUDIO_VOICE][chan][0] = 0;
+            eng->audio_vol[OGS2_AUDIO_VOICE][chan] = 0;
+            eng->audio_pan[OGS2_AUDIO_VOICE][chan] = 0;
+            eng->audio_loop_point[OGS2_AUDIO_VOICE][chan] = 0;
+        }
         break;
+    }
     case 180: case 181:
-        /* VOICE 淡变两者都是声像：原版 bug（handler 误判 0xa8，
-           180/181 都走声像分支），照抄不修正。 */
-        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 1, /* 原版bug:落SE同索引通道 */
+        /* VOICE 淡变原版 bug 双重：handler FUN_00408130 误判 0xa8，
+           180/181 都走 flag2 音量分支；更新 FUN_0040eb90 语音槽
+           又调用 SE 音量 setter。净效果=SE 同索引通道音量淡变，
+           槽登记落在语音槽。照抄不修正。 */
+        ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, arg_seq(ev, 0, 0), 0,
                              arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+        if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
+            eng->audio_vol[OGS2_AUDIO_VOICE][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
         break;
     case 172: /* MENU_INIT: flags，清旧 chip；不清图集（原版） */
         eng->menu_flags = arg_or(ev, 0, 0);
@@ -2608,8 +2674,12 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     }
     if (eng->waiting_se) {
         int kind = eng->waiting_voice ? OGS2_AUDIO_VOICE : OGS2_AUDIO_SE;
+        /* 原版 bug：SE_WAIT 通道 0/1 的 IsPlaying 查 BGM 流同索引
+           （FUN_00424180 漏 +2），照抄；完成仍停 SE 通道 */
+        int qkind = (!eng->waiting_voice && eng->waiting_se_chan >= 0 &&
+                     eng->waiting_se_chan < 2) ? OGS2_AUDIO_BGM : kind;
         if (!eng->skip_mode && !eng->ctrl_skip &&
-            ogs2_audio_playing_chan(eng->audio, kind, eng->waiting_se_chan))
+            ogs2_audio_playing_chan(eng->audio, qkind, eng->waiting_se_chan))
             return;
         ogs2_audio_stop_chan(eng->audio, kind, eng->waiting_se_chan);
         eng->waiting_se = 0; eng->waiting_voice = 0;
@@ -6095,8 +6165,8 @@ static void orig_config_to_settings(const uint8_t *cfg, ogs2_engine *eng)
     s->switches[4] = cfg[11] != 0;
     s->text_shadow = cfg[9] != 0;
     s->bgm_enabled = cfg[24] != 0;
-    s->voice_enabled = cfg[25] != 0;
-    s->se_enabled = cfg[26] != 0;
+    s->se_enabled = cfg[25] != 0;    /* 原版 PLAY 判开关 25=SE */
+    s->voice_enabled = cfg[26] != 0; /* 26=VOICE（FUN_00424050/424250） */
     s->text_speed_level = orig_clamp((int32_t)orig_rd32(cfg + 260), 0, 3);
     s->auto_speed_level = orig_clamp((int32_t)orig_rd32(cfg + 264), 1, 3);
     s->volume = orig_clamp((int32_t)orig_rd32(cfg + 268), 0, 256) *
@@ -6118,8 +6188,8 @@ static void orig_settings_to_config(const ogs2_engine *eng, uint8_t *cfg)
     cfg[11] = s->switches[4] ? 1 : 0;
     cfg[9] = s->text_shadow ? 1 : 0;
     cfg[24] = s->bgm_enabled ? 1 : 0;
-    cfg[25] = s->voice_enabled ? 1 : 0;
-    cfg[26] = s->se_enabled ? 1 : 0;
+    cfg[25] = s->se_enabled ? 1 : 0;
+    cfg[26] = s->voice_enabled ? 1 : 0;
     orig_wr32(cfg + 260, (uint32_t)s->text_speed_level);
     orig_wr32(cfg + 264, (uint32_t)s->auto_speed_level);
     orig_wr32(cfg + 268, (uint32_t)(s->volume * 256 / 100));
@@ -6284,7 +6354,7 @@ ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
    0x561C i32 GOSUB 深度；0x5624 128B 窗口状态（模板保留）；
    0x56A4 字体名 2x16（真实档为空）；0x56C4 64B 零；0x5704 BGM
    槽 2x80；0x57A4 SE 5x80；0x5934 语音 5x80（槽：+0 char16 名、
-   +0x10 u32 淡变标志、+0x14 loop、+0x18 音量、+0x1C 声像、
+   +0x10 u32 淡变标志、+0x14 loop、+0x18 声像、+0x1C 音量、
    +0x20 loopPoint，+0x2C/+0x44/+0x4C 等未知 dword 模板保留）。
    脚本帧 0x4C0：+0 指令索引、+4 IP 字节偏移、+8/+0xC 返回
    索引/字节偏移、+0x10/+0x14 单槽 GOSUB 返回（推断）、+0x28
@@ -6375,8 +6445,8 @@ static void orig_write_audio_slot(uint8_t *dst, const uint8_t *tmpl,
         memset(dst, 0, 80);
     orig_put_name(dst, 16, name);
     orig_wr32(dst + 0x14, loop ? 1 : 0);
-    orig_wr32(dst + 0x18, (uint32_t)vol);
-    orig_wr32(dst + 0x1C, (uint32_t)pan);
+    orig_wr32(dst + 0x18, (uint32_t)pan); /* 槽 +0x18=pan +0x1C=vol（登记函数确证） */
+    orig_wr32(dst + 0x1C, (uint32_t)vol);
     orig_wr32(dst + 0x20, (uint32_t)loop_point);
 }
 
@@ -6669,8 +6739,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
                               sizeof(audio_name[kind][ci]));
                 audio_flags[kind][ci] = orig_rd32(slot + 0x10);
                 audio_loop[kind][ci] = (int32_t)orig_rd32(slot + 0x14) != 0;
-                audio_vol[kind][ci] = (int32_t)orig_rd32(slot + 0x18);
-                audio_pan[kind][ci] = (int32_t)orig_rd32(slot + 0x1C);
+                audio_pan[kind][ci] = (int32_t)orig_rd32(slot + 0x18);
+                audio_vol[kind][ci] = (int32_t)orig_rd32(slot + 0x1C);
                 audio_lp[kind][ci] = (int32_t)orig_rd32(slot + 0x20);
             }
     }

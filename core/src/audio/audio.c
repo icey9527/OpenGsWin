@@ -28,12 +28,14 @@ typedef struct voice {
     float fade_target;
     float fade_step;
     int stop_after_fade;
-    float vol_atten;       /* 脚本衰减量当前值 */
+    float vol_atten;       /* 脚本衰减量可听当前值（淡变插值） */
     float vol_target;
     float vol_step;
-    float pan;             /* -10000..10000 */
+    float slot_vol;        /* 原版槽字段：淡变启动即写目标，存档/再淡变起点 */
+    float pan;             /* -10000..10000 可听当前值 */
     float pan_target;
     float pan_step;
+    float slot_pan;        /* 原版槽字段，同 slot_vol */
     int32_t loop_point;    /* PCM 帧 */
     /* WAVE */
     int is_wav;
@@ -56,7 +58,7 @@ struct ogs2_audio {
     voice bgm[OGS2_AUDIO_BGM_SLOTS];
     voice se[OGS2_AUDIO_SE_SLOTS];
     voice voice_ch[OGS2_AUDIO_VOICE_SLOTS];
-    int volume[3];
+    int cfg_volume[3]; /* 原版 config 偏移（滑杆-256，默认 BGM-40/SE-20/语音0） */
     int master;
     uint32_t seq_counter;
     volatile int lock;
@@ -89,7 +91,7 @@ ogs2_audio *ogs2_audio_new(void)
     if (!a)
         return NULL;
     for (i = 0; i < 3; i++)
-        a->volume[i] = 100;
+        a->cfg_volume[i] = 0;
     a->master = 100;
     return a;
 }
@@ -249,8 +251,8 @@ static ogs2_err voice_start(voice *v, int kind, const uint8_t *data,
             return err;
         }
     }
-    v->vol_atten = v->vol_target = (float)vol_atten;
-    v->pan = v->pan_target = (float)(pan < -10000 ? -10000 : pan > 10000 ? 10000 : pan);
+    v->vol_atten = v->vol_target = v->slot_vol = (float)vol_atten;
+    v->pan = v->pan_target = v->slot_pan = (float)(pan < -10000 ? -10000 : pan > 10000 ? 10000 : pan);
     v->loop_point = loop_point < 0 ? 0 : loop_point;
     v->step = (double)v->rate / OGS2_AUDIO_RATE;
     v->pos = 0;
@@ -267,7 +269,6 @@ static ogs2_err voice_start(voice *v, int kind, const uint8_t *data,
     return OGS2_OK;
 }
 
-static void voice_stop(voice *v, int fade_ms) __attribute__((unused));
 static void voice_stop(voice *v, int fade_ms)
 {
     if (!v->active)
@@ -334,14 +335,23 @@ void ogs2_audio_fade_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan,
     if (dur_ms <= 0) dur_ms = 1000;
     audio_lock(a);
     v = chan_voice(a, kind, chan);
-    if (v && v->active) {
+    if (v) {
+        /* 原版槽淡变（FUN_0040e2e0/e800/ea80）：起点=槽字段旧值
+           （中途再淡变以旧目标为起点），槽字段立即写目标，
+           可听值按 16.16 斜率墙钟插值；此处以渲染帧步进近似。
+           通道未播时槽仍登记（下次 PLAY 由参数覆盖）。 */
         float frames = dur_ms * (OGS2_AUDIO_RATE / 1000.0f);
         if (is_pan) {
-            v->pan_target = (float)(target < -10000 ? -10000 : target > 10000 ? 10000 : target);
-            v->pan_step = (v->pan_target - v->pan) / frames;
+            float start = v->slot_pan;
+            v->pan_target = v->slot_pan =
+                (float)(target < -10000 ? -10000 : target > 10000 ? 10000 : target);
+            v->pan = start;
+            v->pan_step = (v->pan_target - start) / frames;
         } else {
-            v->vol_target = (float)target;
-            v->vol_step = (v->vol_target - v->vol_atten) / frames;
+            float start = v->slot_vol;
+            v->vol_target = v->slot_vol = (float)target;
+            v->vol_atten = start;
+            v->vol_step = (v->vol_target - start) / frames;
         }
     }
     audio_unlock(a);
@@ -353,7 +363,7 @@ int ogs2_audio_chan_vol(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
     if (!a) return 0;
     audio_lock((ogs2_audio *)a);
     v = chan_voice((ogs2_audio *)a, kind, chan);
-    if (v) r = (int)v->vol_atten;
+    if (v) r = (int)v->slot_vol;
     audio_unlock((ogs2_audio *)a);
     return r;
 }
@@ -364,7 +374,7 @@ int ogs2_audio_chan_pan(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
     if (!a) return 0;
     audio_lock((ogs2_audio *)a);
     v = chan_voice((ogs2_audio *)a, kind, chan);
-    if (v) r = (int)v->pan;
+    if (v) r = (int)v->slot_pan;
     audio_unlock((ogs2_audio *)a);
     return r;
 }
@@ -373,15 +383,30 @@ ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
                          const uint8_t *data, size_t size,
                          int loop, int fade_ms)
 {
-    (void)fade_ms; /* 原版无淡入 */
+    voice *v; ogs2_err err; int chan = 0;
+    if (!a || !data || size == 0) return OGS2_ERR_INVAL;
     if (kind == OGS2_AUDIO_SE) {
-        int i;
-        for (i = 0; i < OGS2_AUDIO_UI_SE_CHAN; i++) /* 不占 UI 通道 */
-            if (!ogs2_audio_playing_chan(a, kind, i))
-                return ogs2_audio_play_chan(a, kind, i, data, size, loop, 0, 0, 0);
-        return ogs2_audio_play_chan(a, kind, 0, data, size, loop, 0, 0, 0);
+        int i, oldest = 0;
+        chan = -1;
+        audio_lock(a);
+        for (i = 0; i < OGS2_AUDIO_UI_SE_CHAN; i++) { /* 不占 UI 通道 */
+            if (!a->se[i].active) { chan = i; break; }
+            if (a->se[i].seq < a->se[oldest].seq) oldest = i;
+        }
+        if (chan < 0) chan = oldest; /* 满槽顶掉最旧一路 */
+        v = &a->se[chan];
+        err = voice_start(v, kind, data, size, loop, fade_ms,
+                          ++a->seq_counter, 0, 0, 0);
+        audio_unlock(a);
+        return err;
     }
-    return ogs2_audio_play_chan(a, kind, 0, data, size, loop, 0, 0, 0);
+    audio_lock(a);
+    v = chan_voice(a, kind, chan);
+    if (!v) { audio_unlock(a); return OGS2_ERR_RANGE; }
+    err = voice_start(v, kind, data, size, loop, fade_ms,
+                      ++a->seq_counter, 0, 0, 0);
+    audio_unlock(a);
+    return err;
 }
 
 void ogs2_audio_stop(ogs2_audio *a, ogs2_audio_kind kind, int fade_ms)
@@ -389,9 +414,13 @@ void ogs2_audio_stop(ogs2_audio *a, ogs2_audio_kind kind, int fade_ms)
     int i, n = kind == OGS2_AUDIO_BGM ? OGS2_AUDIO_BGM_SLOTS
              : kind == OGS2_AUDIO_VOICE ? OGS2_AUDIO_VOICE_SLOTS
              : OGS2_AUDIO_SE_SLOTS;
-    (void)fade_ms;
-    for (i = 0; i < n; i++)
-        ogs2_audio_stop_chan(a, kind, i);
+    if (!a) return;
+    audio_lock(a);
+    for (i = 0; i < n; i++) {
+        voice *v = chan_voice(a, kind, i);
+        if (v) voice_stop(v, fade_ms);
+    }
+    audio_unlock(a);
 }
 
 void ogs2_audio_stop_all(ogs2_audio *a)
@@ -422,8 +451,15 @@ static int clamp_vol(int vol)
 
 void ogs2_audio_set_volume(ogs2_audio *a, ogs2_audio_kind kind, int vol)
 {
+    /* 百分比兼容入口：换算回原版 config 偏移（滑杆 vol*256/100-256） */
     if (a && kind >= 0 && kind < 3)
-        a->volume[kind] = clamp_vol(vol);
+        a->cfg_volume[kind] = clamp_vol(vol) * 256 / 100 - 256;
+}
+
+void ogs2_audio_set_cfg_volume(ogs2_audio *a, ogs2_audio_kind kind, int cfg)
+{
+    if (a && kind >= 0 && kind < 3)
+        a->cfg_volume[kind] = cfg;
 }
 
 void ogs2_audio_set_master_volume(ogs2_audio *a, int vol)
@@ -521,12 +557,7 @@ static void render_voice(ogs2_audio *a, voice *v, float *mix, size_t frames)
     size_t i;
     if (!v->active)
         return;
-    {
-        float cfg = (a->volume[v->kind] - 100) * 2.56f;
-        float db = (3.0f * cfg) / 100.0f; /* atten 在逐帧处扣 */
-        vol = powf(10.0f, db / 20.0f) * (a->master / 100.0f);
-        if (vol > 1.0f) vol = 1.0f;
-    }
+    vol = a->master / 100.0f; /* 主音量：原版走 Windows 混音器，此处百分比近似 */
     for (i = 0; i < frames; i++) {
         float l, r, g;
         if (!voice_next(v, &l, &r)) {
@@ -534,10 +565,18 @@ static void render_voice(ogs2_audio *a, voice *v, float *mix, size_t frames)
             return;
         }
         {
-            float atten_db = -v->vol_atten / 100.0f;
-            float ag = atten_db >= 0 ? 1.0f : powf(10.0f, atten_db / 20.0f);
-            float pl = v->pan > 0 ? 1.0f - v->pan / 10000.0f : 1.0f;
-            float pr = v->pan < 0 ? 1.0f + v->pan / 10000.0f : 1.0f;
+            /* 原版 DirectSound 音量（GsWin5 FUN_0044c400 确证，
+               GsWin2 通道层 FUN_00423d30/423f30/4241b0 同式）：
+               SetVolume(clamp((3*cfg-脚本vol)*10,-10000,0))，单位
+               0.01dB。声像 SetPan(clamp(pan,-10000,10000)) 同为
+               0.01dB 对侧衰减。 */
+            float ds = (3.0f * a->cfg_volume[v->kind] - v->vol_atten) * 10.0f;
+            float ag, pl, pr;
+            if (ds > 0.0f) ds = 0.0f;
+            if (ds < -10000.0f) ds = -10000.0f;
+            ag = powf(10.0f, ds / 2000.0f);
+            pl = v->pan > 0 ? powf(10.0f, -v->pan / 2000.0f) : 1.0f;
+            pr = v->pan < 0 ? powf(10.0f, v->pan / 2000.0f) : 1.0f;
             g = vol * v->gain * ag;
             mix[i * 2] += l * g * pl;
             mix[i * 2 + 1] += r * g * pr;
