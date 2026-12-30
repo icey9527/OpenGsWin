@@ -39,7 +39,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: OpenGsWin-ipa
-          path: build/OpenGsWin2.ipa
+          path: build/OpenGsWin.ipa
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4

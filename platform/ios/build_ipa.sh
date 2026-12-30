@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 # arm64 最低 iOS 7.0（现代 Xcode 已无 armv7）；iOS 6 需旧工具链单独编 armv7
 MIN=${MIN_IOS:-7.0}
-APP=build/ios/Payload/OpenGsWin2.app
+APP=build/ios/Payload/OpenGsWin.app
 rm -rf build/ios
 mkdir -p "$APP"
 # stb_vorbis.c 由 audio.c 直接 include，不要单独编（会重复符号）
@@ -20,7 +20,7 @@ ${CC:-clang} -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$MIN" \
   -framework AudioToolbox -framework AVFoundation \
   platform/ios/main.m platform/ios/AppDelegate.m \
   platform/ios/GameViewController.m \
-  -o "$APP/OpenGsWin2"
+  -o "$APP/OpenGsWin"
 cp platform/ios/Info.plist "$APP/Info.plist"
 if [ -n "${BUNDLE_GAME_DIR:-}" ]; then
   mkdir -p "$APP/game"
@@ -28,5 +28,5 @@ if [ -n "${BUNDLE_GAME_DIR:-}" ]; then
   echo "bundled game data from $BUNDLE_GAME_DIR (local build only)"
 fi
 codesign -f -s - "$APP" || true
-(cd build/ios && zip -qr ../OpenGsWin2.ipa Payload)
-echo "build/OpenGsWin2.ipa"
+(cd build/ios && zip -qr ../OpenGsWin.ipa Payload)
+echo "build/OpenGsWin.ipa"

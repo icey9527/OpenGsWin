@@ -61,6 +61,11 @@ static void test_text(void)
     ogs2_atlas atlas;
     CHECK(ogs2_fb_init(&fb, 800, 600) == OGS2_OK);
     ogs2_textbox_draw(&fb, &box, NULL, 16, 452, 768, 132);
+    {   /* 缺字不画占位格子：整帧仍全黑 */
+        int i, any = 0;
+        for (i = 0; i < 800 * 600; i++) if (fb.px[i]) any = 1;
+        CHECK(!any);
+    }
     CHECK(ogs2_atlas_load(u, 4, &atlas) == OGS2_ERR_FORMAT);
     ogs2_fb_free(&fb);
 }
@@ -142,7 +147,17 @@ int main(int argc, char **argv)
                                      "TITLE") == 0);
                         ogs2_engine_menu_chip_rect(e2, 0, &x, &y, &w, &h);
                         CHECK(w > 0 && h > 0);
-                        ogs2_engine_tap(e2, x + w / 2, y + h / 2);
+                        CHECK(ogs2_engine_menu_visible(e2));
+                        (void)ogs2_engine_frame(e2);
+                        {
+                            uint32_t gen = ogs2_engine_frame_gen(e2);
+                            ogs2_engine_tap(e2, x + w / 2, y + h / 2);
+                            /* 点选后主菜单必须消失且帧更新（真机 bug 回归） */
+                            CHECK(!ogs2_engine_menu_visible(e2));
+                            CHECK(!ogs2_engine_menu_active(e2));
+                            (void)ogs2_engine_frame(e2);
+                            CHECK(ogs2_engine_frame_gen(e2) > gen);
+                        }
                         break;
                     }
                     ogs2_engine_tap(e2, 400, 300);

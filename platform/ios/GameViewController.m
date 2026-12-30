@@ -40,6 +40,8 @@
     uint32_t *_rgba;
     uint32_t _lastGen;   /* 帧代次未变跳过整帧转换与贴屏 */
     CGSize _lastBounds;
+    int _lastScale;    /* 缩放模式变化必须重贴（gen 不变也会变） */
+    UIButton *_menuBtn;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -284,7 +286,7 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     [[self view] addSubview:_msgLabel];
 
     _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    [_nameLabel setTextColor:[UIColor colorWithRed:0.94 green:0.90 blue:0.90 alpha:1]];
+    [_nameLabel setTextColor:[UIColor colorWithRed:0.94 green:0.90 blue:0.90 alpha:1]]; /* present 时按原版 MSG 颜色刷新 */
     [_nameLabel setBackgroundColor:[UIColor clearColor]];
     [_nameLabel setFont:[UIFont systemFontOfSize:20]];
     [[self view] addSubview:_nameLabel];
@@ -302,9 +304,11 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     [menuBtn addTarget:self action:@selector(toggleMenu)
       forControlEvents:UIControlEventTouchUpInside];
     [[self view] addSubview:menuBtn];
+    _menuBtn = menuBtn;
 
     tap = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                   action:@selector(onTap:)];
+    [tap setCancelsTouchesInView:NO]; /* 否则左上角菜单按钮收不到 TouchUpInside */
     [[self view] addGestureRecognizer:tap];
     [tap release];
 
@@ -373,10 +377,15 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     uint32_t gen = ogs2_engine_frame_gen(_engine);
     CGSize bounds = [[self view] bounds].size;
     if (gen == _lastGen && gen != 0 &&
-        CGSizeEqualToSize(bounds, _lastBounds) && !_flashMessage)
+        CGSizeEqualToSize(bounds, _lastBounds) && !_flashMessage &&
+        (int)ogs2_engine_settings(_engine)->scale == _lastScale)
         return; /* 静止画面：零转换、零贴屏 */
     _lastGen = gen;
     _lastBounds = bounds;
+    _lastScale = (int)ogs2_engine_settings(_engine)->scale;
+    [[self view] bringSubviewToFront:_menuBtn];
+    if (_menuPanel && ![_menuPanel isHidden])
+        [[self view] bringSubviewToFront:_menuPanel];
     CGColorSpaceRef cs;
     CGContextRef ctx;
     CGImageRef img;
@@ -412,6 +421,12 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
         size_t nameLen;
         const uint8_t *name = ogs2_engine_msg_name(_engine, &nameLen);
         CGFloat textX = 210 * scale;
+        uint32_t argb = ogs2_engine_msg_color(_engine);
+        UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0
+                                            green:((argb >> 8) & 255) / 255.0
+                                             blue:(argb & 255) / 255.0 alpha:1];
+        [_msgLabel setTextColor:msgColor];
+        [_nameLabel setTextColor:msgColor];
         [_msgLabel setText:[full substringToIndex:shown]];
         if (name) {
             [_nameLabel setText:[NSString stringWithFormat:@"\u3010%@\u3011",

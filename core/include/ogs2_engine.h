@@ -86,6 +86,8 @@ void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
                              int *x, int *y, int *w, int *h);
 /* 菜单/书本选择状态（壳层画按钮、测试验证用）。 */
 int ogs2_engine_menu_active(const ogs2_engine *eng);
+int ogs2_engine_menu_visible(const ogs2_engine *eng);
+uint32_t ogs2_engine_msg_color(const ogs2_engine *eng); /* 原版 MSG 颜色 ARGB */
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);
 void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
                                 int *x, int *y, int *w, int *h);

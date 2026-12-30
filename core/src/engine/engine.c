@@ -4,8 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 原版几何（docs/fidelity-notes.md）：800x600，消息窗口 y=390..600，
-   文本起点 x=210（EV 背景 150）、y=456，字号 18、行高 20、每行 21 全角。 */
+/* === 系统 UI 硬编码集中区（原版 exe 写死，非脚本参数，逆向出处
+   docs/fidelity-notes.md）。其余图名/坐标/状态一律脚本 opcode 参数驱动：
+   BG/CHARA/SPRITE/MENU_BTN 的图名与坐标、MENU flags、BOOK_SEL 结果变量
+   均来自脚本，引擎只做通用图层与状态机。 === */
+#define SYSG_WIN_FRAME "SYSG001"  /* 对话框框图（遮罩 SYSG001M/光标 SYSG013 未用） */
+#define SYSG_TITLE_A "SYSG101"    /* TITLE_A 读档主图（102/103 为内部 chip，未实现） */
+#define SYSG_TITLE_B "SYSG300"    /* TITLE_B 设置主图（301 为内部 chip，未实现） */
+#define SYSG_BOOK_BG "SYSG610"    /* BOOK_SEL 背景 */
+#define SYSG_BOOK_ATLAS "SYSG600" /* BOOK_SEL 图集；chip 矩形表 0x460350 见 book_rects */
+/* 原版几何：800x600，消息窗口 y=390..600，文本 x=210（EV 背景 150）、
+   y=456，字号 18、行高 20、每行 21 全角。 */
 #define MAX_PAKS 32
 #define MAX_SCRIPTS 320
 #define MAX_CHIPS 64
@@ -81,6 +90,7 @@ struct ogs2_engine {
     int waiting_msg;
     int waiting_choice;
     int waiting_menu;
+    int menu_visible; /* chip 已初绘且未被点选/BG 覆盖 */
     int waiting_book;
     int waiting_title;
     int book_chips;
@@ -433,6 +443,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
     switch (ev->opcode) {
     case 118: /* BG: name,dstX,dstY,srcX,srcY（矩形固定 800x600） */
+        eng->menu_visible = 0; /* 全屏 BG 重绘盖掉旧 chip */
         if (load_image(eng, &eng->bg, ev->text, ev->text_len, eng->bg_name)) {
             eng->has_bg = 1;
             eng->bg_dst_x = ev->arg_count > 1 ? ev->args[1] : 0;
@@ -521,6 +532,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 172: /* MENU_INIT: flags，清旧 chip */
         eng->menu_flags = ev->args[0];
         eng->chip_count = 0;
+        eng->menu_visible = 0;
         eng->hover_chip = -1;
         break;
     case 175: /* MENU_BG: 只装按钮图集，不显示 */
@@ -554,14 +566,17 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->chip_count++;
         break;
     }
-    case 173: /* MENU_FREE: 按钮初绘（帧合成时画常态），不释放 */
+    case 173: /* MENU_FREE: 按钮常态初绘到后台，不释放 */
+        eng->menu_visible = 1;
         break;
     case 174: /* MENU_RUN: _G_PUT 显示+等点击跳标签 */
         start_effect(eng, ev->args[0]);
+        eng->menu_visible = 1;
         eng->waiting_menu = 1;
         break;
     case 208: /* TITLE_A 读档画面（硬编码系统画面，先出主图+点按退出） */
-        if (load_image(eng, &eng->bg, (const uint8_t *)"SYSG101", 7,
+        eng->menu_visible = 0;
+        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_TITLE_A, 7,
                        eng->bg_name)) {
             eng->has_bg = 1;
             eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
@@ -569,7 +584,8 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->waiting_title = 1;
         break;
     case 210: /* TITLE_B 设置画面（同上，SYSG300） */
-        if (load_image(eng, &eng->bg, (const uint8_t *)"SYSG300", 7,
+        eng->menu_visible = 0;
+        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_TITLE_B, 7,
                        eng->bg_name)) {
             eng->has_bg = 1;
             eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
@@ -578,15 +594,16 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         break;
     case 212: { /* BOOK_SEL: V[52]=0 六书，!=0 一书；结果写 V[51] */
         int32_t mode = 0;
+        eng->menu_visible = 0;
         ogs2_vm_get_var(eng->vm, 4, 52, &mode);
         eng->book_chips = mode == 0 ? 6 : 1;
-        if (load_image(eng, &eng->bg, (const uint8_t *)"SYSG610", 7,
+        if (load_image(eng, &eng->bg, (const uint8_t *)SYSG_BOOK_BG, 7,
                        eng->bg_name)) {
             eng->has_bg = 1;
             eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
         }
         if (load_image(eng, &eng->menu_atlas,
-                       (const uint8_t *)"SYSG600", 7, NULL))
+                       (const uint8_t *)SYSG_BOOK_ATLAS, 7, NULL))
             eng->has_menu_atlas = 1;
         eng->waiting_book = 1;
         break;
@@ -636,6 +653,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         if (ogs2_audio_playing(eng->audio, OGS2_AUDIO_SE))
             return;
         eng->waiting_se = 0;
+    eng->waiting_menu = eng->menu_visible = 0;
+    eng->waiting_book = eng->waiting_title = 0;
     }
     if (eng->wait_ms > 0) { /* WAIT_ALT 相对时长 */
         eng->wait_ms -= (int32_t)dt_ms;
@@ -735,18 +754,22 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 if (!eng || eng->done)
 return;
 eng->frame_dirty = 1;
-if (eng->effect_type >= 0) { /* 点按跳过转场到终态 */
+if (eng->effect_type >= 0 && !eng->waiting_menu) { /* 点按跳过转场 */
 eng->effect_type = -1;
 eng->effect_progress = 0;
 return;
 }
 if (eng->waiting_menu) {
+eng->effect_type = -1; /* 菜单转场中点选直接生效，不被跳过吞掉 */
+eng->effect_progress = 0;
 int i;
 for (i = 0; i < eng->chip_count; i++) {
 chip *c = &eng->chips[i];
 if (x >= c->x && x < c->x + c->w &&
 y >= c->y && y < c->y + c->h) {
 eng->waiting_menu = 0;
+eng->menu_visible = 0; /* 点选后菜单消失（原版跳标签后画面重绘） */
+eng->hover_chip = -1;
 ogs2_vm_jump_label(eng->vm, (const uint8_t *)c->label,
 strlen(c->label));
 return;
@@ -873,7 +896,7 @@ s->img.width, s->img.height, 1);
 if (eng->has_overlay)
 ogs2_fb_blit_alpha(&eng->fb, &eng->overlay,
 eng->overlay_x, eng->overlay_y, 255);
-if (eng->has_menu_atlas && (eng->waiting_menu || eng->chip_count > 0)) {
+if (eng->has_menu_atlas && eng->menu_visible) {
 for (i = 0; i < eng->chip_count; i++) {
 chip *c = &eng->chips[i];
 int state = (i == eng->hover_chip && c->states > 1)? 1: 0;
@@ -896,7 +919,7 @@ int drew_win = 0;
 if (eng->win_state == 0) {
 ogs2_pak_entry entry;
 eng->win_state = 2;
-if (find_entry(eng, OGS2_PAK_GRP, "SYSG001", &entry) == OGS2_OK &&
+if (find_entry(eng, OGS2_PAK_GRP, SYSG_WIN_FRAME, &entry) == OGS2_OK &&
 ogs2_grp_decode(entry.data, entry.size, &eng->win_img) == OGS2_OK)
 eng->win_state = 1;
 }
@@ -924,7 +947,8 @@ if (eng->box.visible && eng->box.text) {
 int x0 = (eng->bg_name[0] == 'E' && eng->bg_name[1] == 'V') ||
 (eng->bg_name[0] == 'e' && eng->bg_name[1] == 'v')
 ? TEXT_X_EV: TEXT_X;
-uint16_t color = ogs2_rgb565(240, 230, 230);
+uint32_t argb = ogs2_engine_msg_color(eng);
+uint16_t color = ogs2_rgb565((argb >> 16) & 255, (argb >> 8) & 255, argb & 255);
 int lines = 0;
 if (eng->box.name) { /* 名字行瞬显：【名字】 */
 uint8_t buf[128];
@@ -1057,6 +1081,30 @@ return eng->status;
 int ogs2_engine_menu_active(const ogs2_engine *eng)
 {
     return eng->waiting_menu;
+}
+
+int ogs2_engine_menu_visible(const ogs2_engine *eng)
+{
+    return eng ? eng->menu_visible : 0;
+}
+
+/* 原版 MSG 颜色（exe 0x4132e1 起 strstr 【俺】）：含【俺】整条青
+   0xFF80F0F0，否则暖白 0xFFF0E6E6；名字与正文同色。 */
+uint32_t ogs2_engine_msg_color(const ogs2_engine *eng)
+{
+    static const uint8_t ore[][3] = {
+        {0x89, 0xB4, 0}, {0xCE, 0xD2, 0}, {0xE4, 0xBF, 0xA8}
+    };
+    size_t i;
+    if (eng && eng->box.name) {
+        for (i = 0; i < 3; i++) {
+            size_t n = ore[i][2] ? 3 : 2;
+            if (eng->box.name_len == n &&
+                memcmp(eng->box.name, ore[i], n) == 0)
+                return 0xFF80F0F0u;
+        }
+    }
+    return 0xFFF0E6E6u;
 }
 
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng)

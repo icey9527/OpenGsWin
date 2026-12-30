@@ -159,18 +159,8 @@ void ogs2_text_draw_glyph(ogs2_fb *fb, const ogs2_atlas *atlas, uint32_t key,
     if (!fb || !fb->px || cell_w <= 0 || cell_h <= 0)
         return;
     glyph = atlas_glyph(atlas, key);
-    if (!glyph) {
-        /* 占位方块：边框 */
-        for (i = 0; i < cell_w; i++) {
-            blend_px(fb, x + i, y, color, 160);
-            blend_px(fb, x + i, y + cell_h - 1, color, 160);
-        }
-        for (j = 0; j < cell_h; j++) {
-            blend_px(fb, x, y + j, color, 160);
-            blend_px(fb, x + cell_w - 1, y + j, color, 160);
-        }
-        return;
-    }
+    if (!glyph)
+        return; /* 缺字不画占位框（壳层原生文字叠加时避免双写格子） */
     for (j = 0; j < cell_h; j++) {
         int sy = j * atlas->glyph_h / cell_h;
         for (i = 0; i < cell_w; i++) {
