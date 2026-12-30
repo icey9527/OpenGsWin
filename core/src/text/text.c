@@ -231,7 +231,25 @@ void ogs2_textbox_set(ogs2_textbox *box, const uint8_t *text, size_t len,
     ogs2_msg_parse_name(enc, text, len, &box->name, &box->name_len,
                         &box->text, &box->text_len);
     box->enc = enc;
-    box->total_chars = ogs2_text_count(enc, box->text, box->text_len);
+    /* total/shown 只计显示字符：#F/#B/#N 控制码不占逐字进度，
+       壳层剥掉控制码后按 shown 截取才对齐。 */
+    {
+        size_t pos = 0, count = 0;
+        while (pos < box->text_len) {
+            size_t adv = 1;
+            uint32_t key = ogs2_text_decode_next(enc, box->text + pos,
+                                                 box->text_len - pos, &adv);
+            pos += adv ? adv : 1;
+            if (key == '#' && pos < box->text_len &&
+                (box->text[pos] == 'F' || box->text[pos] == 'B' ||
+                 box->text[pos] == 'N')) {
+                pos++;
+                continue;
+            }
+            count++;
+        }
+        box->total_chars = count;
+    }
     box->shown_chars = 0;
     box->elapsed_ms = 0;
     box->visible = 1;

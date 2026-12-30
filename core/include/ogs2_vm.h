@@ -35,6 +35,10 @@ typedef struct ogs2_vm_event {
        整数参数按序进 args（字符串参数位置填 0）。 */
     int32_t args[16];
     uint32_t arg_count;
+    /* 参数存在位图：脚本省略的参数（节点数 -1）对应位为 0，args 填 0。
+       宿主必须用它区分「省略」与「显式 0」——如 CHARA visible 省略
+       表示默认显示，读成 0 会让立绘全消失（真机 bug 根因）。 */
+    uint32_t arg_present;
 } ogs2_vm_event;
 
 /* 宿主按名加载脚本（名字无扩展名，精确匹配）。返回的 scw 由宿主持有，

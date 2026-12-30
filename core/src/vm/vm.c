@@ -766,6 +766,7 @@ static ogs2_vm_status vm_event(ogs2_vm_event *ev, uint32_t opcode,
         ev->aux_len = aux_len;
         memset(ev->args, 0, sizeof(ev->args));
         ev->arg_count = 0;
+        ev->arg_present = 0;
     }
     return OGS2_VM_EVENT;
 }
@@ -799,9 +800,10 @@ static ogs2_vm_status vm_stub(ogs2_vm *vm, ogs2_vm_event *ev,
         for (i = 0; i < argc && ev->arg_count < 16; i++) {
             ogs2_node node;
             if (counts[i] == 0) {
-                ev->arg_count++;
+                ev->arg_count++; /* 省略：arg_present 对应位保持 0 */
                 continue;
             }
+            ev->arg_present |= 1u << i;
             node_at(args[i], 0, &node);
             if (node.kind == 2 || node.kind == 16 || node.kind == 32) {
                 /* kind2 字面量与 kind32 按名引用（MENU_BTN 标签）：

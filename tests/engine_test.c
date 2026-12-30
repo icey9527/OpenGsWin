@@ -70,9 +70,576 @@ static void test_text(void)
     ogs2_fb_free(&fb);
 }
 
+/* ---------- 合成图层端到端：BG/CHARA/SPRITE/BG_FADE 叠加像素断言 ----------
+   回归真机 bug：CHARA visible 参数脚本恒省略，旧代码读成 0 立绘全消失。 */
+typedef struct tbuf { uint8_t *d; size_t len, cap; } tbuf;
+static void tb(tbuf *b, const void *p, size_t n)
+{
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2 + 64;
+        b->d = (uint8_t *)realloc(b->d, b->cap);
+    }
+    if (n) memcpy(b->d + b->len, p, n);
+    b->len += n;
+}
+static void tb32(tbuf *b, uint32_t v)
+{
+    uint8_t p[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16),
+                    (uint8_t)(v >> 24)};
+    tb(b, p, 4);
+}
+static void tb_node(tbuf *b, int kind, int32_t value)
+{
+    int i;
+    uint8_t h[4] = {(uint8_t)kind, (uint8_t)(kind >> 8),
+                    (uint8_t)kind, (uint8_t)(kind >> 8)};
+    tb(b, h, 4);
+    tb32(b, (uint32_t)value);
+    tb32(b, 0x1D);
+    for (i = 0; i < 5; i++) tb32(b, 0);
+}
+static void tb_arg_str(tbuf *b, int str_idx) { tb32(b, 1); tb_node(b, 2, str_idx); }
+static void tb_arg_int(tbuf *b, int32_t v) { tb32(b, 1); tb_node(b, 1, v); }
+static void tb_arg_omit(tbuf *b) { tb32(b, 0xFFFFFFFFu); }
+
+/* instrs: opcode + body 数组；strings 字符串表。返回 malloc 的 SCW 字节。 */
+static uint8_t *make_scw(const uint32_t *ops, tbuf *bodies, int count,
+                         const char **strings, int nstr, size_t *out_len)
+{
+    tbuf raw = {0, 0, 0};
+    uint32_t offs[32];
+    size_t code_off, strings_off;
+    uint32_t str_offs[32], str_lens[32];
+    int i;
+    uint8_t *file;
+    for (i = 0; i < count + nstr; i++) { tb32(&raw,0); tb32(&raw,0); tb32(&raw,0); tb32(&raw,0); }
+    code_off = raw.len;
+    for (i = 0; i < count; i++) {
+        offs[i] = (uint32_t)(raw.len - code_off);
+        tb32(&raw, ops[i]);
+        tb32(&raw, 24 + (uint32_t)bodies[i].len);
+        tb32(&raw, 0); tb32(&raw, (uint32_t)i); tb32(&raw, 0); tb32(&raw, 0);
+        tb(&raw, bodies[i].d, bodies[i].len);
+    }
+    strings_off = raw.len;
+    for (i = 0; i < nstr; i++) {
+        size_t l = strlen(strings[i]) + 1;
+        str_offs[i] = (uint32_t)(raw.len - strings_off);
+        str_lens[i] = (uint32_t)l;
+        tb(&raw, strings[i], l);
+    }
+    for (i = 0; i < count; i++) memcpy(raw.d + i * 16, &offs[i], 4);
+    for (i = 0; i < nstr; i++) {
+        memcpy(raw.d + (count + i) * 16, &str_offs[i], 4);
+        memcpy(raw.d + (count + i) * 16 + 8, &str_lens[i], 4);
+    }
+    file = (uint8_t *)calloc(1, 0xC8 + raw.len);
+    memcpy(file, "SCW for GswSys", 14);
+    {
+        uint32_t v;
+        v = 0x03000003; memcpy(file + 0x10, &v, 4);
+        v = 0; memcpy(file + 0x14, &v, 4);
+        v = (uint32_t)raw.len; memcpy(file + 0x18, &v, 4);
+        memcpy(file + 0x1C, &v, 4);
+        v = 1; memcpy(file + 0x24, &v, 4);
+        v = (uint32_t)count; memcpy(file + 0x28, &v, 4);
+        v = (uint32_t)nstr; memcpy(file + 0x2C, &v, 4);
+        v = (uint32_t)(strings_off - code_off); memcpy(file + 0x34, &v, 4);
+        v = (uint32_t)(raw.len - strings_off); memcpy(file + 0x38, &v, 4);
+    }
+    memcpy(file + 0xC8, raw.d, raw.len);
+    free(raw.d);
+    *out_len = 0xC8 + raw.len;
+    return file;
+}
+
+/* 纯色 GRP（未压缩载荷）。bpp 8 用调色板索引 1；alpha 仅 32bpp 用。 */
+static uint8_t *make_grp_solid(int w, int h, int bpp,
+                               uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                               size_t *out_len)
+{
+    size_t pixels = (size_t)w * h, raw_len, i;
+    uint8_t *file, *raw;
+    raw_len = bpp == 8 ? 1024 + pixels : pixels * (bpp / 8);
+    file = (uint8_t *)calloc(1, 40 + raw_len);
+    raw = file + 40;
+    {
+        uint32_t v;
+        v = 0; memcpy(file, &v, 4);
+        v = (uint32_t)raw_len; memcpy(file + 4, &v, 4);
+        v = 0x0F53FFFFu; memcpy(file + 8, &v, 4);
+        v = 1; memcpy(file + 12, &v, 4);
+        v = (uint32_t)w; memcpy(file + 16, &v, 4);
+        v = (uint32_t)h; memcpy(file + 20, &v, 4);
+        v = (uint32_t)bpp; memcpy(file + 24, &v, 4);
+    }
+    if (bpp == 8) {
+        raw[4] = b; raw[5] = g; raw[6] = r; raw[7] = a;
+        memset(raw + 1024, 1, pixels);
+    } else if (bpp == 24) {
+        for (i = 0; i < pixels; i++) {
+            raw[i*3] = b; raw[i*3+1] = g; raw[i*3+2] = r;
+        }
+    } else {
+        for (i = 0; i < pixels; i++) {
+            raw[i*4] = b; raw[i*4+1] = g; raw[i*4+2] = r; raw[i*4+3] = a;
+        }
+    }
+    *out_len = 40 + raw_len;
+    return file;
+}
+
+/* OGS2 PACK 1.0 store 格式打包（测试用，引擎双格式兼容）。 */
+typedef struct pak_entry_in { const char *name; const uint8_t *data; size_t len; } pak_entry_in;
+static uint8_t *make_pak(const pak_entry_in *entries, int count, size_t *out_len)
+{
+    size_t data_off = 0x1C + (size_t)count * 0x30, total = data_off, rel = 0;
+    uint8_t *file;
+    int i;
+    for (i = 0; i < count; i++) total += entries[i].len;
+    file = (uint8_t *)calloc(1, total);
+    memcpy(file, "OGS2 PACK 1.0", 13);
+    {
+        uint32_t v = (uint32_t)count; memcpy(file + 0x14, &v, 4);
+        v = (uint32_t)data_off; memcpy(file + 0x18, &v, 4);
+    }
+    for (i = 0; i < count; i++) {
+        uint8_t *e = file + 0x1C + (size_t)i * 0x30;
+        uint32_t v;
+        memcpy(e, entries[i].name, strlen(entries[i].name));
+        v = (uint32_t)rel; memcpy(e + 0x20, &v, 4);
+        v = (uint32_t)entries[i].len; memcpy(e + 0x24, &v, 4);
+        memcpy(e + 0x28, &v, 4);
+        v = 0; memcpy(e + 0x2C, &v, 4);
+        memcpy(file + data_off + rel, entries[i].data, entries[i].len);
+        rel += entries[i].len;
+    }
+    *out_len = total;
+    return file;
+}
+
+static uint16_t px_at(const ogs2_fb *fb, int x, int y)
+{
+    return fb->px[y * OGS2_LOGICAL_W + x];
+}
+
+static uint8_t *test_save_data;
+static size_t test_save_len;
+static int test_save_info(void *user, int slot, ogs2_save_info *info)
+{
+    (void)user;
+    memset(info, 0, sizeof(*info));
+    info->chapter = -1;
+    if (slot == 0) {
+        info->exists = 1;
+        info->chapter = 0;
+        info->year = 2026; info->month = 12; info->day = 30;
+        info->hour = 9; info->minute = 51;
+    }
+    return 1;
+}
+static int test_save_load(void *user, int slot,
+                          const uint8_t **data, size_t *size)
+{
+    (void)user;
+    if (slot != 0 || !test_save_data)
+        return 0;
+    *data = test_save_data;
+    *size = test_save_len;
+    return 1;
+}
+
+static void test_layers(void)
+{
+    /* 脚本 T1: BG 蓝 + CHARA 红(visible 省略) + END */
+    const char *strs[] = {"BGIMG", "FACE32", "FACE8", "FACEA0", "FACEA128",
+                          "OVER", "SPR", "NOPE", "BG2", "MASKIMG",
+                          "ATLAS", "LABEL", "DESC",
+                          "#F\x81\x79\x89\xb4\x81\x7a#F\nAB#BCD"};
+    uint32_t ops[16];
+    tbuf bodies[16];
+    int n = 0, i;
+    uint8_t *scw1, *scw2, *scw3, *scw4, *scw5, *scw6, *scw7, *scw8;
+    uint8_t *scw9, *scw10, *scw11, *scw12;
+    size_t l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12;
+    uint8_t *bg, *f32, *f8, *fa0, *fa128, *over, *spr;
+    uint8_t *bg2, *maskimg, *atlasimg, *stripimg;
+    size_t lbg, lf32, lf8, lfa0, lfa128, lover, lspr;
+    size_t lbg2, lmask, latlas, lstrip;
+    uint8_t *pak;
+    size_t lpak;
+    pak_entry_in entries[29];
+
+    memset(bodies, 0, sizeof(bodies));
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw1 = make_scw(ops, bodies, n, strs, 14, &l1);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T2: BG + CHARA 8bpp + WIN_HIDE */
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 2); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 132; n++;
+    ops[n] = 2; n++;
+    scw2 = make_scw(ops, bodies, n, strs, 14, &l2);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T3: BG + CHARA alpha 全零(不透明) + SPRITE 绿 + BG_FADE 黄覆盖 */
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 3); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 119; tb_arg_int(&bodies[n], 0); tb_arg_str(&bodies[n], 6);
+    tb_arg_int(&bodies[n], 300); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 3); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 128; tb_arg_str(&bodies[n], 5); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 25);
+    tb_arg_int(&bodies[n], 20); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 128; tb_arg_str(&bodies[n], 5); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 25);
+    tb_arg_int(&bodies[n], 20); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw3 = make_scw(ops, bodies, n, strs, 14, &l3);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T4: T3 后 EFFECT2 清覆盖；T5: CHARA 缺图 + visible 显式 0 */
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 128; tb_arg_str(&bodies[n], 5); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 25);
+    tb_arg_int(&bodies[n], 20); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 129; tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    scw4 = make_scw(ops, bodies, n, strs, 14, &l4);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 7); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw5 = make_scw(ops, bodies, n, strs, 14, &l5);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T6: BG 清 slot2/3，不清脸图 */
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 119; tb_arg_int(&bodies[n], 2); tb_arg_str(&bodies[n], 6);
+    tb_arg_int(&bodies[n], 300); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 2); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 2); tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 128; tb_arg_str(&bodies[n], 5); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 25);
+    tb_arg_int(&bodies[n], 20); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 118; tb_arg_str(&bodies[n], 8);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw6 = make_scw(ops, bodies, n, strs, 14, &l6);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T7: 白掩膜 EFFECT21 初期不过渡（蓝保留） */
+    n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 120; tb_arg_str(&bodies[n], 9); n++;
+    ops[n] = 89; n++; /* PAUSE */
+    ops[n] = 118; tb_arg_str(&bodies[n], 8);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 126; tb_arg_int(&bodies[n], 21); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw7 = make_scw(ops, bodies, n, strs, 14, &l7);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T8 TITLE_B / T9 BOOK_SEL / T10 TITLE_A */
+    n = 0; ops[n] = 210; n++; ops[n] = 2; n++;
+    scw8 = make_scw(ops, bodies, n, strs, 14, &l8);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; ops[n] = 212; n++; ops[n] = 2; n++;
+    scw9 = make_scw(ops, bodies, n, strs, 14, &l9);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; ops[n] = 208; n++; ops[n] = 2; n++;
+    scw10 = make_scw(ops, bodies, n, strs, 14, &l10);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T11 菜单悬停说明文 */
+    n = 0;
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x1001); n++;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 175; tb_arg_str(&bodies[n], 10); n++;
+    ops[n] = 177; tb_arg_int(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 11); tb_arg_str(&bodies[n], 12); n++;
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw11 = make_scw(ops, bodies, n, strs, 14, &l11);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* T12 MSG #B 第二流 + 【俺】颜色 */
+    n = 0;
+    ops[n] = 103; tb32(&bodies[n], 13); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw12 = make_scw(ops, bodies, n, strs, 14, &l12);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);       /* 蓝 */
+    f32 = make_grp_solid(100, 200, 32, 255, 0, 0, 255, &lf32);     /* 红 */
+    f8 = make_grp_solid(100, 200, 8, 255, 0, 0, 255, &lf8);        /* 红 */
+    fa0 = make_grp_solid(100, 200, 32, 255, 0, 0, 0, &lfa0);       /* 红 a0 */
+    fa128 = make_grp_solid(100, 200, 32, 255, 0, 0, 128, &lfa128);
+    over = make_grp_solid(200, 200, 32, 255, 255, 0, 255, &lover); /* 黄 */
+    spr = make_grp_solid(50, 50, 32, 0, 255, 0, 255, &lspr);       /* 绿 */
+    bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);     /* 绿BG */
+    maskimg = make_grp_solid(800, 600, 8, 255, 255, 255, 255, &lmask);
+    atlasimg = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    stripimg = make_grp_solid(232, 364, 32, 0, 255, 255, 255, &lstrip);
+    entries[0] = (pak_entry_in){"T1", scw1, l1};
+    entries[1] = (pak_entry_in){"T2", scw2, l2};
+    entries[2] = (pak_entry_in){"T3", scw3, l3};
+    entries[3] = (pak_entry_in){"T4", scw4, l4};
+    entries[4] = (pak_entry_in){"T5", scw5, l5};
+    entries[5] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[6] = (pak_entry_in){"FACE32", f32, lf32};
+    entries[7] = (pak_entry_in){"FACE8", f8, lf8};
+    entries[8] = (pak_entry_in){"FACEA0", fa0, lfa0};
+    entries[9] = (pak_entry_in){"FACEA128", fa128, lfa128};
+    entries[10] = (pak_entry_in){"OVER", over, lover};
+    entries[11] = (pak_entry_in){"SPR", spr, lspr};
+    entries[12] = (pak_entry_in){"T6", scw6, l6};
+    entries[13] = (pak_entry_in){"T7", scw7, l7};
+    entries[14] = (pak_entry_in){"T8", scw8, l8};
+    entries[15] = (pak_entry_in){"T9", scw9, l9};
+    entries[16] = (pak_entry_in){"T10", scw10, l10};
+    entries[17] = (pak_entry_in){"T11", scw11, l11};
+    entries[18] = (pak_entry_in){"T12", scw12, l12};
+    entries[19] = (pak_entry_in){"BG2", bg2, lbg2};
+    entries[20] = (pak_entry_in){"MASKIMG", maskimg, lmask};
+    entries[21] = (pak_entry_in){"ATLAS", atlasimg, latlas};
+    entries[22] = (pak_entry_in){"SYSG101", bg, lbg};
+    entries[23] = (pak_entry_in){"SYSG102", atlasimg, latlas};
+    entries[24] = (pak_entry_in){"SYSG103", stripimg, lstrip};
+    entries[25] = (pak_entry_in){"SYSG300", bg, lbg};
+    entries[26] = (pak_entry_in){"SYSG301", atlasimg, latlas};
+    entries[27] = (pak_entry_in){"SYSG610", bg, lbg};
+    entries[28] = (pak_entry_in){"SYSG600", atlasimg, latlas};
+    pak = make_pak(entries, 29, &lpak);
+
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T1") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 700, 100) == ogs2_rgb565(0, 0, 255));   /* BG */
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(255, 0, 0));    /* 立绘左下 */
+        CHECK(px_at(fb, 50, 399) == ogs2_rgb565(0, 0, 255));    /* 立绘上方 */
+        CHECK(ogs2_engine_image_fail_count(e) == 0);
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T2") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(0, 0, 255)); /* WIN_HIDE 撤脸 */
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T3") == OGS2_OK);
+        { int k; for (k = 0; k < 200; k++) ogs2_engine_update(e, 20); } /* ANIM 阻塞跑满 */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(255, 0, 0)); /* alpha全零不透明 */
+        CHECK(px_at(fb, 310, 110) == ogs2_rgb565(0, 255, 0));   /* sprite 绿 */
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));   /* 覆盖层偏移 */
+        CHECK(px_at(fb, 700, 500) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T4") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(0, 0, 255)); /* EFFECT2 清覆盖 */
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T5") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(ogs2_engine_image_fail_count(e) == 1);          /* 缺图计数 */
+        CHECK(strcmp(ogs2_engine_image_fail_name(e), "NOPE") == 0);
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(0, 0, 255)); /* visible=0 隐藏 */
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T6") == OGS2_OK);
+        { int k; for (k = 0; k < 200; k++) ogs2_engine_update(e, 20); } /* ANIM 阻塞跑满 */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 310, 110) == ogs2_rgb565(0, 255, 0)); /* sprite2 已清，绿BG */
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(0, 255, 0));   /* 覆盖已清 */
+        CHECK(px_at(fb, 50, 500) == ogs2_rgb565(255, 0, 0));  /* 脸图保留 */
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T7") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_tap(e, 400, 300); /* PAUSE 推进 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255)); /* 白掩膜未过渡 */
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T8") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_title_active(e) == 2);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 540, 125) == ogs2_rgb565(255, 0, 255)); /* 滑块 */
+        ogs2_engine_tap(e, 346, 125); /* 轨道左端 */
+        CHECK(ogs2_engine_settings(e)->volume == 0);
+        ogs2_engine_tap(e, 680, 556); /* 返回 */
+        CHECK(ogs2_engine_title_active(e) == 0);
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T9") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_book_active(e));
+        ogs2_engine_hover(e, 400, 110);
+        CHECK(ogs2_engine_book_hover(e) == 0);
+        ogs2_engine_update(e, 2000);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 110) == ogs2_rgb565(255, 0, 255)); /* 书 */
+        CHECK(px_at(fb, 320, 285) == ogs2_rgb565(255, 0, 255)); /* 说明文条 */
+        ogs2_engine_tap(e, 400, 110);
+        CHECK(!ogs2_engine_book_active(e));
+        ogs2_engine_free(e);
+    }
+    {
+        /* 先造一份存档字节供 TITLE_A 确认读档 */
+        ogs2_engine *e0 = ogs2_engine_new();
+        size_t need = 0, written = 0;
+        CHECK(ogs2_engine_add_pak(e0, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e0, "T1") == OGS2_OK);
+        ogs2_engine_update(e0, 16);
+        CHECK(ogs2_engine_save(e0, NULL, 0, &need) == OGS2_OK);
+        test_save_data = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_save(e0, test_save_data, need, &written) == OGS2_OK);
+        test_save_len = written;
+        ogs2_engine_free(e0);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_save_cb(e, test_save_info, test_save_load, NULL);
+        CHECK(ogs2_engine_start_script(e, "T10") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_title_active(e) == 1);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 200, 200) == ogs2_rgb565(255, 0, 255)); /* 面板 */
+        CHECK(px_at(fb, 150, 165) == ogs2_rgb565(0, 255, 255)); /* 章节条 */
+        ogs2_engine_tap(e, 200, 165); /* 槽0 -> 确认框 */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 250, 200) == ogs2_rgb565(255, 0, 255)); /* 确认面板 */
+        ogs2_engine_tap(e, 346, 303); /* 确认读档 */
+        CHECK(ogs2_engine_title_active(e) == 0);
+        ogs2_engine_free(e);
+        free(test_save_data);
+        test_save_data = NULL;
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        const uint8_t *desc;
+        size_t desc_len = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T11") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_menu_active(e));
+        ogs2_engine_hover(e, 120, 110);
+        desc = ogs2_engine_menu_desc(e, &desc_len);
+        CHECK(desc != NULL && desc_len == 4);
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        size_t len2 = 0;
+        const uint8_t *t2;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "T12") == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed = 0;
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        CHECK(ogs2_engine_msg_color(e) == 0xFF80F0F0u);
+        t2 = ogs2_engine_msg_text2(e, &len2);
+        CHECK(t2 != NULL && len2 == 2 && t2[0] == 'C');
+        CHECK(ogs2_engine_msg_shown1(e) == 2);
+        CHECK(ogs2_engine_msg_shown2(e) == 2);
+        ogs2_engine_free(e);
+    }
+    free(scw1); free(scw2); free(scw3); free(scw4); free(scw5);
+    free(scw6); free(scw7); free(scw8); free(scw9); free(scw10);
+    free(scw11); free(scw12);
+    free(bg); free(f32); free(f8); free(fa0); free(fa128);
+    free(over); free(spr); free(bg2); free(maskimg);
+    free(atlasimg); free(stripimg); free(pak);
+}
+
 int main(int argc, char **argv)
 {
     test_text();
+    test_layers();
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "rb");
         long size;

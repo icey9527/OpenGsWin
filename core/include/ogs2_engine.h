@@ -51,6 +51,21 @@ void ogs2_engine_apply_volume(ogs2_engine *eng);
 ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                           size_t *out_size);
 ogs2_err ogs2_engine_load(ogs2_engine *eng, const uint8_t *buf, size_t size);
+/* TITLE_A 读档画面存档槽回调：slot 0..99（原版 5 页×20）。
+   info 填存在/章节/日期（chapter<0 表示未知，不画章节条）；
+   load 给出存档字节（回调返回后引擎不再引用，可释放）。 */
+typedef struct ogs2_save_info {
+    int exists;
+    int chapter;
+    int year, month, day, hour, minute;
+} ogs2_save_info;
+typedef int (*ogs2_engine_save_info_cb)(void *user, int slot,
+                                        ogs2_save_info *info);
+typedef int (*ogs2_engine_save_load_cb)(void *user, int slot,
+                                        const uint8_t **data, size_t *size);
+void ogs2_engine_set_save_cb(ogs2_engine *eng,
+                             ogs2_engine_save_info_cb info_cb,
+                             ogs2_engine_save_load_cb load_cb, void *user);
 void ogs2_engine_set_atlas(ogs2_engine *eng, const ogs2_atlas *atlas);
 ogs2_settings *ogs2_engine_settings(ogs2_engine *eng);
 /* 启动脚本（原版入口 TITLE 优先，其后 MAINLOOP/START/首个 SCR 条目）。 */
@@ -78,6 +93,12 @@ const uint8_t *ogs2_engine_msg_text(const ogs2_engine *eng, size_t *len);
 /* 说话人名（已剥 #F【】#F 头），无名字返回 NULL。 */
 const uint8_t *ogs2_engine_msg_name(const ogs2_engine *eng, size_t *len);
 size_t ogs2_engine_msg_shown(const ogs2_engine *eng);
+/* #B 第二文本流（y=508）：无 #B 时 text2 为 NULL。shown1/shown2 为
+   两流各自已显示字符数（控制码不计）。 */
+const uint8_t *ogs2_engine_msg_text2(const ogs2_engine *eng, size_t *len);
+size_t ogs2_engine_msg_shown1(const ogs2_engine *eng);
+size_t ogs2_engine_msg_shown2(const ogs2_engine *eng);
+uint32_t ogs2_engine_msg_color2(const ogs2_engine *eng);
 uint32_t ogs2_engine_choice_count(const ogs2_engine *eng);
 ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
                                  const uint8_t **ptr, size_t *len);
@@ -88,11 +109,32 @@ void ogs2_engine_choice_rect(const ogs2_engine *eng, uint32_t index,
 int ogs2_engine_menu_active(const ogs2_engine *eng);
 int ogs2_engine_menu_visible(const ogs2_engine *eng);
 uint32_t ogs2_engine_msg_color(const ogs2_engine *eng); /* 原版 MSG 颜色 ARGB */
+/* 原版文字几何（逻辑坐标）：文本 x（EV 背景 150/普通 210）、名字行 y、
+   正文字号/行高/每行全角数。壳层原生文字必须按此缩放，不得自定。 */
+int ogs2_engine_msg_text_x(const ogs2_engine *eng);
+#define OGS2_MSG_TEXT_Y 456
+#define OGS2_MSG_FONT_PX 24 /* 18pt @96dpi = 24px em（exe sub_42c310） */
+#define OGS2_MSG_LINE_H 26
+#define OGS2_MSG_COLS 21
+#define OGS2_MSG_STEP_FULL 24
+#define OGS2_MSG_STEP_HALF 12
+/* 菜单悬停（鼠标/方向键）：更新悬停 chip 并置脏；说明文为当前悬停
+   chip 的 MENU_BTN 说明（flags 0x1000 时原版显示），无则 NULL。 */
+void ogs2_engine_hover(ogs2_engine *eng, int x, int y);
+const uint8_t *ogs2_engine_menu_desc(const ogs2_engine *eng, size_t *len);
 uint32_t ogs2_engine_menu_chip_count(const ogs2_engine *eng);
 void ogs2_engine_menu_chip_rect(const ogs2_engine *eng, uint32_t index,
                                 int *x, int *y, int *w, int *h);
 int ogs2_engine_book_active(const ogs2_engine *eng);
+int ogs2_engine_book_hover(const ogs2_engine *eng);
+void ogs2_engine_book_rect(const ogs2_engine *eng, uint32_t index,
+                           int *x, int *y, int *w, int *h);
+/* TITLE_A=1 / TITLE_B=2 系统画面等待中，0 无。 */
+int ogs2_engine_title_active(const ogs2_engine *eng);
 int ogs2_engine_done(const ogs2_engine *eng);
+/* 图片加载失败计数与最近失败图名（失败不再静默，壳层可显示/记录）。 */
+uint32_t ogs2_engine_image_fail_count(const ogs2_engine *eng);
+const char *ogs2_engine_image_fail_name(const ogs2_engine *eng);
 const char *ogs2_engine_status(const ogs2_engine *eng);
 
 #ifdef __cplusplus

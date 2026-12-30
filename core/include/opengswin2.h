@@ -73,7 +73,19 @@ typedef struct ogs2_settings {
     ogs2_text_encoding encoding;
     int text_speed;       /* 0=瞬间显示，越大越慢（毫秒/字） */
     ogs2_scale_mode scale;
-    int volume;           /* 0..100 */
+    int volume;           /* 主音量 0..100（TITLE_B 滑杆0映射） */
+    /* TITLE_B 原版设置（exe 0x41a810）：分路滑杆 0..256、音频开关、
+       单选组 A/B、全屏与五字节开关。语义未确证的只保存/回显。 */
+    int bgm_volume;       /* 0..256，默认 216（config -40） */
+    int se_volume;        /* 0..256，默认 236（config -20） */
+    int voice_volume;     /* 0..256，默认 256（config 0） */
+    int bgm_enabled;
+    int se_enabled;
+    int voice_enabled;
+    int text_speed_level; /* 单选组A 1..3，默认2；推测文字速度 */
+    int auto_speed_level; /* 单选组B 0..3，默认2；推测自动速度 */
+    int fullscreen;
+    int switches[5];      /* config 字节16/12/5/6/11，默认全1 */
 } ogs2_settings;
 
 void ogs2_settings_default(ogs2_settings *settings);

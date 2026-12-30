@@ -305,6 +305,108 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
     }
 }
 
+void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
+                             int dx, int dy, int sx, int sy, int w, int h,
+                             int global_alpha)
+{
+    int xx, yy, cw, ch;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    cw = img->width - sx;
+    if (w > cw) w = cw;
+    if (w > fb->width - dx) w = fb->width - dx;
+    ch = img->height - sy;
+    if (h > ch) h = ch;
+    if (h > fb->height - dy) h = fb->height - dy;
+    if (w <= 0 || h <= 0)
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        const uint8_t *sa = img->alpha
+            ? img->alpha + (size_t)(sy + yy) * img->width + sx : NULL;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++) {
+            int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
+            if (a == 0)
+                continue;
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
+        }
+    }
+}
+
+void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
+                         uint16_t color, int alpha)
+{
+    size_t i, n;
+    if (!dst || !src || !dst->px || !src->px ||
+        dst->width != src->width || dst->height != src->height)
+        return;
+    if (alpha < 0)
+        alpha = 0;
+    if (alpha > 255)
+        alpha = 255;
+    n = (size_t)dst->width * (size_t)dst->height;
+    if (alpha == 0) {
+        if (dst->px != src->px)
+            memcpy(dst->px, src->px, n * 2);
+        return;
+    }
+    if (alpha == 255) {
+        ogs2_fb_clear(dst, color);
+        return;
+    }
+    for (i = 0; i < n; i++)
+        dst->px[i] = blend565(src->px[i], color, alpha);
+}
+
+void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
+                        const ogs2_image *mask, int progress, int softness)
+{
+    int x, y;
+    if (!dst || !a || !b || !dst->px || !a->px || !b->px ||
+        dst->width != a->width || dst->height != a->height ||
+        dst->width != b->width || dst->height != b->height)
+        return;
+    if (progress < 0)
+        progress = 0;
+    if (progress > 255)
+        progress = 255;
+    if (softness < 1)
+        softness = 1;
+    if (softness > 511)
+        softness = 511;
+    for (y = 0; y < dst->height; y++) {
+        for (x = 0; x < dst->width; x++) {
+            size_t i = (size_t)y * (size_t)dst->width + (size_t)x;
+            int m = 255, t;
+            if (mask && mask->px && x < mask->width && y < mask->height) {
+                uint16_t px = mask->px[(size_t)y * (size_t)mask->width + x];
+                int r = ((px >> 11) & 31) << 3;
+                int g = ((px >> 5) & 63) << 2;
+                int bl = (px & 31) << 3;
+                m = (r + g + bl) / 3;
+            }
+            /* 原版 430c50：m<p-1 全过渡，软边内线性，之后未过渡。 */
+            if (m < progress - 1)
+                t = 255;
+            else if (m >= progress - 1 + softness)
+                t = 0;
+            else
+                t = 255 - (m - (progress - 1)) * 255 / softness;
+            dst->px[i] = t == 0 ? a->px[i]
+                         : t == 255 ? b->px[i]
+                                    : blend565(a->px[i], b->px[i], t);
+        }
+    }
+}
+
 void ogs2_fb_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b, int t)
 {
     size_t i, n;

@@ -23,7 +23,21 @@ void ogs2_settings_default(ogs2_settings *settings)
     if (!settings)
         return;
     settings->encoding = OGS2_ENCODING_CP932;
-    settings->text_speed = 30;
+    settings->text_speed = 40; /* 原版速度档2：40ms/字 */
     settings->scale = OGS2_SCALE_FIT; /* 默认等比例铺满，整数倍为菜单选项 */
     settings->volume = 80;
+    settings->bgm_volume = 216;
+    settings->se_volume = 236;
+    settings->voice_volume = 256;
+    settings->bgm_enabled = 1;
+    settings->se_enabled = 1;
+    settings->voice_enabled = 1;
+    settings->text_speed_level = 2;
+    settings->auto_speed_level = 2;
+    settings->fullscreen = 1;
+    settings->switches[0] = 1;
+    settings->switches[1] = 1;
+    settings->switches[2] = 1;
+    settings->switches[3] = 1;
+    settings->switches[4] = 1;
 }

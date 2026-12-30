@@ -26,7 +26,10 @@
     AudioQueueRef _audioQueue;
     UIImageView *_imageView;
     UILabel *_msgLabel;
+    UILabel *_msg2Label;
     UILabel *_nameLabel;
+    UILabel *_descLabel;
+    NSData *_loadData;
     UILabel *_statusLabel;
     NSString *_flashMessage;    /* 存/读档等一次性提示，盖过状态行数秒 */
     CFTimeInterval _flashUntil;
@@ -48,6 +51,9 @@
 - (int)loadLooseFileKind:(ogs2_pak_kind)kind name:(const char *)name
                     data:(const uint8_t **)data size:(size_t *)size;
 - (NSString *)savePathForSlot:(int)slot;
+- (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info;
+- (int)saveLoadForSlot:(int)slot data:(const uint8_t **)data
+                  size:(size_t *)size;
 - (void)flashMessage:(NSString *)message;
 @end
 
@@ -74,6 +80,18 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
 {
     return [(GameViewController *)user loadLooseFileKind:kind name:name
                                                     data:data size:size];
+}
+
+static int save_info_cb(void *user, int slot, ogs2_save_info *info)
+{
+    return [(GameViewController *)user saveInfoForSlot:slot info:info];
+}
+
+static int save_load_cb(void *user, int slot,
+                        const uint8_t **data, size_t *size)
+{
+    return [(GameViewController *)user saveLoadForSlot:slot
+                                                  data:data size:size];
 }
 
 @implementation GameViewController
@@ -233,9 +251,59 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
         [NSString stringWithFormat:@"saves/slot%d.sav", slot + 1]];
 }
 
+/* TITLE_A 存档槽：100 槽与壳层小菜单前 4 槽共用同一批文件。
+   章节未知（自定存档未存章节），日期取文件修改时间。 */
+- (int)saveInfoForSlot:(int)slot info:(ogs2_save_info *)info
+{
+    NSString *path;
+    NSDictionary *attrs;
+    NSDate *date;
+    NSDateComponents *c;
+    if (!info || slot < 0 || slot >= 100)
+        return 0;
+    memset(info, 0, sizeof(*info));
+    info->chapter = -1;
+    path = [self savePathForSlot:slot];
+    attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path
+                                                             error:NULL];
+    if (!attrs)
+        return 1;
+    info->exists = 1;
+    date = [attrs fileModificationDate];
+    if (date) {
+        c = [[NSCalendar currentCalendar]
+            components:(NSYearCalendarUnit | NSMonthCalendarUnit |
+                        NSDayCalendarUnit | NSHourCalendarUnit |
+                        NSMinuteCalendarUnit)
+              fromDate:date];
+        info->year = (int)[c year];
+        info->month = (int)[c month];
+        info->day = (int)[c day];
+        info->hour = (int)[c hour];
+        info->minute = (int)[c minute];
+    }
+    return 1;
+}
+
+- (int)saveLoadForSlot:(int)slot data:(const uint8_t **)data
+                  size:(size_t *)size
+{
+    if (slot < 0 || slot >= 100 || !data || !size)
+        return 0;
+    [_loadData release];
+    _loadData = [[NSData dataWithContentsOfFile:
+        [self savePathForSlot:slot]] retain];
+    if (!_loadData || [_loadData length] == 0)
+        return 0;
+    *data = [_loadData bytes];
+    *size = [_loadData length];
+    return 1;
+}
+
 - (void)flashMessage:(NSString *)message
 {
     [_flashMessage release];
+    [_loadData release];
     _flashMessage = [message retain];
     _flashUntil = CACurrentMediaTime() + 2.5;
 }
@@ -268,6 +336,7 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     [self loadPaksFromDir:_bundleGameDir];
     [self loadPaksFromDir:[docs stringByAppendingPathComponent:@"game"]];
     ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
+    ogs2_engine_set_save_cb(_engine, save_info_cb, save_load_cb, self);
     if (_atlas.data)
         ogs2_engine_set_atlas(_engine, &_atlas);
     ogs2_engine_start(_engine);
@@ -282,8 +351,24 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     [_msgLabel setTextColor:[UIColor whiteColor]];
     [_msgLabel setBackgroundColor:[UIColor clearColor]];
     [_msgLabel setNumberOfLines:0];
+    [_msgLabel setLineBreakMode:NSLineBreakByCharWrapping];
     [_msgLabel setFont:[UIFont systemFontOfSize:20]];
     [[self view] addSubview:_msgLabel];
+
+    _msg2Label = [[UILabel alloc] initWithFrame:CGRectZero];
+    [_msg2Label setTextColor:[UIColor whiteColor]];
+    [_msg2Label setBackgroundColor:[UIColor clearColor]];
+    [_msg2Label setNumberOfLines:0];
+    [_msg2Label setLineBreakMode:NSLineBreakByCharWrapping];
+    [[self view] addSubview:_msg2Label];
+
+    _descLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    [_descLabel setTextColor:[UIColor colorWithRed:250/255.0
+                                             green:250/255.0
+                                              blue:250/255.0 alpha:1]];
+    [_descLabel setBackgroundColor:[UIColor clearColor]];
+    [_descLabel setNumberOfLines:1];
+    [[self view] addSubview:_descLabel];
 
     _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     [_nameLabel setTextColor:[UIColor colorWithRed:0.94 green:0.90 blue:0.90 alpha:1]]; /* present 时按原版 MSG 颜色刷新 */
@@ -371,6 +456,37 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     return s ? s : @"";
 }
 
+/* 剥 #F/#B/#N 控制码（核心 shown 只计显示字符，与此对齐） */
+- (NSString *)cleanText:(NSString *)text
+{
+    NSMutableString *m = [NSMutableString stringWithString:text];
+    [m replaceOccurrencesOfString:@"#F" withString:@""
+                          options:0 range:NSMakeRange(0, [m length])];
+    [m replaceOccurrencesOfString:@"#B" withString:@""
+                          options:0 range:NSMakeRange(0, [m length])];
+    [m replaceOccurrencesOfString:@"#N" withString:@""
+                          options:0 range:NSMakeRange(0, [m length])];
+    return m;
+}
+
+/* UILabel 行高锁原版 26*scale（默认行高约1.19em 会把坐标撑开） */
+- (void)setLabel:(UILabel *)label text:(NSString *)text
+        fontSize:(CGFloat)fontSize lineHeight:(CGFloat)lineHeight
+{
+    NSMutableParagraphStyle *style =
+        [[[NSMutableParagraphStyle alloc] init] autorelease];
+    NSDictionary *attrs;
+    [style setMinimumLineHeight:lineHeight];
+    [style setMaximumLineHeight:lineHeight];
+    [style setLineBreakMode:NSLineBreakByCharWrapping];
+    attrs = [NSDictionary dictionaryWithObjectsAndKeys:
+        [UIFont systemFontOfSize:fontSize], NSFontAttributeName,
+        style, NSParagraphStyleAttributeName, nil];
+    [label setAttributedText:
+        [[[NSAttributedString alloc] initWithString:text
+                                         attributes:attrs] autorelease]];
+}
+
 - (void)presentFrame
 {
     const ogs2_fb *fb = ogs2_engine_frame(_engine);
@@ -414,42 +530,105 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     if (ogs2_engine_msg_active(_engine)) {
         size_t len;
         const uint8_t *text = ogs2_engine_msg_text(_engine, &len);
-        NSString *full = [self decodeText:text length:len];
-        NSUInteger shown = (NSUInteger)ogs2_engine_msg_shown(_engine);
+        NSString *full = [self cleanText:[self decodeText:text length:len]];
+        NSUInteger shown = (NSUInteger)ogs2_engine_msg_shown1(_engine);
         if (shown > [full length])
             shown = [full length];
         size_t nameLen;
         const uint8_t *name = ogs2_engine_msg_name(_engine, &nameLen);
-        CGFloat textX = 210 * scale;
+        /* 原版几何：x=210(EV 150)、名字 y=456、正文 y=482、第二流
+           y=508、18pt=24px、行高26、每行21全角；只按 scale 缩放。 */
+        CGFloat textX = ogs2_engine_msg_text_x(_engine) * scale;
+        CGFloat fontPx = OGS2_MSG_FONT_PX * scale;
+        [_msgLabel setFont:[UIFont systemFontOfSize:fontPx]];
+        [_nameLabel setFont:[UIFont systemFontOfSize:fontPx]];
+        [_msgLabel setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
+        [_msgLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
+        [_nameLabel setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
+        [_nameLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         uint32_t argb = ogs2_engine_msg_color(_engine);
         UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0
                                             green:((argb >> 8) & 255) / 255.0
                                              blue:(argb & 255) / 255.0 alpha:1];
         [_msgLabel setTextColor:msgColor];
         [_nameLabel setTextColor:msgColor];
-        [_msgLabel setText:[full substringToIndex:shown]];
+        [self setLabel:_msgLabel text:[full substringToIndex:shown]
+              fontSize:fontPx lineHeight:OGS2_MSG_LINE_H * scale];
+        {
+            size_t len2;
+            const uint8_t *text2 = ogs2_engine_msg_text2(_engine, &len2);
+            if (text2) {
+                NSString *full2 = [self cleanText:
+                    [self decodeText:text2 length:len2]];
+                NSUInteger shown2 =
+                    (NSUInteger)ogs2_engine_msg_shown2(_engine);
+                uint32_t argb2 = ogs2_engine_msg_color2(_engine);
+                if (shown2 > [full2 length])
+                    shown2 = [full2 length];
+                [_msg2Label setTextColor:
+                    [UIColor colorWithRed:((argb2 >> 16) & 255) / 255.0
+                                    green:((argb2 >> 8) & 255) / 255.0
+                                     blue:(argb2 & 255) / 255.0 alpha:1]];
+                [_msg2Label setShadowColor:
+                    [UIColor colorWithWhite:0.12 alpha:1]];
+                [_msg2Label setShadowOffset:
+                    CGSizeMake(2 * scale, 2 * scale)];
+                [self setLabel:_msg2Label
+                          text:[full2 substringToIndex:shown2]
+                      fontSize:fontPx
+                    lineHeight:OGS2_MSG_LINE_H * scale];
+                [_msg2Label setFrame:CGRectMake(
+                    gr.origin.x + textX, gr.origin.y + 508 * scale,
+                    OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
+                    3 * OGS2_MSG_LINE_H * scale)];
+                [_msg2Label setHidden:NO];
+            } else {
+                [_msg2Label setHidden:YES];
+            }
+        }
         if (name) {
-            [_nameLabel setText:[NSString stringWithFormat:@"\u3010%@\u3011",
-                [self decodeText:name length:nameLen]]];
+            [self setLabel:_nameLabel
+                      text:[NSString stringWithFormat:@"\u3010%@\u3011",
+                            [self decodeText:name length:nameLen]]
+                  fontSize:fontPx lineHeight:OGS2_MSG_LINE_H * scale];
             [_nameLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                            gr.origin.y + 452 * scale,
-                                            400 * scale, 24 * scale)];
+                                            gr.origin.y + OGS2_MSG_TEXT_Y * scale,
+                                            OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
+                                            OGS2_MSG_LINE_H * scale)];
             [_nameLabel setHidden:NO];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                           gr.origin.y + 476 * scale,
-                                           gr.size.width - textX - 20 * scale,
-                                           100 * scale)];
+                                           gr.origin.y + (OGS2_MSG_TEXT_Y + OGS2_MSG_LINE_H) * scale,
+                                           OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
+                                           3 * OGS2_MSG_LINE_H * scale)];
         } else {
             [_nameLabel setHidden:YES];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                           gr.origin.y + 456 * scale,
-                                           gr.size.width - textX - 20 * scale,
-                                           120 * scale)];
+                                           gr.origin.y + OGS2_MSG_TEXT_Y * scale,
+                                           OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
+                                           4 * OGS2_MSG_LINE_H * scale)];
         }
         [_msgLabel setHidden:NO];
     } else {
         [_msgLabel setHidden:YES];
+        [_msg2Label setHidden:YES];
         [_nameLabel setHidden:YES];
+    }
+    /* MENU_BTN 悬停说明文（无字形图集时原生叠加；有图集核心已画） */
+    {
+        size_t descLen = 0;
+        const uint8_t *desc = ogs2_engine_menu_desc(_engine, &descLen);
+        if (desc && !_atlas.data) {
+            [_descLabel setFont:
+                [UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
+            [_descLabel setText:[self cleanText:
+                [self decodeText:desc length:descLen]]];
+            [_descLabel setFrame:CGRectMake(gr.origin.x + 235 * scale,
+                                            gr.origin.y + 500 * scale,
+                                            410 * scale, 40 * scale)];
+            [_descLabel setHidden:NO];
+        } else {
+            [_descLabel setHidden:YES];
+        }
     }
     [_statusLabel setFrame:CGRectInset(gr, 40, gr.size.height / 3)];
     if (_flashMessage && CACurrentMediaTime() < _flashUntil) {
@@ -636,9 +815,10 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
 - (void)menuSpeed
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
-    s->text_speed = s->text_speed == 0 ? 15 :
-                    s->text_speed == 15 ? 30 :
-                    s->text_speed == 30 ? 60 : 0;
+    s->text_speed = s->text_speed == 0 ? 20 :
+                    s->text_speed == 20 ? 40 :
+                    s->text_speed == 40 ? 60 : 0;
+    s->text_speed_level = s->text_speed / 20;
     [self refreshMenuTitles];
 }
 - (void)menuScale
@@ -752,6 +932,8 @@ static int loose_file_cb(void *user, ogs2_pak_kind kind, const char *name,
     [_choiceButtons release];
     [_imageView release];
     [_msgLabel release];
+    [_msg2Label release];
+    [_descLabel release];
     [_nameLabel release];
     [_statusLabel release];
     [_menuPanel release];

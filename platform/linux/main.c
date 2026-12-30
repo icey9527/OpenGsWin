@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <SDL.h>
@@ -40,6 +41,8 @@ typedef struct {
     uint32_t last_gen; /* 帧代次未变且无叠加变化时跳过复制/比较/贴屏 */
     int last_sel;
     int last_menu_open;
+    char save_dir[PATH_MAX];
+    uint8_t *load_buf;
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -98,6 +101,47 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+/* TITLE_A 存档槽回调：save_dir/slotN.sav，日期取 mtime，章节未知。 */
+static int save_info_cb(void *user, int slot, ogs2_save_info *info)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    struct stat st;
+    struct tm tmv;
+    if (!info || slot < 0 || slot >= 100)
+        return 0;
+    memset(info, 0, sizeof(*info));
+    info->chapter = -1;
+    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
+    if (stat(path, &st) != 0)
+        return 1;
+    info->exists = 1;
+    if (localtime_r(&st.st_mtime, &tmv)) {
+        info->year = tmv.tm_year + 1900;
+        info->month = tmv.tm_mon + 1;
+        info->day = tmv.tm_mday;
+        info->hour = tmv.tm_hour;
+        info->minute = tmv.tm_min;
+    }
+    return 1;
+}
+
+static int save_load_cb(void *user, int slot,
+                        const uint8_t **data, size_t *size)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    if (slot < 0 || slot >= 100 || !data || !size)
+        return 0;
+    snprintf(path, sizeof(path), "%s/slot%d.sav", sh->save_dir, slot + 1);
+    free(sh->load_buf);
+    sh->load_buf = read_file(path, size);
+    if (!sh->load_buf || *size == 0)
+        return 0;
+    *data = sh->load_buf;
+    return 1;
 }
 
 static void load_dir(shell *sh, const char *dir)
@@ -287,7 +331,18 @@ static int action_confirm(shell *sh)
     uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open)
         return menu_adjust(sh, 1);
-    if (mn > 0) {
+    if (ogs2_engine_book_active(sh->eng)) {
+        int x, y, w, h, sel = sh->choice_sel;
+        if (sel < 0 || sel >= 6)
+            sel = 0;
+        ogs2_engine_book_rect(sh->eng, (uint32_t)sel, &x, &y, &w, &h);
+        ogs2_engine_tap(sh->eng, x + w / 2, y + h / 2);
+        sh->choice_sel = 0;
+    } else if (ogs2_engine_title_active(sh->eng) == 1) {
+        ogs2_engine_tap(sh->eng, 200, 165); /* 槽0/确认框由核心处理 */
+    } else if (ogs2_engine_title_active(sh->eng) == 2) {
+        ogs2_engine_tap(sh->eng, 682, 556); /* 返回/确认 */
+    } else if (mn > 0) {
         int x, y, w, h;
         if (sh->choice_sel < 0 || sh->choice_sel >= (int)mn)
             sh->choice_sel = 0;
@@ -309,14 +364,47 @@ static int action_confirm(shell *sh)
     return 0;
 }
 
+/* 取消键：系统画面返回，其余退出（返回 1）。 */
+static int action_cancel(shell *sh)
+{
+    if (sh->menu_open) {
+        sh->menu_open = 0;
+        sh->force_draw = 1;
+        return 0;
+    }
+    if (ogs2_engine_title_active(sh->eng) == 1) {
+        ogs2_engine_tap(sh->eng, 660, 515);
+        sh->force_draw = 1;
+        return 0;
+    }
+    if (ogs2_engine_title_active(sh->eng) == 2) {
+        ogs2_engine_tap(sh->eng, 682, 556);
+        sh->force_draw = 1;
+        return 0;
+    }
+    return 1;
+}
+
 static void action_move(shell *sh, int dir)
 {
     uint32_t n = ogs2_engine_choice_count(sh->eng);
     uint32_t mn = ogs2_engine_menu_count(sh->eng);
     if (sh->menu_open) {
         sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+    } else if (ogs2_engine_book_active(sh->eng)) {
+        int x, y, w, h;
+        sh->choice_sel = (sh->choice_sel + dir + 6) % 6;
+        ogs2_engine_book_rect(sh->eng, (uint32_t)sh->choice_sel,
+                              &x, &y, &w, &h);
+        ogs2_engine_hover(sh->eng, x + w / 2, y + h / 2);
     } else if (mn > 0) {
         sh->choice_sel = (sh->choice_sel + dir + (int)mn) % (int)mn;
+        {
+            int x, y, w, h;
+            ogs2_engine_menu_rect(sh->eng, (uint32_t)sh->choice_sel,
+                                  &x, &y, &w, &h);
+            ogs2_engine_hover(sh->eng, x + w / 2, y + h / 2);
+        }
     } else if (n > 0) {
         sh->choice_sel = (sh->choice_sel + dir + (int)n) % (int)n;
     }
@@ -364,6 +452,8 @@ int main(int argc, char **argv)
         }
     }
     exe_dir(dir, sizeof(dir));
+    snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/saves", dir);
+    ogs2_engine_set_save_cb(sh.eng, save_info_cb, save_load_cb, &sh);
     snprintf(path, sizeof(path), "%s/game", dir);
     load_dir(&sh, path);
     if (game_dir_arg)
@@ -495,8 +585,7 @@ int main(int argc, char **argv)
                     if (action_confirm(&sh)) running = 0;
                     break;
                 case SDLK_ESCAPE: case SDLK_x:
-                    if (sh.menu_open) { sh.menu_open = 0; sh.force_draw = 1; }
-                    else running = 0;
+                    if (action_cancel(&sh)) running = 0;
                     break;
                 case SDLK_UP: action_move(&sh, -1); break;
                 case SDLK_DOWN: action_move(&sh, 1); break;
@@ -521,8 +610,7 @@ int main(int argc, char **argv)
                     if (action_confirm(&sh)) running = 0;
                     break;
                 case SDL_CONTROLLER_BUTTON_B:
-                    if (sh.menu_open) { sh.menu_open = 0; sh.force_draw = 1; }
-                    else running = 0;
+                    if (action_cancel(&sh)) running = 0;
                     break;
                 case SDL_CONTROLLER_BUTTON_DPAD_UP: action_move(&sh, -1); break;
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN: action_move(&sh, 1); break;
@@ -541,6 +629,13 @@ int main(int argc, char **argv)
             case SDL_CONTROLLERDEVICEADDED:
                 if (!pad)
                     pad = SDL_GameControllerOpen(ev.cdevice.which);
+                break;
+            case SDL_MOUSEMOTION:
+                if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
+                    int lx = (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    ogs2_engine_hover(sh.eng, lx, ly); /* 菜单悬停态/说明文 */
+                }
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_FINGERDOWN: {
@@ -650,6 +745,7 @@ int main(int argc, char **argv)
     SDL_Quit();
     free(sh.fb_copy);
     free(sh.fb_prev);
+    free(sh.load_buf);
     ogs2_engine_free(sh.eng);
     for (i = 0; i < sh.pak_count; i++)
         free(sh.paks[i].data);

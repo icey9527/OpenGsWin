@@ -55,6 +55,17 @@ void ogs2_fb_blit_alpha(ogs2_fb *fb, const ogs2_image *img, int x, int y,
 void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
                        int dx, int dy, int sx, int sy, int w, int h,
                        int alpha);
+/* 源矩形贴图并乘全局 alpha 0..255（BOOK_SEL 悬停交叉淡化、ANIM）。 */
+void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
+                             int dx, int dy, int sx, int sy, int w, int h,
+                             int global_alpha);
+/* dst = src 按 alpha 0..255 与纯色混合（淡入/淡出/压暗）。 */
+void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
+                         uint16_t color, int alpha);
+/* EFFECT 20/21 掩膜交叉：掩膜越暗越先过渡，softness 软边宽（原版默认64）。
+   progress 0..255；掩膜尺寸不足处按 255（最后过渡）处理。 */
+void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
+                        const ogs2_image *mask, int progress, int softness);
 
 /* 两帧插值：dst = a*(255-t)/255 + b*t/255，t 0..255。
    三者尺寸必须一致，否则不做任何事。dst 可与 a 或 b 相同。 */
