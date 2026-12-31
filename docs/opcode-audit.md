@@ -23,7 +23,7 @@
 |96|SET|左 V/G，assign_op 0x2f/0x3e-0x46|kind16 拒绝，算术回绕|
 |103/104|MSG|正文索引+语音索引；逐字/skip/auto/语音|skip2 不阻塞不播，skip1 瞬显，auto 定时表，推进停语音|
 |118|BG|name,dstX,dstY,srcX,srcY；成功后清 slot2/3|成功后清层+thumbs|
-|119|SPRITE|slot,name,dstX,dstY,srcX,srcY；只加载不绘制，槽别名 0/1/3/5|别名替换对应层不改槽名，ANIM 显示|
+|119|SPRITE|slot,name,dstX,dstY,srcX,srcY；只加载不绘制|只写 surface 不登记槽名不动可见层，ANIM 显示；空槽判断看槽名|
 |120|MASK|name slot5 掩膜不绘制|一致，121 同|
 |126|EFFECT|type,flag,opt2 软边,opt3 速度档（2/3 才生效）；瞬时 type 集不阻塞|逐类型量程/步长/终态停黑白压暗已对伪C（含 44/45）；速度表基值与 opt3 倍率未确证|
 |128|BG_FADE|name,type=0,flag,x,y,mode；mode0 空槽非 BLACK 两段 type84(idx2)+脚本 type|两段 pending（哨兵 -1，type0 合法第二段），终态 alpha255；mode!=0 近似单段未确证|

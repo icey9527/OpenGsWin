@@ -60,7 +60,9 @@
 
 - 原版双缓冲即时绘制（renderer [0x46f458]：+0x1BC 显示、+0x240 场景、
   +0x2C4 快照）；移植保留式合成按等价顺序：BG→SPRITE→覆盖→菜单→
-  书本/系统画面→窗口框→脸图→文本→光标→选择肢→转场混合。
+  书本/系统画面/鉴赏→转场混合（活动特效与终态保留同层）→窗口框→
+  脸图→文本→光标→选择肢。原版每帧特效后 flag=1 重绘窗口/脸/文字
+  （FUN_004041a0→FUN_00411350），活动特效不混窗口文字。
 - 图层槽 6 个（this+0x178+slot*0xCC）：0=BG、1=CHARA 脸图、2=KASA/ITEM、
   3=BG_FADE 覆盖、4=第二脸图、5=MASK 掩膜源（不绘制）；
   surface 数组 12 个。
@@ -73,6 +75,9 @@
   矩形独立，**只加载不绘制**；ANIM(244) update sub_40be70 才画
   （type2 清黑后画 slot1..、type3 含 slot0、type5 BG+上层、type10 slot0）。
   slot 实测 0..7。旧实现加载即画且 src=bg_src+dst，双重错误。
+  surface/槽名/可见层三分离：SPRITE 直写 surface 不登记名不绘制，
+  别名槽 0/1/3 不动 BG/脸图/覆盖可见层（slot5 掩膜 surface 生效）；
+  空槽判断看槽名（BG_FADE/EFFECT2/WIN_HIDE/CHARA 同名），不看 surface。
 - ANIM(244) handler sub_407770/update sub_40be70：省略参=0，阻塞动画
   点按不可跳。type1 p2=2/4 BG alpha 淡出/入 64 帧（2 结束后 slot7
   闪烁后台持续，ANIM -1 关）；type2 p2 模式0..4、p3=A组数(slot1..)、
