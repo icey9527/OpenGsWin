@@ -8,24 +8,24 @@ endif
 
 CORE_SRCS = core/common/version.c \
             core/common/pak/lzss.c \
-            core/src/pak/pak.c \
+            core/gswin2/pak/pak.c \
             core/common/pak/inflate.c \
-            core/src/scw/scw.c \
+            core/gswin2/scw/scw.c \
             core/common/render/render.c \
-            core/src/vm/vm.c \
+            core/gswin2/vm/vm.c \
             core/common/text/text.c \
             core/common/audio/audio.c \
-            core/src/engine/engine.c \
+            core/gswin2/engine/engine.c \
             core/common/backend/backend.c \
             core/common/launcher/launcher.c \
-            core/gswin2/backend.c \
-            core/gswin5/backend.c \
-            core/gswin5/pak5.c \
-            core/gswin5/scw5.c \
-            core/gswin5/img5.c \
-            core/gswin5/opcodes.c \
-            core/gswin5/vm5.c \
-            core/gswin5/save5.c
+            core/gswin2/backend/backend.c \
+            core/gswin5/backend/backend.c \
+            core/gswin5/pak/pak5.c \
+            core/gswin5/scw/scw5.c \
+            core/gswin5/render/img5.c \
+            core/gswin5/vm/opcodes.c \
+            core/gswin5/vm/vm5.c \
+            core/gswin5/save/save5.c
 CORE_OBJS = $(CORE_SRCS:%.c=build/%.o)
 
 all: libopengswin2.a

@@ -985,7 +985,7 @@ ogs2_engine *ogs2_engine_new(void)
     ogs2_vm_set_var(eng->vm, 8, 60, 1);
     apply_local_time_g51_55(eng);
     ogs2_engine_apply_volume(eng); /* 音频默认值与 settings 对齐 */
-    set_status(eng, "no game data");
+    set_status(eng, "[engine] no game data");
     return eng;
 }
 
@@ -1208,7 +1208,7 @@ ogs2_err ogs2_engine_start(ogs2_engine *eng)
             return OGS2_ERR_RANGE;
         }
     }
-    set_status(eng, "SCR pak not found: copy game data to Documents/game/");
+    set_status(eng, "[pak] SCR pak not found: copy game data to Documents/game/");
     return OGS2_ERR_RANGE;
 }
 
@@ -2214,7 +2214,7 @@ static void confirm_tap(ogs2_engine *eng, int x, int y)
     eng->confirm_cursor = 0;
     if (eng->confirm_kind == 1) { /* 是：回标题 */
         if (!script_preload_ok(eng, "TITLE")) {
-            set_status(eng, "TITLE not found");
+            set_status(eng, "[scw] TITLE not found");
             return; /* 装载失败不毁当前运行 */
         }
         eng->confirm_kind = 0;
@@ -3345,7 +3345,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                     eng->waiting_choice = 0;
                     if (ogs2_vm_choose(eng->vm, (uint32_t)sel) != OGS2_OK) {
                         eng->done = 1;
-                        set_status(eng, "choice label missing");
+                        set_status(eng, "[ui-choice] choice label missing");
                     }
                     if (eng->settings.switches[0]) /* 字节16：选中停 skip */
                         stop_skip_mode(eng);
@@ -3576,7 +3576,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return;
         }
         eng->done = 1;
-        set_status(eng, st == OGS2_VM_DONE ? "ended" : "vm error");
+        set_status(eng, st == OGS2_VM_DONE ? "ended" : "[vm] vm error");
         return;
     }
 }
@@ -3993,7 +3993,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
                 eng->title_save_stay_until = eng->elapsed_ms + 32 * 20;
                 eng->title_hover = -1;
             } else {
-                set_status(eng, "save failed");
+                set_status(eng, "[save] save failed");
             }
         } else if (in_rect(x, y, 316, 290, 60, 27)) {
             int slot = eng->title_confirm_slot;
@@ -4008,7 +4008,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
                 eng->waiting_title = 0;
                 ogs2_engine_apply_volume(eng);
             } else {
-                set_status(eng, "load failed");
+                set_status(eng, "[save] load failed");
                 eng->waiting_title = 0; /* 读失败退出画面 */
             }
         } else if (in_rect(x, y, 418, 290, 70, 27)) {
@@ -4053,7 +4053,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
                 eng->title_save_stay_until = eng->elapsed_ms + 32 * 20;
                 eng->title_hover = -1;
             } else {
-                set_status(eng, "save failed");
+                set_status(eng, "[save] save failed");
             }
         } else if (info.exists) {
             eng->title_confirm_slot = slot;

@@ -23,7 +23,7 @@ engine (GsWin2 first, other versions later), targeting very low-end hardware.
 
 ## 目录 / Layout
 
-- `core/include/` 公共头文件；`core/src/` 按模块分：`pak/`、`scw/`、`vm/`、`render/`、`text/`、`audio/`、`engine/`
+- `core/include/` 公共头；`core/common/` 通用算法、`core/gswin2/`、`core/gswin5/` 版本实现，内按 pak/scw/vm/render/text/audio/engine/ui/effect/save/backend/launcher 分模块，各模块 README 一行职责，错误状态带 [模块] 前缀
 - 启动界面：`game/<游戏>/game.ini` 分层多游戏（名/封面/引擎/入口/编码），
   旧平铺兼容，单游戏直进、多游戏列表选，见 [docs/launcher.md](docs/launcher.md)
 - `platform/` 各平台壳：`android/`、`ios/`、`linux/`（SDL2）、`portmaster/`（Ports 打包）、`psv/`、`desktop/`

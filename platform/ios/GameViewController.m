@@ -284,9 +284,9 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
         return @"未知原因";
     if (strstr(st, "SCR pak not found"))
         return @"未找到 SCR 脚本包（游戏数据不完整，或 pak 放错目录）";
-    if (strcmp(st, "no game data") == 0)
+    if (strstr(st, "no game data"))
         return @"没有游戏数据";
-    if (strcmp(st, "vm error") == 0)
+    if (strstr(st, "vm error"))
         return @"脚本运行出错";
     if (strcmp(st, "ended") == 0)
         return @"游戏已结束";
