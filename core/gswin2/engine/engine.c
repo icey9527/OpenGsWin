@@ -1721,11 +1721,19 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
         !effect_range_for(type, opt3, &cur, &end, &step)) {
         /* 字节5关/skip/Ctrl/即时 type：入口瞬时 bypass，落终态 */
         eng->effect_type = -1;
-        if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip) {
+        if (eng->pending_effect_type >= 0) {
+            /* [effect] 两段式 bypass: 原版第一段 bypass 后仍做第二段
+               (BG_FADE 7052->7123, EFFECT2 7268->7276), 同步落第二段终态 */
+            int pt = eng->pending_effect_type;
+            int pf = eng->pending_effect_flag;
+            int po = eng->pending_effect_opt3;
             eng->pending_effect_type = -1;
+            eng->pending_effect_opt3 = -1;
             if (eng->pending_overlay_alpha)
                 eng->overlay_alpha = eng->pending_overlay_alpha;
             eng->pending_overlay_alpha = 0;
+            start_effect_opt(eng, pt, pf, 0, po);
+            return;
         }
         /* bypass（特效关/skip）原版 LAB_00421375 对掩膜类直接
            不透明贴新画面，无暗角终态；自然播完/点按跳终帧才保留。 */
@@ -1802,7 +1810,7 @@ static int flicker_alpha_now(const ogs2_engine *eng)
    FUN_0040be70：alpha+2r=256，r=(256-alpha)/2 钳制 >=0）。 */
 static void anim_apply(ogs2_engine *eng)
 {
-    int t = eng->anim_t, i;
+    int t = eng->anim_t, i, drawn_mask = 0;
     eng->anim_black_mask = 0;
     eng->bg_black = 0;
     switch (eng->anim_type) {
@@ -1836,7 +1844,7 @@ static void anim_apply(ogs2_engine *eng)
             int a = (eng->anim_p2 == 0 || eng->anim_p2 == 2) ? a_in : a_out;
             if (eng->anim_p2 == 4)
                 continue;
-            eng->sprites[1 + i].visible = 1;
+            eng->sprites[1 + i].visible = 1; drawn_mask |= 1 << (1 + i);
             eng->sprites[1 + i].global_only = 1; /* mode 0x10001 */
             eng->sprites[1 + i].alpha = clamp255(a);
             eng->sprites[1 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
@@ -1852,7 +1860,7 @@ static void anim_apply(ogs2_engine *eng)
                 a = a_out;
             else
                 continue;
-            eng->sprites[4 + i].visible = 1;
+            eng->sprites[4 + i].visible = 1; drawn_mask |= 1 << (4 + i);
             eng->sprites[4 + i].global_only = 1; /* mode 0x10001 */
             eng->sprites[4 + i].alpha = clamp255(a);
             eng->sprites[4 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
@@ -1879,7 +1887,7 @@ static void anim_apply(ogs2_engine *eng)
             if (eng->anim_type == 3)
                 eng->anim_black_mask |= 1 << slot;
             a = eng->anim_p2 == 0 ? 256 - (t + 48 * i) : t + 48 * i;
-            eng->sprites[slot].visible = 1;
+            eng->sprites[slot].visible = 1; drawn_mask |= 1 << slot;
             /* type3 mode0x10001 只全局 alpha（黑填上淡入）；
                type5 mode0x10021 逐像素 alpha（BG 上保形） */
             eng->sprites[slot].global_only = eng->anim_type == 3;
@@ -1892,6 +1900,11 @@ static void anim_apply(ogs2_engine *eng)
     default:
         break;
     }
+    /* [anim] 黑填矩形内本帧未绘制的旧 sprite 隐藏, 否则合成器画回盖黑填
+       (原版 FUN_0040be70 黑填后只画选中组) */
+    for (i = 0; i < 8; i++)
+        if ((eng->anim_black_mask & (1 << i)) && !(drawn_mask & (1 << i)))
+            eng->sprites[i].visible = 0;
     eng->frame_dirty = 1;
 }
 
@@ -1905,6 +1918,8 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
         eng->frame_dirty = 1;
         return;
     }
+    if (type >= 2)
+        eng->effect_hold = 0; /* [anim] ANIM 直接画在显示面上, 终态保留不盖它 */
     eng->anim_type = type;
     eng->anim_p2 = p2;
     eng->anim_p3 = p3;
@@ -4703,10 +4718,18 @@ eng->chips[0].drawn = !eng->chips[0].dead;
 eng->pending_menu_hover0 = 0;
 }
 if (eng->pending_effect_type >= 0) {
+/* [effect] 点按只跳当前段 (FUN_00421600 cur=end), 第二段照常启动 */
+int pt = eng->pending_effect_type;
+int pf = eng->pending_effect_flag;
+int po = eng->pending_effect_opt3;
 eng->pending_effect_type = -1;
+eng->pending_effect_opt3 = -1;
+eng->frame_dirty = 1;
+(void)ogs2_engine_frame(eng);
 eng->overlay_alpha = eng->pending_overlay_alpha
 ? eng->pending_overlay_alpha : 255;
 eng->pending_overlay_alpha = 0;
+start_effect_opt(eng, pt, pf, 0, po);
 }
 return;
 }

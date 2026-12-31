@@ -1698,7 +1698,7 @@ static void test_anim_effect(void)
     size_t ls[13];
     uint8_t *bg, *bg2, *white, *stripe, *pak;
     size_t lbg, lbg2, lwhite, lstripe, lpak;
-    pak_entry_in entries[17];
+    pak_entry_in entries[18];
 
     memset(bodies, 0, sizeof(bodies));
 #define RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
@@ -1808,7 +1808,8 @@ static void test_anim_effect(void)
     entries[14] = (pak_entry_in){"BG2", bg2, lbg2};
     entries[15] = (pak_entry_in){"WHITE", white, lwhite};
     entries[16] = (pak_entry_in){"STRIPE", stripe, lstripe};
-    pak = make_pak(entries, 17, &lpak);
+    entries[17] = (pak_entry_in){"F11", scw[10], ls[10]};
+    pak = make_pak(entries, 18, &lpak);
 
     {   /* A0: 快照应为旧蓝面（非新绿），终态停黑，BG 后恢复 */
         ogs2_engine *e = ogs2_engine_new();
@@ -2101,11 +2102,11 @@ static void test_selfcheck_fx(void)
     uint32_t ops[32];
     tbuf bodies[32];
     int n, i, k;
-    uint8_t *scw[10];
-    size_t ls[10];
+    uint8_t *scw[11];
+    size_t ls[11];
     uint8_t *bg, *bg2, *over, *sprt, *atlas, *pak;
     size_t lbg, lbg2, lover, lsprt, latlas, lpak;
-    pak_entry_in entries[17];
+    pak_entry_in entries[18];
 
     memset(bodies, 0, sizeof(bodies));
 #define FX_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
@@ -2197,6 +2198,14 @@ static void test_selfcheck_fx(void)
     ops[n] = 103; tb32(&bodies[n], 6); tb32(&bodies[n], 0xFFFFFFFFu); n++;
     ops[n] = 2; n++;
     scw[9] = make_scw(ops, bodies, n, strs, 9, &ls[9]); FX_RESET();
+    /* F11 BG_FADE type19 两段式: 点按第一段应进第二段而非取消 */
+    FX_BG(0);
+    ops[n] = 128; tb_arg_str(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 19); tb_arg_int(&bodies[n], 1);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw[10] = make_scw(ops, bodies, n, strs, 9, &ls[10]); FX_RESET();
 
     bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
     bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
@@ -2226,7 +2235,8 @@ static void test_selfcheck_fx(void)
     entries[14] = (pak_entry_in){"ATLAS", atlas, latlas};
     entries[15] = (pak_entry_in){"SYSG300", bg, lbg};
     entries[16] = (pak_entry_in){"SYSG301", atlas, latlas};
-    pak = make_pak(entries, 17, &lpak);
+    entries[17] = (pak_entry_in){"F11", scw[10], ls[10]};
+    pak = make_pak(entries, 18, &lpak);
 
     for (k = 0; k < 2; k++) { /* F1/F2: 44/45 共64帧，50帧未完70帧已完 */
         ogs2_engine *e = ogs2_engine_new();
@@ -2262,6 +2272,19 @@ static void test_selfcheck_fx(void)
         for (i = 0; i < 20; i++) ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
+        ogs2_engine_free(e);
+    }
+    {   /* F11: 第一段(84压暗)中点按 -> 第二段19照常, 终态全黄不留压暗 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F11") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* 跳第一段, 进第二段 */
+        for (i = 0; i < 200; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_free(e);
     }
     for (k = 0; k < 2; k++) { /* F4 type3 全局alpha终态不透明 /
@@ -2334,7 +2357,7 @@ static void test_selfcheck_fx(void)
         CHECK(ogs2_engine_msg_shown2(e) == 2);
         ogs2_engine_free(e);
     }
-    for (i = 0; i < 10; i++) free(scw[i]);
+    for (i = 0; i < 11; i++) free(scw[i]);
     free(bg); free(bg2); free(over); free(sprt); free(atlas); free(pak);
 #undef FX_RESET
 #undef FX_BG
