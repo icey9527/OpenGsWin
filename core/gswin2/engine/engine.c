@@ -1890,6 +1890,19 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
                               int opt2, int opt3,
                               int rx, int ry, int rw, int rh);
 
+/* 累积器饱和加：dt 是 uint32_t，先转 int64 求和再钳到债务
+   cap，禁止 (int)dt 转换/有符号加法先溢出（事后 cap 救不回）。
+   accum 不变量非负，负值钳 0。anim/effect/flicker/sysg 共用。 */
+static int accum_add_cap(int accum, uint32_t dt_ms, int cap)
+{
+    int64_t v = (int64_t)accum + (int64_t)dt_ms;
+    if (v > cap)
+        return cap;
+    if (v < 0)
+        return 0;
+    return (int)v;
+}
+
 /* FUN_0040a840 预合成：temp=场景面 slot3 矩形，slot3 以逐像素
    alpha(mode 0x4000000) 合到 temp，结果写回 slot3 surface。
    移植在 BG_FADE 两段式第二段前以 scene_fb（84 压暗终帧场景）
@@ -1905,14 +1918,18 @@ static void overlay_precomposite(ogs2_engine *eng)
         for (x = 0; x < eng->overlay.width; x++) {
             size_t i = (size_t)y * (size_t)eng->overlay.width + x;
             int a = eng->overlay.alpha ? eng->overlay.alpha[i] : 255;
-            int bx = eng->overlay_x + x, by = eng->overlay_y + y;
+            /* 脚本坐标可为 INT_MAX/INT_MIN：int64 相加再判范围，
+               禁止 int 加法先溢出 UB 后检查救不回 */
+            int64_t bx = (int64_t)eng->overlay_x + x;
+            int64_t by = (int64_t)eng->overlay_y + y;
             uint16_t base = 0, src = eng->overlay.px[i];
             int r, g, b;
             if (a >= 255)
                 continue;
             if (bx >= 0 && bx < OGS2_LOGICAL_W &&
                 by >= 0 && by < OGS2_LOGICAL_H)
-                base = eng->scene_fb.px[by * OGS2_LOGICAL_W + bx];
+                base = eng->scene_fb.px[(int)by * OGS2_LOGICAL_W +
+                                        (int)bx];
             r = (((src >> 11) & 31) * a +
                  ((base >> 11) & 31) * (255 - a)) / 255;
             g = (((src >> 5) & 63) * a +
@@ -2026,9 +2043,14 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
         }
         if (!effect_bypass_preserves(type) && !instant_preserve) {
             if (effect_enabled(eng) && !eng->skip_mode &&
-                !eng->ctrl_skip && (type == 4 || type == 5))
+                !eng->ctrl_skip && (type == 4 || type == 5)) {
                 eng->effect_hold = 7; /* 只贴 BG 面 */
-            else
+                /* 同步合成一帧落 scene_fb：同 update 紧接
+                   BG+EFFECT 时快照须取即时终态（纯 BG），
+                   不得带出转场前 sprite/overlay 旧场景 */
+                eng->frame_dirty = 1;
+                (void)ogs2_engine_frame(eng);
+            } else
                 effect_finish_partial_preserve(eng, type, 0);
         }
         eng->frame_dirty = 1;
@@ -2408,14 +2430,12 @@ static int anim_advance(ogs2_engine *eng, uint32_t dt_ms)
 {
     if (!eng->anim_active)
         return 0;
-    eng->anim_accum_ms += (int)dt_ms;
     /* 逐帧推进: 原版限帧器 (FUN_004297a0) 维护绝对 schedule,
        晚到不 sleep 逐帧追赶, excess>~250ms 才 forgiven。
        移植每 update 只推一步并呈现该步, 债务保留到后续
        display frame 逐帧追赶 (cap ~270ms), 不在一帧内连跳
-       多步, 也不把滞后债务丢弃拉长总时长。 */
-    if (eng->anim_accum_ms > 270)
-        eng->anim_accum_ms = 270;
+       多步, 也不把滞后债务丢弃拉长总时长。饱和加防 dt 溢出。 */
+    eng->anim_accum_ms = accum_add_cap(eng->anim_accum_ms, dt_ms, 270);
     if (eng->anim_accum_ms >= 20) {
         int lag_skip;
         eng->anim_accum_ms -= 20;
@@ -2831,12 +2851,19 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         int slot = ev->args[0];
         sprite *sp = slot >= 0 && slot < 8 ? &eng->sprites[slot] : NULL;
         int was_visible = sp && sp->visible && sp->has;
-        if (was_visible) {
+        int disp_new = 0;
+        if (was_visible && !sp->has_disp) {
             /* 显示中重载: 原版只换 surface, 显示面保留旧图
-               至下次 ANIM/BG 重绘; 移植存 displayed copy */
+               至下次 ANIM/BG 重绘; 移植存 displayed copy。
+               已有副本时保留原副本与坐标不重克隆：此时 img
+               是上次重载后尚未显示的图 (A 显示中载 B 再载 C,
+               disp 须仍是 A, 不得换成 B)。 */
             sp->has_disp = image_clone(&sp->disp, &sp->img);
-            sp->disp_dst_x = sp->dst_x; sp->disp_dst_y = sp->dst_y;
-            sp->disp_src_x = sp->src_x; sp->disp_src_y = sp->src_y;
+            disp_new = sp->has_disp;
+            if (disp_new) {
+                sp->disp_dst_x = sp->dst_x; sp->disp_dst_y = sp->dst_y;
+                sp->disp_src_x = sp->src_x; sp->disp_src_y = sp->src_y;
+            }
         }
         if (sp && load_image(eng, &sp->img, ev->text,
                              ev->text_len, NULL)) {
@@ -2855,8 +2882,10 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             if (slot == 5)
                 eng->has_mask =
                     image_clone(&eng->mask, &eng->sprites[5].img);
-        } else if (was_visible) {
-            sprite_clear_disp(sp); /* 加载失败 surface/显示不动 */
+        } else if (disp_new) {
+            /* 加载失败只清本次新建副本 (surface/显示不动);
+               既有副本是仍在显示的旧图, 失败不得丢图 */
+            sprite_clear_disp(sp);
         }
         break;
     }
@@ -2909,9 +2938,16 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                 eng->has_overlay = 1;
                 surface_sync(eng, 3, &eng->overlay);
             } else {
+                /* 清 slot3 结构: 可见覆盖层 + surface/可见态/
+                   displayed copy 一并清, 不留旧 surface 供后续
+                   ANIM 复用; S3 镜像按原版不改 */
                 eng->has_overlay = 0;
                 eng->overlay_name[0] = 0;
                 ogs2_image_free(&eng->overlay);
+                ogs2_image_free(&eng->sprites[3].img);
+                eng->sprites[3].has = 0;
+                eng->sprites[3].visible = 0;
+                sprite_clear_disp(&eng->sprites[3]);
                 break;
             }
         } else if (eng->sprites[3].has) {
@@ -3753,9 +3789,9 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         /* 进出 effect18 转场 + 说明条/脉冲动画（20ms 步进）；
            其余 update 冻结。转场期不输入（tap/hover/cancel 门控）。 */
         if (eng->effect_type >= 0) {
-            eng->effect_accum_ms += (int)dt_ms;
-            if (eng->effect_accum_ms > 275)
-                eng->effect_accum_ms = 275; /* 债务 cap, 见下 */
+            eng->effect_accum_ms =
+                accum_add_cap(eng->effect_accum_ms, dt_ms, 275);
+            /* 债务 cap, 见下 */
             if (eng->effect_accum_ms >= 25) { /* 每 update 一步 */
                 eng->effect_accum_ms -= 25;
                 eng->effect_progress += eng->effect_step;
@@ -3767,7 +3803,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 eng->frame_dirty = 1;
             }
         } else {
-            eng->sysg_accum_ms += (int)dt_ms;
+            /* cap 270 同 anim/flicker: 大 dt 不让 while 连步
+               无界追赶, 余数 <20 留待后续 update */
+            eng->sysg_accum_ms =
+                accum_add_cap(eng->sysg_accum_ms, dt_ms, 270);
             while (eng->sysg_accum_ms >= 20) {
                 eng->sysg_accum_ms -= 20;
                 sysg400_step(eng);
@@ -3793,9 +3832,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         {
             int old_alpha = eng->sprites[7].alpha;
             int was_visible = eng->sprites[7].visible;
-            eng->flicker_accum_ms += (int)dt_ms;
-            if (eng->flicker_accum_ms > 270)
-                eng->flicker_accum_ms = 270;
+            eng->flicker_accum_ms =
+                accum_add_cap(eng->flicker_accum_ms, dt_ms, 270);
             if (eng->flicker_accum_ms >= 20) {
                 eng->flicker_accum_ms -= 20;
                 eng->flicker_frame++;
@@ -3813,16 +3851,16 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
     }
     if (eng->effect_type >= 0) {
-        eng->effect_accum_ms += (int)dt_ms;
         /* 40fps 每 update 一步并呈现该步; 原版限帧器
            FUN_004297a0 晚到逐帧追赶 schedule (excess>~250ms
            才 forgiven), 债务保留 cap~275ms 到后续 display
            frame 追赶, 不丢弃 (丢弃=掉帧时渐变被拉长一顿一顿),
            也不在一帧内连跳多步合并 alpha。无步进的 update
            不脏标记: 壳 present 节拍 (60/120Hz) 高于 40fps
-           步进, 同 progress 全屏重合成只会挤占帧预算。 */
-        if (eng->effect_accum_ms > 275)
-            eng->effect_accum_ms = 275;
+           步进, 同 progress 全屏重合成只会挤占帧预算。
+           饱和加防大 dt 转换/加法溢出。 */
+        eng->effect_accum_ms =
+            accum_add_cap(eng->effect_accum_ms, dt_ms, 275);
         if (eng->effect_accum_ms >= 25) {
             eng->effect_accum_ms -= 25;
             eng->effect_progress += eng->effect_step;

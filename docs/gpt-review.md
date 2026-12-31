@@ -243,3 +243,59 @@ ANIM累积alpha/dt逐帧。GPT结论：层序、首帧、不补步同意；指�
 hold6 sprite重复叠加、矩形外压暗消失、BG_FADE未同步slot3矩形、
 ANIM终帧清snap跳变、闪烁bg_*非slot0矩形、lag_skip终帧仍apply。
 逐条核实修复中。
+
+## 7. 特效第三轮 GPT 复核（2027-01-01，gpt-6.1-sol max）
+
+检查对象：`refactor/arch-common` HEAD `0e74fd0`（effect3 a/c 合并后）。
+GPT 总判定「修完再合入」：必须修 1–7 并补第 24 项回归验证；
+8–23 同意保留（震动步长 -1、掩膜公式、opt3 注释、BG_FADE mode
+矩形、即时 2/3 保留、hold7 层筛选、高速 skip 守卫、S 镜像、
+无步进不标脏、债务单步追赶、mode0 预合成、终态先合成、冷启动
+快照取黑、脸图门控、disp 释放入口、iOS 小数毫秒进位）；
+25–27 三项合并裁决（instant_preserve、hold7+disp 组合、双测试
+入口）同意保留。逐项裁决与修复：
+
+1. **P1 成立已修｜displayed copy 连续重载被替换、失败丢图。**
+   SPRITE 分支已有 `has_disp` 时保留原副本与坐标不重克隆
+   （A 显示中载 B 再载 C，disp 仍是 A）；加载失败只清本次
+   新建副本，既有副本不丢。回归 `test_effect3d` D0（A→B→C）
+   /D1（A→B→失败、ANIM 显示 B 后失败），末尾全帧 EFFECT 清
+   ANIM 的 hold6 保留面强制以 disp 重合成断言——初版回归被
+   hold6 掩盖、旧代码假阳性通过，已修正。
+2. **P1 成立已修｜即时 type4/5 hold7 绕过终态合成。**
+   hold7 就位后同步 `ogs2_engine_frame` 合成一帧落
+   `scene_fb`，同 update 紧接 BG+EFFECT 快照取即时终态
+   （纯 BG）不带出旧 sprite。回归 D2/D3（type4/5 各一）。
+3. **P2 成立已修｜BG_FADE 加载失败只清一份 slot3 状态。**
+   失败分支除可见覆盖层外一并清 `sprites[3]` 的
+   img/has/visible/disp，不留旧 surface 供 ANIM 复用；
+   S3 镜像按原版保留不改。回归 D4（含失败后 ANIM 无图、
+   S3 仍为旧名断言）。
+4. **P2 成立已修｜overlay_precomposite 坐标加法溢出。**
+   `overlay_x/y + x/y` 改 int64 相加再判屏幕范围。回归 D5
+   以 INT_MAX/INT_MAX 坐标触发预合成，旧代码 UBSan 报
+   signed integer overflow，新代码终态纯蓝面正常到 END。
+5. **P2 成立已修｜accum dt 转换/加法先溢出、事后 cap 无效。**
+   新增 `accum_add_cap` int64 饱和加，anim（cap270）/
+   effect（275，含鉴赏转场分支）/flicker（270）统一走它；
+   `sysg_accum_ms` 同步加 cap270，防 while 无界连步追赶。
+   回归 D6（effect）/D7（anim）/D8（flicker）以
+   UINT32_MAX dt 断言只推一步且 0ms update 债务继续追赶；
+   D9（sysg）断言大 dt 有步进且 cap 后余数 <20 不再追赶。
+6. **P1 已知未模拟，本轮不修｜BG_FADE mode!=0 预合成源差异。**
+   原版场景面 alpha128 贴 BG + slot2 预合成，本移植单段
+   覆盖层 alpha255 压 BG，旧场景透出差异未模拟；代码注释
+   （BG_FADE 分支）已标注，待独立预合成流程与像素验证。
+7. **P1 已知未模拟，本轮不修｜type106 逐行波纹。**
+   原版逐行正弦波纹，本移植仍整帧横移近似；代码注释
+   （frame 震动分支）与 `docs/render-audit.md` 已标注，
+   步长 -1 只修正持续步数，不宣称波纹等价。
+24. **P2 成立已补｜回归验证证据。** 新增 `test_effect3d`
+    D0–D9 覆盖 1–5 全部路径；新回归在修复前代码上实测
+    13 处断言失败 + 1 处 UBSan 溢出报告，修复后全过，
+    排除假阳性（D0/D1 的 hold6 掩盖见第 1 项）。
+
+验证：`make -B -j4 ASAN=1 test PAK=~/workspace/user/files/SCR.pak`
+（ASan+UBSan，halt_on_error，detect_leaks=0）全量 10/10 通过
+（arch/launcher/gswin5/render/audio/save/orig_save/engine/
+headless/vm），真包 SCR.pak。未合 main。
