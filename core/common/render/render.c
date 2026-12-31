@@ -142,6 +142,12 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
     return OGS2_OK;
 }
 
+/* BG_FADE overlay 四边渐隐 alpha：原版 alpha 平面生成 worker 在
+   伪 C 缺失段（vtable+0x30=0x430fb0 只拷贝 alpha 平面），曲线
+   按用户原版对比图逐像素量测 T001/LBGA030 亮度包络定标：
+   横向渐隐 170px、纵向 110px smoothstep 相乘（x=100 处约
+   0.42、y=80 处约 0.57，与原版 0.45/0.55 吻合；旧 75/55
+   矩形感明显，用户真机两次反馈不对）。 */
 int ogs2_image_add_edge_alpha(ogs2_image *img)
 {
     size_t pixels;
@@ -161,18 +167,23 @@ int ogs2_image_add_edge_alpha(ogs2_image *img)
     alpha = (uint8_t *)(px + pixels);
     for (y = 0; y < img->height; y++) {
         int dy = y < img->height - 1 - y ? y : img->height - 1 - y;
-        int fy = dy * 255 / 55;
+        int fy = dy * 255 / 110;
         if (fy > 255)
             fy = 255;
         fy = fy * fy * (765 - 2 * fy) / 65025; /* smoothstep */
         for (x = 0; x < img->width; x++) {
             int dx = x < img->width - 1 - x ? x : img->width - 1 - x;
-            int fx = dx * 255 / 75;
+            int fx = dx * 255 / 170;
             if (fx > 255)
                 fx = 255;
             fx = fx * fx * (765 - 2 * fx) / 65025;
-            alpha[(size_t)y * (size_t)img->width + x] =
-                (uint8_t)(fx * fy / 255);
+            {
+                int a = fx * fy / 255;
+                /* 再过一层 smoothstep 压角部，椭圆感（原版角部
+                   比四边乘积更暗，对比图量测） */
+                a = a * a * (765 - 2 * a) / 65025;
+                alpha[(size_t)y * (size_t)img->width + x] = (uint8_t)a;
+            }
         }
     }
     if (img->index)

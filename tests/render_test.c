@@ -162,6 +162,23 @@ static ogs2_image solid_image(int w, int h, uint8_t r, uint8_t g, uint8_t b,
     return img;
 }
 
+static void test_edge_alpha(void)
+{
+    /* T001/LBGA030 752x400：按原版对比图量测的长渐隐与压角曲线。 */
+    ogs2_image img = solid_image(752, 400, 255, 255, 255, 255);
+    CHECK(ogs2_image_add_edge_alpha(&img) == 1);
+    CHECK(img.alpha != NULL && img.has_alpha);
+    CHECK(img.alpha[200 * 752] == 0);
+    CHECK(img.alpha[200 * 752 + 376] == 255);
+    CHECK(img.alpha[200 * 752 + 75] >= 80 &&
+          img.alpha[200 * 752 + 75] <= 120);
+    CHECK(img.alpha[200 * 752 + 170] == 255);
+    CHECK(img.alpha[55 * 752 + 376] >= 110 &&
+          img.alpha[55 * 752 + 376] <= 145);
+    CHECK(img.alpha[60 * 752 + 75] < img.alpha[200 * 752 + 75] / 2);
+    ogs2_image_free(&img);
+}
+
 static void test_blit(void)
 {
     ogs2_fb fb;
@@ -569,6 +586,7 @@ int main(void)
     test_grp_32();
     test_grp_24_8();
     test_grp_negative();
+    test_edge_alpha();
     test_blit();
     test_fade();
     test_key_add();
