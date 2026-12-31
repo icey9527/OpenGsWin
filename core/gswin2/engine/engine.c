@@ -5963,7 +5963,10 @@ static void draw_title_b(ogs2_engine *eng)
     ogs2_settings *s = eng->title_staged_valid ? &eng->title_staged
                                                : &eng->settings;
     int i;
-    /* TITLE_B 全不透明：滑块/开关/单选/返回均忽略 alpha/色键 */
+    /* TITLE_B 开关/单选/返回不透明（SYSG301 alpha 仅 648px 全满，
+       文字字形 alpha=0，逐像素 alpha 会擦掉文字）；唯滑块 knob
+       带 alpha 圆盘（真图实测：角 alpha=0/中心 255，源像素黑），
+       不透明贴会留黑方块（2027-01-01 真图截图确证）。 */
     if (!eng->has_title_atlas)
         return;
     for (i = 0; i < 4; i++) { /* 滑块 20x20，knobX=344+242*v/256 */
@@ -5973,9 +5976,9 @@ static void draw_title_b(ogs2_engine *eng)
             v = 0;
         if (v > 256)
             v = 256;
-        ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas,
-                          344 + 242 * v / 256, rows[i],
-                          272, 0, 20, 20, 0);
+        blit_rect_alpha_or_key(&eng->fb, &eng->title_atlas,
+                               344 + 242 * v / 256, rows[i],
+                               272, 0, 20, 20);
     }
     /* 音频开关：源y=24*i，启用源X0 / 禁用148，悬停74 */
     {
