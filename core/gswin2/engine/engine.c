@@ -258,6 +258,7 @@ struct ogs2_engine {
     int anim_type, anim_p2, anim_p3, anim_p4;
     int anim_t, anim_step, anim_end, anim_accum_ms;
     int anim_black_mask;    /* 黑填 rect 的 slot 位图 */
+    int anim_snap;          /* prev_fb 作显示面工作缓冲: 1=type1/4累积 2=type5首矩形 */
     int bg_alpha;           /* ANIM type1/4/10 的 BG 全局 alpha */
     int bg_black;           /* type10 黑填 BG rect */
     int flicker_active;     /* type1 闪烁层（slot7）后台持续 */
@@ -832,7 +833,7 @@ static void clear_onkey_blocking(ogs2_engine *eng)
     eng->waiting_se = 0; eng->waiting_voice = 0;
     eng->effect_type = -1;
     eng->pending_effect_type = -1; eng->pending_overlay_alpha = 0;
-    eng->anim_active = 0;
+    eng->anim_active = 0; eng->anim_snap = 0;
     eng->movie_active = 0;
     eng->menu_visible = 0;
     eng->book_retained = 0;
@@ -1363,7 +1364,7 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
     eng->sysg400_active = 0; eng->effect_type = -1;
     eng->pending_effect_type = -1;
     eng->waiting_pause = 0; eng->waiting_se = 0;
-    eng->anim_active = 0; eng->movie_active = 0;
+    eng->anim_active = 0; eng->anim_snap = 0; eng->movie_active = 0;
     /* 快照脚本可能异于当前：同步 prev/代次防 update 误判 TITLE
        重入全重置；切已读表、恢复 MSG 索引未知不标记。瞬时态
        （effect 终态/按钮/确认/暂存）一并清。 */
@@ -1410,7 +1411,7 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->pending_overlay_alpha = 0; eng->overlay_alpha = 255;
     eng->anim_active = eng->movie_active = eng->onkey_active = 0;
     eng->flicker_active = 0; eng->flicker_mode = 0;
-    eng->effect_hold = 0; eng->anim_black_mask = 0;
+    eng->effect_hold = 0; eng->anim_black_mask = 0; eng->anim_snap = 0;
     eng->bg_alpha = 255; eng->bg_black = 0;
     eng->wait_ms = 0; eng->wait_until_ms = -1;
     eng->chip_count = 0; eng->hover_chip = -1; eng->menu_cursor = 0;
@@ -1810,8 +1811,12 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
     }
     memcpy(eng->prev_fb.px, eng->fb.px,
            (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+    eng->anim_snap = 0; /* prev_fb 改作转场快照 */
     eng->effect_type = type;
-    eng->effect_progress = cur;
+    /* 首帧即推进一帧 (与 ANIM anim_start 同): 原版 update handler
+       先 cur+=step 再绘制, cur 初值不单独停一帧; 旧实现首帧停在
+       初值且再等满 25ms, 全程多一帧。 */
+    eng->effect_progress = cur + step;
     eng->effect_end = end;
     eng->effect_step = step;
     eng->effect_accum_ms = 0;
@@ -1967,9 +1972,77 @@ static void anim_apply(ogs2_engine *eng)
     eng->frame_dirty = 1;
 }
 
+/* ANIM 显示面工作缓冲步进 (prev_fb): 原版 ANIM 直接在保留的显示面
+   上逐帧贴图, 不清除重合成。
+   type1/4 (FUN_00402fd0/0040be70 case4): 每帧以全局 alpha=t 把 BG
+   (slot0 面) 贴到显示面 slot0 矩形, 累积混合 D=t/256*BG+(1-t/256)D
+   (查表式 FUN_00435e60 case0 确证), 不是黑底线性 alpha。淡入
+   t 递增有效 alpha 远快于线性; t 递减首帧即近不透明贴 BG 后保持。
+   type1 阈值后 slot7 加色同样逐帧累积, 且矩形用 slot0 的 dst/src
+   矩形 (FUN_00402fd0 local_38/param+0x1a8), 不是 slot7 自身矩形。
+   type5 (case5): 每帧只以 BG 恢复首个 slot 矩形 (dst=src=该矩形,
+   只恢复一个, 原版如此), 其余 slot 在旧显示面上累积贴 sprite。
+   每推进一帧只调用一次; 帧合成只拷贝工作缓冲不重复贴。 */
+static void anim_snap_step(ogs2_engine *eng)
+{
+    int i;
+    if (!eng->anim_snap)
+        return;
+    if (eng->anim_snap == 1) {
+        if (eng->has_bg)
+            ogs2_fb_blit_rect_global_alpha(&eng->prev_fb, &eng->bg,
+                eng->bg_dst_x, eng->bg_dst_y,
+                eng->bg_src_x, eng->bg_src_y,
+                OGS2_LOGICAL_W, OGS2_LOGICAL_H, clamp255(eng->anim_t));
+        if (eng->anim_type == 1 && eng->sprites[7].has &&
+            eng->sprites[7].visible)
+            ogs2_fb_blit_rect_global_add(&eng->prev_fb,
+                &eng->sprites[7].img, eng->bg_dst_x, eng->bg_dst_y,
+                eng->bg_src_x, eng->bg_src_y,
+                OGS2_LOGICAL_W, OGS2_LOGICAL_H, eng->sprites[7].alpha);
+        return;
+    }
+    /* type5: 只恢复首矩形 */
+    if (eng->has_bg && eng->anim_p3 >= 0 && eng->anim_p3 < 8 &&
+        eng->sprites[eng->anim_p3].has) {
+        sprite *s0 = &eng->sprites[eng->anim_p3];
+        ogs2_fb_blit_rect_global_alpha(&eng->prev_fb, &eng->bg,
+            s0->dst_x, s0->dst_y, s0->dst_x, s0->dst_y,
+            s0->img.width, s0->img.height, 255);
+    }
+    if (eng->anim_p2 != 0 && eng->anim_p2 != 1)
+        return; /* 原版 p2 非 0/1 只恢复首矩形不贴 sprite */
+    for (i = 0; i < eng->anim_p4; i++) {
+        int slot = eng->anim_p3 + i;
+        sprite *sp;
+        if (slot < 0 || slot >= 8)
+            continue;
+        sp = &eng->sprites[slot];
+        if (!sp->has || !sp->visible)
+            continue;
+        if (sp->blur > 0 && sp->global_only)
+            ogs2_fb_blit_rect_blur_global_alpha(&eng->prev_fb, &sp->img,
+                sp->dst_x, sp->dst_y, sp->src_x, sp->src_y,
+                sp->img.width, sp->img.height, sp->alpha, sp->blur);
+        else if (sp->blur > 0)
+            ogs2_fb_blit_rect_blur_alpha(&eng->prev_fb, &sp->img,
+                sp->dst_x, sp->dst_y, sp->src_x, sp->src_y,
+                sp->img.width, sp->img.height, sp->alpha, sp->blur);
+        else if (sp->global_only)
+            ogs2_fb_blit_rect_global_alpha(&eng->prev_fb, &sp->img,
+                sp->dst_x, sp->dst_y, sp->src_x, sp->src_y,
+                sp->img.width, sp->img.height, sp->alpha);
+        else
+            ogs2_fb_blit_rect_alpha(&eng->prev_fb, &sp->img,
+                sp->dst_x, sp->dst_y, sp->src_x, sp->src_y,
+                sp->img.width, sp->img.height, sp->alpha);
+    }
+}
+
 static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
 {
     if (type == -1) {
+        eng->anim_snap = 0;
         eng->flicker_active = 0;
         eng->flicker_mode = 0;
         if (eng->sprites[7].has)
@@ -1985,6 +2058,7 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
     eng->anim_p4 = p4;
     eng->anim_accum_ms = 0;
     eng->anim_active = 1;
+    eng->anim_snap = 0;
     switch (type) {
     case 1:
         /* 原版 p2 是位掩码（FUN_00402fd0）：&2 淡出（优先）、
@@ -2048,10 +2122,23 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
         eng->anim_active = 0;
         return;
     }
+    /* type1(阻塞)/4/5 以当前显示面为工作缓冲起点: fb 现有像素即
+       旧显示面 (刚换的 BG 只入 slot0 面未上显示面, 不先重合成,
+       否则快照会变成新 BG 全亮)。尚无帧时先合成一帧。 */
+    eng->anim_snap = (type == 1 || type == 4) ? 1 : type == 5 ? 2 : 0;
+    if (eng->anim_snap) {
+        if (eng->frame_gen == 0) {
+            eng->frame_dirty = 1;
+            (void)ogs2_engine_frame(eng);
+        }
+        memcpy(eng->prev_fb.px, eng->fb.px,
+               (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+    }
     /* 原版执行当帧推进第一帧 */
     eng->anim_t += eng->anim_step;
     eng->flicker_frame++;
     anim_apply(eng);
+    anim_snap_step(eng);
 }
 
 /* 推进 ANIM；返回 1 表示仍阻塞 VM。50fps 帧基准，点按不可跳过。 */
@@ -2060,16 +2147,27 @@ static int anim_advance(ogs2_engine *eng, uint32_t dt_ms)
     if (!eng->anim_active)
         return 0;
     eng->anim_accum_ms += (int)dt_ms;
-    while (eng->anim_accum_ms >= 20) {
-        eng->anim_accum_ms -= 20;
+    /* 逐帧推进: 原版每帧 update 只推一步, 限帧器 sleep 到周期,
+       滞后不补步 (FUN_004297a0); dt 大跳只推一步并丢弃多余累积
+       (保留相位余数), 不在一帧内连跳多步。 */
+    if (eng->anim_accum_ms >= 20) {
+        int lag_skip;
+        eng->anim_accum_ms %= 20;
         eng->anim_t += eng->anim_step;
         eng->flicker_frame++;
-        anim_apply(eng);
+        /* 滞后 >3 周期 (FUN_004298d0 lag 标志): type4/10 本帧
+           只推 t 不绘制 (FUN_0040be70 case4/10), 其余 type 清
+           lag 标志照常绘制。 */
+        lag_skip = dt_ms > 60 &&
+                   (eng->anim_type == 4 || eng->anim_type == 10);
         if ((eng->anim_step < 0 && eng->anim_t <= eng->anim_end) ||
             (eng->anim_step > 0 && eng->anim_t >= eng->anim_end)) {
             eng->anim_t = eng->anim_end;
             anim_apply(eng);
+            if (!lag_skip)
+                anim_snap_step(eng);
             eng->anim_active = 0;
+            eng->anim_snap = 0; /* 终态回保留式合成 */
             if (eng->anim_type == 1 && eng->anim_p2 == 2) {
                 /* 淡出后转后台闪烁：原版 BG 不透明重贴 + 表值全量 */
                 eng->flicker_mode = 1;
@@ -2087,7 +2185,9 @@ static int anim_advance(ogs2_engine *eng, uint32_t dt_ms)
                 if (eng->sprites[7].has)
                     eng->sprites[7].visible = 0;
             }
-            break;
+        } else if (!lag_skip) {
+            anim_apply(eng);
+            anim_snap_step(eng);
         }
     }
     return eng->anim_active;
@@ -2397,6 +2497,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->bg_alpha = 255;
             eng->bg_black = 0;
             eng->anim_black_mask = 0; /* ANIM 黑填只属旧场景 */
+            eng->anim_snap = 0;
             eng->effect_hold = 0; /* BG 清终态保留 */
             ogs2_image_free(&eng->bg);
             eng->bg = img;
@@ -3278,8 +3379,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
            其余 update 冻结。转场期不输入（tap/hover/cancel 门控）。 */
         if (eng->effect_type >= 0) {
             eng->effect_accum_ms += (int)dt_ms;
-            while (eng->effect_accum_ms >= 25) {
-                eng->effect_accum_ms -= 25;
+            if (eng->effect_accum_ms >= 25) { /* 逐帧一步, 不补步 */
+                eng->effect_accum_ms %= 25;
                 eng->effect_progress += eng->effect_step;
             }
             if (eng->effect_progress >= 256) {
@@ -3312,8 +3413,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         /* 后台闪烁：50fps 帧计数，表索引每 4 帧进 1（原版
            FUN_00402fd0 p2&1 路径，BG 不透明 + slot7 加色表值） */
         eng->flicker_accum_ms += (int)dt_ms;
-        while (eng->flicker_accum_ms >= 20) {
-            eng->flicker_accum_ms -= 20;
+        if (eng->flicker_accum_ms >= 20) { /* 逐帧计数, 不补步 */
+            eng->flicker_accum_ms %= 20;
             eng->flicker_frame++;
         }
         eng->bg_alpha = 255;
@@ -3327,8 +3428,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (eng->effect_type >= 0) {
         eng->frame_dirty = 1;
         eng->effect_accum_ms += (int)dt_ms;
-        while (eng->effect_accum_ms >= 25) { /* 40fps */
-            eng->effect_accum_ms -= 25;
+        if (eng->effect_accum_ms >= 25) { /* 40fps 逐帧一步:
+            原版 FUN_00421600 每帧 handler 只推一步, 限帧器滞后
+            不补步; dt 大跳丢弃多余累积保留相位余数。 */
+            eng->effect_accum_ms %= 25;
             eng->effect_progress += eng->effect_step;
         }
         if ((eng->effect_step > 0 &&
@@ -5598,6 +5701,15 @@ ogs2_fb_clear(&eng->fb, 0);
    BG/sprite/chip/BOOK/TITLE/窗口/脸图/文本/选择肢一律不合成，
    不靠底图不透明遮盖（底图 alpha 区/缺图时下层不得透出）。 */
 int lower = !eng->sysg400_active;
+if (lower && eng->anim_active && eng->anim_snap &&
+!eng->waiting_title && !eng->waiting_book && !eng->book_retained &&
+!eng->confirm_kind) {
+/* ANIM type1/4/5 显示面工作缓冲: 直接呈现 prev_fb (逐帧累积
+   结果), 不重合成 BG/sprite/窗口 (窗口等已在快照内)。 */
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+return &eng->fb;
+}
 /* [effect] bypass 88/89/>=100 保留旧显示面 (hold6): 下层直接用
    快照 prev_fb, 不合成新 BG/overlay/menu (原版显示面未被贴过);
    窗口/脸图/文本/选择肢仍在其上合成。BG/新 EFFECT/ANIM 清除。 */
@@ -5627,10 +5739,11 @@ sprite *s = &eng->sprites[i];
 if (lower && s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 if (i == 7 && eng->flicker_mode != 0)
 /* ANIM type1 闪烁：slot7 仅全局加算（原版 mode2，忽略像素
-   alpha；旧实现逐像素加算，a0 区 RGB 被误跳过） */
-ogs2_fb_blit_rect_global_add(&eng->fb, &s->img, s->dst_x, s->dst_y,
-s->src_x, s->src_y,
-s->img.width, s->img.height, s->alpha);
+   alpha），且 dst/src 矩形用 slot0 矩形而非 slot7 自身矩形
+   （FUN_00402fd0 local_38=slot0 src rect、dst=slot0 dst）。 */
+ogs2_fb_blit_rect_global_add(&eng->fb, &s->img,
+eng->bg_dst_x, eng->bg_dst_y, eng->bg_src_x, eng->bg_src_y,
+OGS2_LOGICAL_W, OGS2_LOGICAL_H, s->alpha);
 else if (s->blur > 0 && s->global_only)
 ogs2_fb_blit_rect_blur_global_alpha(&eng->fb, &s->img, s->dst_x,
 s->dst_y, s->src_x, s->src_y,
