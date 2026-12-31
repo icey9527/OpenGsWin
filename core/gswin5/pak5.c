@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* DataPack5 读取。格式见 ogs_gswin5.h，出处 yami gswin5
    GswPak/PakArchive.cs 与 opcode5 datapack5_4320E0.asm。 */

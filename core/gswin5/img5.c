@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* IMG5 解码。格式见 ogs_gswin5.h，出处 yami gswin5
    GswPak/ImageCodec.cs。alpha 约定与 GsWin2 GRP 相同。 */

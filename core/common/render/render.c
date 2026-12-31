@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 #define GRP_HEADER_SIZE 40u
 #define GRP_MAGIC 0x0F53FFFFu

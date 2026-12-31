@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* 参数体格式（scw.py 与普查验证）：
    通用参数 = u32 节点数（0xFFFFFFFF/0 表示缺省）+ 节点数组，每节点 32 字节：

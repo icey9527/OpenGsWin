@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../common/ogs2_endian.h"
+#include "ogs2_endian.h"
 #include "ogs2_lzss.h"
 
 /* SCW 3.0.0.3：

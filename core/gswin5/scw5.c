@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* Scw5.x 加载与指令解码。格式见 ogs_gswin5.h，出处 yami gswin5
    scw5.py disasm_scw。 */

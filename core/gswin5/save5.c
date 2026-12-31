@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* GsWin5 存档读写。逆向出处 LILITH.EXE（Ghidra 伪 C）：
    存档 FUN_004242e0 -> FUN_00424719 收集 8 段 -> FUN_0040d63c 写

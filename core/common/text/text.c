@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 static int is_lead_cp932(uint8_t b)
 {

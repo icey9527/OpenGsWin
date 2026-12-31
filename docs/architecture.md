@@ -29,7 +29,7 @@ core/
 
 ## 落地状态（refactor/arch-common）
 
-- `ogs_backend.h` 通用接口 + `core/common/backend.c` 注册表/探测。
+- `ogs_backend.h` 通用接口 + `core/common/backend/backend.c` 注册表/探测。
 - `core/gswin2/backend.c` 适配现有 ogs2_engine，行为零变化。
 - `core/gswin5/backend.c` 只探测 DataPack5，create 返回 NULL（未实现）。
 - 测试 `tests/arch_test.c`：探测两版本 magic、GsWin2 经接口创建/更新/取帧、

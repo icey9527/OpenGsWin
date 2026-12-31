@@ -4,7 +4,7 @@
 #include <string.h>
 #include <math.h>
 
-#include "../common/ogs2_endian.h"
+#include "ogs2_endian.h"
 
 /* stb_vorbis 公有领域单文件解码器（许可证见文件尾），只用内存 API。 */
 #define STB_VORBIS_NO_STDIO
