@@ -315,12 +315,21 @@ static void snapshot_save(impl5 *im, int slot)
     if (slot < 0 || slot >= SNAP_MAX || !im->vm_ready)
         return;
     sn = &im->snaps[slot];
-    if (!sn->var4)
-        sn->var4 = (int32_t *)malloc(sizeof(im->vm.var4));
-    if (!sn->str40)
-        sn->str40 = (char *)malloc((size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
-    if (!sn->var4 || !sn->str40)
-        return;
+    if (!sn->var4 || !sn->str40) {
+        int32_t *nv = sn->var4;
+        char *ns = sn->str40;
+        if (!nv)
+            nv = (int32_t *)malloc(sizeof(im->vm.var4));
+        if (!ns)
+            ns = (char *)malloc((size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+        if (!nv || !ns) {
+            if (nv != sn->var4) free(nv);
+            if (ns != sn->str40) free(ns);
+            return; /* 分配失败不提交半个快照 */
+        }
+        sn->var4 = nv;
+        sn->str40 = ns;
+    }
     memcpy(sn->var4, im->vm.var4, sizeof(im->vm.var4));
     memcpy(sn->str40, im->vm.str40,
            (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
@@ -353,12 +362,22 @@ static int snapshot_load(impl5 *im, int slot)
     if (!sn->used || sn->depth == 0 || sn->depth > OGS5_CALL_MAX ||
         !sn->var4 || !sn->str40)
         return 0;
-    /* 先全校验脚本存在，失败不推进、不改当前状态 */
+    /* 先全校验脚本存在/可解析/ip 不越界，失败不推进、
+       不改当前状态（reset 后才发现坏脚本会毁当前运行）。 */
     for (i = 0; i < sn->depth; i++) {
         ogs5_pak_entry entry;
+        ogs5_scw tmp;
         if (!sn->script[i][0] ||
             ogs5_pak_find(&im->pak, sn->script[i], &entry) != OGS2_OK)
             return 0;
+        memset(&tmp, 0, sizeof(tmp));
+        if (ogs5_scw_load(entry.data, entry.size, &tmp) != OGS2_OK)
+            return 0;
+        if (sn->ip[i] > tmp.inst_count) {
+            ogs5_scw_free(&tmp);
+            return 0;
+        }
+        ogs5_scw_free(&tmp);
     }
     /* 图层/菜单/音频清理（保留快照本身），var2 不回滚；
        cfg_opt 是脚本守卫变量，读档不清（reset_all 才清）。 */
@@ -374,8 +393,7 @@ static int snapshot_load(impl5 *im, int slot)
         if (ogs5_vm_push_script(&im->vm, sn->script[i]) != OGS2_OK)
             return 0;
     for (i = 0; i < im->vm.depth && i < sn->depth; i++)
-        im->vm.frames[i].ip =
-            sn->ip[i] < im->vm.frames[i].scw.inst_count ? sn->ip[i] : 0;
+        im->vm.frames[i].ip = sn->ip[i]; /* 预校验已保证不越界 */
     memcpy(im->vm.var4, sn->var4, sizeof(im->vm.var4));
     memcpy(im->vm.str40, sn->str40,
            (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
@@ -1456,9 +1474,13 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
         keep_var2 = (int32_t *)malloc(sizeof(im->vm.var2));
         keep_str20 = (char *)malloc((size_t)OGS5_STR_COUNT *
                                      OGS5_STR_SIZE);
-        if (keep_var2)
-            memcpy(keep_var2, im->vm.var2, sizeof(im->vm.var2));
-        if (keep_str20 && im->vm.str20)
+        if (!keep_var2 || !keep_str20) {
+            free(keep_var2); free(keep_str20);
+            ogs5_pak_close(&new_pak);
+            return OGS2_ERR_NOMEM; /* 不静默丢 var2/str20 */
+        }
+        memcpy(keep_var2, im->vm.var2, sizeof(im->vm.var2));
+        if (im->vm.str20)
             memcpy(keep_str20, im->vm.str20,
                    (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
         ogs5_vm_free(&im->vm);
@@ -1476,6 +1498,7 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
         free(keep_str20);
         return err;
     }
+    im->vm_ready = 1; /* start 失败时 destroy 亦能释放 VM */
     if (keep_var2)
         memcpy(im->vm.var2, keep_var2, sizeof(im->vm.var2));
     if (keep_str20 && im->vm.str20)
@@ -1489,7 +1512,6 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
     err = ogs5_vm_start(&im->vm, entry_script);
     if (err != OGS2_OK)
         return err;
-    im->vm_ready = 1;
     im->wait_kind = OGS5_WAIT_NONE;
     im->sel_hover = -1;
     im->wait_chan = -1;

@@ -99,6 +99,10 @@ uint32_t ogs2_vm_stub_count(const ogs2_vm *vm, uint32_t opcode);
 uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm);
 uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm);
 const char *ogs2_vm_script_name(const ogs2_vm *vm);
+/* 脚本装载代次：start/JUMP_SCR/CALL_SCR/读档装帧每次 +1，RET_SCR
+   不变。宿主据此检测「同名脚本重入」（如 TITLE 内再跳 TITLE，
+   原版 FUN_00401b20 每次装载 TITLE 都复位）。 */
+uint32_t ogs2_vm_script_gen(const ogs2_vm *vm);
 /* 当前脚本字符串总数（已读分表尺寸，原版 FUN_00401b20 this+0xd70）。 */
 uint32_t ogs2_vm_string_count(const ogs2_vm *vm);
 

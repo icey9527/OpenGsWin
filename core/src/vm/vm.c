@@ -77,6 +77,7 @@ struct ogs2_vm {
     uint32_t stub_counts[OGS2_VM_OPCODE_SLOTS];
     uint32_t unknown_count;
     uint32_t name_lookup_miss;
+    uint32_t script_gen; /* 装载代次，见 ogs2_vm_script_gen */
 };
 
 static ogs2_err vm_fail(ogs2_vm *vm, ogs2_err err)
@@ -93,7 +94,9 @@ static ogs2_frame *vm_top(ogs2_vm *vm)
 static void clear_choices(ogs2_vm *vm)
 {
     uint32_t i;
-    for (i = 0; i < vm->choice_count && i < OGS2_VM_CHOICES; i++) {
+    /* 全槽清：SEL_ITEM 中途失败时 choice_count 未增，槽内
+       owned_text 仍须释放，否则泄漏/二次收集时悬空。 */
+    for (i = 0; i < OGS2_VM_CHOICES; i++) {
         free(vm->choices[i].owned_text);
         vm->choices[i].owned_text = NULL;
         vm->choices[i].text = NULL;
@@ -727,6 +730,24 @@ static ogs2_err jump_label(ogs2_vm *vm, const uint8_t *name, size_t name_len)
     return OGS2_ERR_RANGE;
 }
 
+static int label_exists(ogs2_vm *vm, const uint8_t *name, size_t name_len)
+{
+    ogs2_frame *frame = vm_top(vm);
+    uint32_t i;
+    if (!frame)
+        return 0;
+    for (i = 0; i < frame->scw->label_count; i++) {
+        const uint8_t *lname;
+        size_t llen;
+        uint32_t instr_off;
+        if (ogs2_scw_label_at(frame->scw, i, &lname, &llen,
+                              &instr_off) == OGS2_OK &&
+            llen == name_len && memcmp(lname, name, name_len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 /* 标签参数：单个 kind=32 节点，字符串即标签名。 */
 static ogs2_err arg_label(ogs2_vm *vm, const ogs2_scw *scw,
                           const uint8_t *nodes, uint32_t count,
@@ -772,6 +793,7 @@ static ogs2_err push_script(ogs2_vm *vm, const ogs2_scw *scw,
     frame->gosub_ip = 0;
     frame->gosub_valid = 0;
     frame_set_name(frame, name, name_len);
+    vm->script_gen++;
     return OGS2_OK;
 }
 
@@ -1269,6 +1291,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame->gosub_ip = 0;
             clear_choices(vm);
             vm->collecting = 0;
+            vm->script_gen++;
         } else if (name_len == 5 && memcmp(name, "TITLE", 5) == 0) {
             /* CALL_SCR TITLE 同样不保留调用者帧 */
             vm->frame_count = 1;
@@ -1281,6 +1304,7 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame->gosub_ip = 0;
             clear_choices(vm);
             vm->collecting = 0;
+            vm->script_gen++;
         } else {
             err = push_script(vm, target, name, name_len);
         }
@@ -1302,12 +1326,16 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             err = OGS2_ERR_FORMAT;
             break;
         }
-        if (instr.opcode == 140)
-            frame->if_count = 0; /* GOTO 先清IF深度（4024C0） */
         err = arg_label(vm, scw, args[0], counts[0],
                         label, sizeof(label) - 1, &label_len);
         if (err != OGS2_OK)
             break;
+        if (!label_exists(vm, label, label_len)) {
+            err = OGS2_ERR_RANGE; /* 坏标签不毁 IF/GOSUB 槽 */
+            break;
+        }
+        if (instr.opcode == 140)
+            frame->if_count = 0; /* GOTO 清IF深度（4024C0） */
         if (instr.opcode == 143) {
             frame->gosub_ip = frame->ip; /* 单槽，嵌套覆盖（原版） */
             frame->gosub_valid = 1;
@@ -1332,6 +1360,10 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
                        &cond);
         if (err != OGS2_OK || !cond)
             break;
+        if (!label_exists(vm, label, label_len)) {
+            err = OGS2_ERR_RANGE;
+            break;
+        }
         frame->if_count = 0; /* sub_405a00: 真则清 IF 栈 */
         err = jump_label(vm, label, label_len);
         break;
@@ -1570,11 +1602,13 @@ ogs2_err ogs2_vm_start(ogs2_vm *vm, const char *script_name)
     ogs2_err err;
     if (!vm || !script_name)
         return OGS2_ERR_INVAL;
-    vm_reset_run(vm);
+    /* 先装载校验，失败不毁当前帧栈/选择肢（二次 start 失败
+       保持原运行状态）。 */
     err = load_named(vm, (const uint8_t *)script_name, strlen(script_name),
                      &scw);
     if (err != OGS2_OK || !scw)
         return vm_fail(vm, err != OGS2_OK ? err : OGS2_ERR_FORMAT);
+    vm_reset_run(vm);
     return push_script(vm, scw, (const uint8_t *)script_name,
                        strlen(script_name));
 }
@@ -2002,13 +2036,21 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size)
         ogs2_vm_free(tmp);
         return err; /* 原子：失败不破坏当前状态 */
     }
-    swap = *vm;
-    *vm = *tmp;
-    *tmp = swap;
+    {
+        uint32_t gen = vm->script_gen + tmp->script_gen;
+        swap = *vm;
+        *vm = *tmp;
+        *tmp = swap;
+        vm->script_gen = gen; /* 代次单调，读档装帧可检测 */
+    }
     ogs2_vm_free(tmp);
     return OGS2_OK;
 }
 
+uint32_t ogs2_vm_script_gen(const ogs2_vm *vm)
+{
+    return vm ? vm->script_gen : 0;
+}
 uint32_t ogs2_vm_unknown_count(const ogs2_vm *vm) { return vm ? vm->unknown_count : 0; }
 uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm) { return vm ? vm->name_lookup_miss : 0; }
 
@@ -2166,6 +2208,7 @@ ogs2_err ogs2_vm_import_state(ogs2_vm *vm, const int32_t *v5000,
     if (!tmp)
         return OGS2_ERR_NOMEM;
     tmp->rng = vm->rng;
+    tmp->script_gen = vm->script_gen;
     tmp->sys_flag = vm->sys_flag;
     tmp->done = vm->done;
     tmp->collecting = vm->collecting;
@@ -2194,9 +2237,11 @@ ogs2_err ogs2_vm_import_state(ogs2_vm *vm, const int32_t *v5000,
         for (i = 0; i < vm->choice_count && i < OGS2_VM_CHOICES; i++) {
             tmp->choices[i] = vm->choices[i];
             tmp->choices[i].owned_text = NULL;
-            if (vm->choices[i].owned_text && vm->choices[i].text_len) {
-                tmp->choices[i].owned_text =
-                    (uint8_t *)malloc(vm->choices[i].text_len);
+            if (vm->choices[i].owned_text) {
+                /* 空文本 owned 亦须深拷贝，否则 text 指向旧 VM
+                   释放后的 owned_text（悬空）。 */
+                tmp->choices[i].owned_text = (uint8_t *)malloc(
+                    vm->choices[i].text_len ? vm->choices[i].text_len : 1);
                 if (!tmp->choices[i].owned_text) {
                     ogs2_vm_free(tmp);
                     return OGS2_ERR_NOMEM;

@@ -308,6 +308,7 @@ struct ogs2_engine {
     int pending_menu_hover0; /* flags0x100000+字节6：转场后 hover=0 */
     char voice_name[64];
     char prev_script[64];   /* 脚本跳转到 TITLE 的统一全重置检测 */
+    uint32_t prev_script_gen; /* VM 装载代次：TITLE 内重入亦检测 */
     int win_btn_hover;
     int ptr_x, ptr_y, ptr_valid; /* 最近指针位置（冷却到期重算悬停） */
     int menu_desc_suppressed; /* hover 移出后说明文清空，不回默认（FUN_00416270） */
@@ -501,6 +502,21 @@ static void apply_local_time_g51_55(ogs2_engine *eng)
     ogs2_vm_set_var(eng->vm, 8, 54, tp->tm_min);
     ogs2_vm_set_var(eng->vm, 8, 55, tp->tm_wday);
 }
+/* auto 开关唯一路径（原版 FUN_00402920）：auto_mode + config
+   字节13 镜像 + 字节15（关时清、开且字节14 开时置，字节14
+   本身不清）+ 窗口按钮1 状态，三处恒同步。auto 不碰 G50。 */
+static void set_auto_mode(ogs2_engine *eng, int on)
+{
+    eng->auto_mode = on != 0;
+    if (eng->sys_config_valid) {
+        eng->sys_config[13] = eng->auto_mode ? 1 : 0;
+        if (!eng->auto_mode)
+            eng->sys_config[15] = 0;
+        else if (eng->sys_config[14])
+            eng->sys_config[15] = 1;
+    }
+    eng->win_btn_state[1] = eng->auto_mode ? 2 : 0;
+}
 static void replay_deferred(ogs2_engine *eng);
 static void play_ui_se(ogs2_engine *eng, const char *name);
 /* 关 skip 的唯一路径：镜像 G50 + 补播延迟音频。 */
@@ -510,14 +526,16 @@ static void stop_skip_mode(ogs2_engine *eng)
     if (!prev)
         return;
     eng->skip_mode = 0;
+    eng->win_btn_state[2] = 0;
     mirror_g50_off(eng, prev);
     replay_deferred(eng);
 }
 /* 开 skip：与 auto 互斥。 */
 static void start_skip_mode(ogs2_engine *eng, int mode)
 {
-    eng->auto_mode = 0;
+    set_auto_mode(eng, 0);
     eng->skip_mode = mode;
+    eng->win_btn_state[2] = mode ? 2 : 0;
     mirror_g50_on(eng, mode);
 }
 /* ---------- 已读分表 MSRF.DAT（伪C FUN_00426f80 切表/427180 存表/
@@ -816,6 +834,43 @@ static void clear_onkey_blocking(ogs2_engine *eng)
     eng->pending_menu_hover0 = 0;
 }
 
+/* 读档/快照恢复共用的瞬时态清零：确认框/暂存/effect 终态/
+   flicker/pending effect/MSG auto·voice/desc/窗口按钮/backlog
+   悬停/延迟 SE loop/逐字进度/book chip 数/等待子状态/onkey
+   计时/快存缓存。恢复的画面不得被读档前的黑白终态、按钮
+   active 态或旧 MSG 索引污染。 */
+static void clear_load_transient(ogs2_engine *eng)
+{
+    int i;
+    eng->confirm_kind = 0; eng->confirm_hover = -1;
+    eng->title_staged_valid = 0; eng->title_hover = -1;
+    eng->title_confirm_slot = -1; eng->title_save_stay_until = 0;
+    eng->effect_hold = 0; eng->flicker_mode = 0;
+    eng->flicker_t = 0; eng->flicker_frame = 0; eng->flicker_accum_ms = 0;
+    eng->pending_effect_flag = 0; eng->pending_effect_opt3 = 0;
+    eng->effect_flag = 0; eng->effect_progress = 0;
+    eng->effect_end = 0; eng->effect_step = 0; eng->effect_accum_ms = 0;
+    eng->effect_opt2 = 0;
+    eng->msg_has_voice = 0; eng->msg_auto_ms = 0; eng->pause_ms = -1;
+    eng->desc_mode = 0; eng->menu_default_desc_len = 0;
+    eng->menu_default_desc[0] = 0;
+    for (i = 0; i < 7; i++) eng->win_btn_state[i] = 0;
+    eng->win_btn_hover = 0; eng->win_btn_cooldown_until = 0;
+    eng->backlog_hover = -1; eng->backlog_ev = 0;
+    memset(eng->deferred_se_loop, 0, sizeof(eng->deferred_se_loop));
+    eng->last_shown = 0;
+    eng->book_chips = 0;
+    eng->wait_click_skip = 0; eng->waiting_se_chan = 0;
+    eng->onkey_label[0] = 0; eng->onkey_kind = 0; eng->onkey_arg = 0;
+    eng->onkey_start_ms = 0; eng->onkey_idle_ms = 0;
+    eng->quick_exists_cache = 0; eng->quick_exists_until = 0;
+    eng->choice_progress = 256; eng->choice_exit_total = 512;
+    eng->anim_type = eng->anim_p2 = eng->anim_p3 = eng->anim_p4 = 0;
+    eng->anim_t = eng->anim_step = eng->anim_end = 0;
+    eng->anim_accum_ms = 0;
+    clear_transient_ui(eng);
+}
+
 static ogs2_err find_entry(ogs2_engine *eng, ogs2_pak_kind kind,
                            const char *name, ogs2_pak_entry *out)
 {
@@ -927,6 +982,7 @@ ogs2_engine *ogs2_engine_new(void)
        有文件时 system_load 覆盖 G60 并重写时间。 */
     ogs2_vm_set_var(eng->vm, 8, 60, 1);
     apply_local_time_g51_55(eng);
+    ogs2_engine_apply_volume(eng); /* 音频默认值与 settings 对齐 */
     set_status(eng, "no game data");
     return eng;
 }
@@ -1057,13 +1113,32 @@ ogs2_settings *ogs2_engine_settings(ogs2_engine *eng)
     return &eng->settings;
 }
 
+/* 预装载脚本校验（入缓存）：start/回标题失败时不毁当前状态。 */
+static int script_preload_ok(ogs2_engine *eng, const char *name)
+{
+    const ogs2_scw *scw = NULL;
+    size_t len = strlen(name);
+    if (len > 16)
+        len = 16; /* 同 VM load_named 截断 */
+    return load_script(eng, (const uint8_t *)name, len,
+                       &scw) == OGS2_OK && scw != NULL;
+}
+static void sync_prev_script(ogs2_engine *eng)
+{
+    snprintf(eng->prev_script, sizeof(eng->prev_script), "%s",
+             ogs2_vm_script_name(eng->vm));
+    eng->prev_script_gen = ogs2_vm_script_gen(eng->vm);
+}
+
 ogs2_err ogs2_engine_start_script(ogs2_engine *eng, const char *name)
 {
     if (!eng || !name)
         return OGS2_ERR_INVAL;
+    if (!script_preload_ok(eng, name))
+        return OGS2_ERR_RANGE; /* 失败不 reset、不毁当前运行 */
     engine_reset_run(eng, strcmp(name, "TITLE") == 0 ? 1 : 0);
     if (ogs2_vm_start(eng->vm, name) == OGS2_OK) {
-        snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", name);
+        sync_prev_script(eng);
         read_switch(eng);
         set_status(eng, "running");
         return OGS2_OK;
@@ -1093,17 +1168,25 @@ void ogs2_engine_menu_rect(const ogs2_engine *eng, uint32_t index,
 
 ogs2_err ogs2_engine_start(ogs2_engine *eng)
 {
-    engine_reset_run(eng, 0); /* 冷启动：不误清 cfg13/15 与 G50 */
     static const char *names[] = { "TITLE", "MAINLOOP", "START", "MAIN" }; /* 原版入口 TITLE */
     size_t i;
     int p;
+    if (!eng)
+        return OGS2_ERR_INVAL;
+    /* 先校验入口可装载再 reset：全失败不毁当前状态。入口为
+       TITLE 时按原版装载 TITLE 复位清 cfg13/15（冷启动残留
+       cfg13=1 不得禁用窗口按钮）；G50 仍条件清不误清。 */
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (!script_preload_ok(eng, names[i]))
+            continue;
+        engine_reset_run(eng, strcmp(names[i], "TITLE") == 0 ? 1 : 0);
         if (ogs2_vm_start(eng->vm, names[i]) == OGS2_OK) {
-            snprintf(eng->prev_script, sizeof(eng->prev_script), "%s", names[i]);
+            sync_prev_script(eng);
             read_switch(eng);
             set_status(eng, "running");
             return OGS2_OK;
         }
+        return OGS2_ERR_RANGE;
     }
     for (p = eng->pak_count - 1; p >= 0; p--) {
         ogs2_pak_entry entry;
@@ -1111,9 +1194,16 @@ ogs2_err ogs2_engine_start(ogs2_engine *eng)
             eng->paks[p].kind != OGS2_PAK_OTHER)
             continue;
         if (ogs2_pak_entry_at(&eng->paks[p].pak, 0, &entry) == OGS2_OK &&
-            ogs2_vm_start(eng->vm, entry.name) == OGS2_OK) {
-            set_status(eng, "running (first script)");
-            return OGS2_OK;
+            script_preload_ok(eng, entry.name)) {
+            engine_reset_run(eng,
+                             strcmp(entry.name, "TITLE") == 0 ? 1 : 0);
+            if (ogs2_vm_start(eng->vm, entry.name) == OGS2_OK) {
+                sync_prev_script(eng);
+                read_switch(eng);
+                set_status(eng, "running (first script)");
+                return OGS2_OK;
+            }
+            return OGS2_ERR_RANGE;
         }
     }
     set_status(eng, "SCR pak not found: copy game data to Documents/game/");
@@ -1263,7 +1353,20 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
     eng->pending_effect_type = -1;
     eng->waiting_pause = 0; eng->waiting_se = 0;
     eng->anim_active = 0; eng->movie_active = 0;
-    eng->auto_mode = 0; stop_skip_mode(eng);
+    /* 快照脚本可能异于当前：同步 prev/代次防 update 误判 TITLE
+       重入全重置；切已读表、恢复 MSG 索引未知不标记。瞬时态
+       （effect 终态/按钮/确认/暂存）一并清。 */
+    sync_prev_script(eng);
+    read_switch(eng);
+    eng->msg_text_index = -1;
+    {
+        int keep_waiting_choice = eng->waiting_choice;
+        clear_load_transient(eng);
+        eng->waiting_choice = keep_waiting_choice;
+        eng->choice_hover = -1; eng->choice_cursor = 0;
+        eng->choice_progress = 256; eng->choice_exiting = 0;
+    }
+    set_auto_mode(eng, 0); stop_skip_mode(eng);
     eng->done = 0;
     eng->frame_dirty = 1;
     return 1;
@@ -1308,7 +1411,12 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->has_bg = eng->has_chara = eng->has_overlay = eng->has_mask = 0;
     eng->bg_name[0] = eng->chara_name[0] = eng->overlay_name[0] = 0;
     eng->mask_name[0] = 0;
-    eng->sysg400_active = 0; eng->skip_mode = 0; eng->auto_mode = 0;
+    eng->sysg400_active = 0; eng->skip_mode = 0;
+    set_auto_mode(eng, 0); /* cfg13/15 镜像随 auto 关清（原版
+                              reset 调 FUN_00402920(0)）；冷启动
+                              sys_config 未读入时不写保留区，
+                              入口 TITLE 另由 title_flags 清 */
+    eng->win_btn_state[2] = 0;
     eng->timer_base_ms = eng->elapsed_ms; /* TIMER 基准重置 */
     if (title_flags & 1)
         clear_cfg_13_15(eng);
@@ -1319,6 +1427,17 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     memset(eng->audio_loop, 0, sizeof(eng->audio_loop));
     memset(eng->deferred_bgm, 0, sizeof(eng->deferred_bgm));
     memset(eng->deferred_se, 0, sizeof(eng->deferred_se));
+    memset(eng->audio_vol, 0, sizeof(eng->audio_vol));
+    memset(eng->audio_pan, 0, sizeof(eng->audio_pan));
+    memset(eng->audio_loop_point, 0, sizeof(eng->audio_loop_point));
+    /* 图层坐标/脸图可见/MSG 子状态/等待子状态回新建默认值，
+       二次进入不带旧坐标与旧 auto 计时。 */
+    eng->chara_visible = 1;
+    eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
+    eng->overlay_x = eng->overlay_y = 0;
+    free(eng->msg_copy); eng->msg_copy = NULL; eng->msg_copy_len = 0;
+    free(eng->name_copy); eng->name_copy = NULL; eng->name_copy_len = 0;
+    clear_load_transient(eng);
     eng->title_staged_valid = 0;
     eng->choice_exiting = 0; eng->choice_hover = -1;
     eng->msg_page_start = eng->msg_page_end = 0;
@@ -1329,6 +1448,9 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     for (i = 0; i < 8; i++) {
         eng->sprites[i].has = eng->sprites[i].visible = 0;
         eng->sprites[i].name[0] = 0;
+        eng->sprites[i].alpha = 255; eng->sprites[i].blur = 0;
+        eng->sprites[i].dst_x = eng->sprites[i].dst_y = 0;
+        eng->sprites[i].src_x = eng->sprites[i].src_y = 0;
     }
     for (i = 0; i < 7; i++) eng->win_btn_state[i] = 0;
     eng->box.visible = 0;
@@ -2085,15 +2207,21 @@ static void confirm_tap(ogs2_engine *eng, int x, int y)
         return; /* 框外无动作 */
     eng->confirm_cursor = 0;
     if (eng->confirm_kind == 1) { /* 是：回标题 */
-        play_ui_se(eng, "SSE001");
+        if (!script_preload_ok(eng, "TITLE")) {
+            set_status(eng, "TITLE not found");
+            return; /* 装载失败不毁当前运行 */
+        }
         eng->confirm_kind = 0;
         eng->confirm_hover = -1;
         eng->waiting_title = 0;
         eng->title_save_mode = 0;
         eng->title_staged_valid = 0;
         engine_reset_run(eng, 3); /* 回标题确认路径：cfg13/15+btn 清 */
-        if (ogs2_vm_start(eng->vm, "TITLE") == OGS2_OK)
-            snprintf(eng->prev_script, sizeof(eng->prev_script), "TITLE");
+        if (ogs2_vm_start(eng->vm, "TITLE") == OGS2_OK) {
+            sync_prev_script(eng);
+            read_switch(eng);
+        }
+        play_ui_se(eng, "SSE001"); /* reset 后播，免被 stop_all 杀 */
     } else { /* 是：退出 */
         eng->confirm_kind = 0;
         eng->confirm_hover = -1;
@@ -2894,6 +3022,27 @@ static void msg_finish(ogs2_engine *eng)
     ogs2_audio_stop(eng->audio, OGS2_AUDIO_VOICE, 0);
 }
 
+/* 即时写 System.sav（G/config/settings/title_page 全量）。
+   原版普通存档/快存同时写 System（FUN_0040f230 flag=1 ->
+   FUN_00416b60），退出写 config+G（FUN_00425790）；杀进程
+   不丢已存档时刻的 G/settings。成功返回 1。 */
+static int write_system_now(ogs2_engine *eng)
+{
+    size_t size = 0;
+    uint8_t *buf;
+    int ok = 0;
+    if (!eng->system_write_cb ||
+        ogs2_engine_system_save(eng, NULL, 0, &size) != OGS2_OK)
+        return 0;
+    buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return 0;
+    if (ogs2_engine_system_save(eng, buf, size, &size) == OGS2_OK)
+        ok = eng->system_write_cb(eng->save_user, buf, size) != 0;
+    free(buf);
+    return ok;
+}
+
 void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
 {
     int steps;
@@ -2911,16 +3060,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         ogs2_vm_get_var(eng->vm, 8, 100, &g100);
         flags = (g70 ? 1 : 0) | (g100 ? 2 : 0);
         if ((flags & ~eng->sys_flags_saved) && eng->system_write_cb) {
-            size_t size = 0;
-            if (ogs2_engine_system_save(eng, NULL, 0, &size) == OGS2_OK) {
-                uint8_t *buf = (uint8_t *)malloc(size);
-                if (buf) {
-                    if (ogs2_engine_system_save(eng, buf, size, &size) == OGS2_OK &&
-                        eng->system_write_cb(eng->save_user, buf, size))
-                        eng->sys_flags_saved = flags;
-                    free(buf);
-                }
-            }
+            if (write_system_now(eng))
+                eng->sys_flags_saved = flags;
         } else if (!(flags & ~eng->sys_flags_saved)) {
             eng->sys_flags_saved = flags; /* 仅清位：同步，不写盘 */
         }
@@ -3246,15 +3387,20 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     eng->frame_dirty = 1; /* VM 即将推进，画面可能变化 */
     for (steps = 0; steps < 100000; steps++) {
         ogs2_vm_event ev;
-        /* 脚本跳转回 TITLE 与 command4/7 共用统一全重置 */
+        /* 脚本装载 TITLE 全重置（原版 FUN_00401b20 每次装载
+           TITLE 都清 backlog/复位/G500，含 TITLE 内 JUMP/CALL
+           重入）；代次区分同名重入与 RET 回到 TITLE 帧（后者
+           不装载、不重置）。 */
         {
             const char *sn = ogs2_vm_script_name(eng->vm);
-            if (sn && strcmp(sn, eng->prev_script) != 0) {
-                if (strcmp(sn, "TITLE") == 0 && eng->prev_script[0] &&
-                    strcmp(eng->prev_script, "TITLE") != 0)
-                    engine_reset_run(eng, 1); /* 脚本跳 TITLE */
+            uint32_t gen = ogs2_vm_script_gen(eng->vm);
+            if (sn && gen != eng->prev_script_gen) {
+                if (strcmp(sn, "TITLE") == 0 && eng->prev_script[0])
+                    engine_reset_run(eng, 1);
+                sync_prev_script(eng);
+            } else if (sn && strcmp(sn, eng->prev_script) != 0) {
                 snprintf(eng->prev_script, sizeof(eng->prev_script),
-                         "%s", sn);
+                         "%s", sn); /* RET 换帧：只同步名 */
             }
         }
         read_switch(eng); /* 脚本名+字符串总数切换已读分表 */
@@ -3330,7 +3476,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 continue;
             }
             if (ev.opcode == 85) { /* AUTO_SET：与 skip 互斥，auto 不碰 G50 */
-                eng->auto_mode = ev.arg != 0;
+                set_auto_mode(eng, ev.arg != 0);
                 if (eng->auto_mode)
                     stop_skip_mode(eng);
                 continue;
@@ -3785,6 +3931,8 @@ static int title_write_save(ogs2_engine *eng, int slot)
     if (ogs2_engine_save(eng, buf, sz, &sz) == OGS2_OK)
         ok = eng->save_write_cb(eng->save_user, slot, buf, sz) != 0;
     free(buf);
+    if (ok)
+        write_system_now(eng); /* 原版存档同时落 System */
     return ok;
 }
 
@@ -4188,15 +4336,7 @@ static int quick_save(ogs2_engine *eng)
         return 0;
     eng->quick_exists_cache = 1;
     eng->quick_exists_until = eng->elapsed_ms + 500;
-    if (eng->system_write_cb &&
-        ogs2_engine_system_save(eng, NULL, 0, &size) == OGS2_OK) {
-        buf = (uint8_t *)malloc(size);
-        if (buf) {
-            if (ogs2_engine_system_save(eng, buf, size, &size) == OGS2_OK)
-                eng->system_write_cb(eng->save_user, buf, size);
-            free(buf);
-        }
-    }
+    write_system_now(eng);
     return 1;
 }
 
@@ -4315,13 +4455,12 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
     switch (btn) {
     case 1:
         if (eng->auto_mode) {
-            eng->auto_mode = 0;
+            set_auto_mode(eng, 0);
             play_ui_se(eng, "SSE002");
         } else {
-            eng->auto_mode = 1;
+            set_auto_mode(eng, 1);
             play_ui_se(eng, "SSE003");
         }
-        eng->win_btn_state[1] = eng->auto_mode ? 2 : 0;
         break;
     case 2:
         if (eng->skip_mode) {
@@ -4331,7 +4470,6 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
             start_skip_mode(eng, 1);
             play_ui_se(eng, "SSE003");
         }
-        eng->win_btn_state[2] = eng->skip_mode ? 2 : 0;
         break;
     case 3:
         if (!backlog_open(eng))
@@ -4370,7 +4508,7 @@ static int msg_confirm(ogs2_engine *eng)
     if (!eng->waiting_msg)
         return 0;
     if (eng->skip_mode || eng->auto_mode) {
-        eng->auto_mode = 0; /* auto 不误清 G50 */
+        set_auto_mode(eng, 0); /* auto 不误清 G50 */
         stop_skip_mode(eng);
         msg_complete_page(eng); /* 补全本页，本帧不推进 */
         return 1;
@@ -4557,6 +4695,7 @@ if (eng->pending_choice.vm_buf) { /* 选中提交上一选择肢快照 */
     snap_clear(&eng->prev_choice);
     eng->prev_choice = eng->pending_choice;
     memset(&eng->pending_choice, 0, sizeof(eng->pending_choice));
+    /* 所有权转移给 prev，pending 只清指针不释放 */
 }
 eng->choice_exiting = 1; /* 退出动画 512 步8，VM 阻塞 */
 eng->choice_exit_progress = 0;
@@ -4568,7 +4707,7 @@ return;
 }
 }
 /* 空白 tap 清 skip+auto */
-eng->auto_mode = 0;
+set_auto_mode(eng, 0);
 stop_skip_mode(eng);
 return;
 }
@@ -4725,11 +4864,11 @@ int ogs2_engine_toggle_auto(ogs2_engine *eng)
     if (!eng || toggle_blocked(eng))
         return 0;
     if (eng->auto_mode) {
-        eng->auto_mode = 0; /* auto 不碰 G50 */
+        set_auto_mode(eng, 0); /* auto 不碰 G50 */
     } else {
         if (eng->skip_mode || eng->ctrl_skip)
-            return 0; /* FUN_0040ff10 flags==0 */
-        eng->auto_mode = 1;
+            return 0; /* FUN_0040ff10 flags==0 谓词门控，不互斥停 skip */
+        set_auto_mode(eng, 1); /* cfg13/15 镜像同步 */
     }
     eng->frame_dirty = 1;
     return 1;
@@ -4761,13 +4900,16 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
         return 0;
     if (cmd == 7 || cmd == 15) { /* 重播 logo/首运行重置：壳层功能，
                                     原版无此命令，保持立即 */
+        if (!script_preload_ok(eng, "TITLE"))
+            return 0; /* 失败不改 G、不 reset */
         ogs2_vm_set_var(eng->vm, 8, 70, 0); /* 7 只清 G70，不清 G100 等 */
         if (cmd == 15)
             ogs2_vm_set_var(eng->vm, 8, 100, 0); /* 首运行：logo+OP 都重演 */
         engine_reset_run(eng, 1);
         if (ogs2_vm_start(eng->vm, "TITLE") != OGS2_OK)
             return 0;
-        snprintf(eng->prev_script, sizeof(eng->prev_script), "TITLE");
+        sync_prev_script(eng);
+        read_switch(eng);
         eng->frame_dirty = 1;
         return 1;
     }
@@ -6182,11 +6324,30 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
                 return OGS2_ERR_FORMAT;
         }
     }
-    /* 全校验通过（含 VM 原子 load）后才提交引擎状态 */
-    prev_skip = eng->skip_mode;
-    err = ogs2_vm_load(eng->vm, r.p, vm_len);
-    if (err != OGS2_OK)
-        return err;
+    /* 全校验通过（含 VM 原子 load）后才提交引擎状态；文本副本
+       先分配，malloc 失败不半提交。 */
+    {
+        uint8_t *nc = (uint8_t *)malloc(name_len ? name_len : 1);
+        uint8_t *mc = (uint8_t *)malloc(msg_len ? msg_len : 1);
+        if (!nc || !mc) {
+            free(nc); free(mc);
+            return OGS2_ERR_NOMEM;
+        }
+        if (name_len)
+            memcpy(nc, name_str, name_len);
+        if (msg_len)
+            memcpy(mc, msg_str, msg_len);
+        prev_skip = eng->skip_mode;
+        err = ogs2_vm_load(eng->vm, r.p, vm_len);
+        if (err != OGS2_OK) {
+            free(nc); free(mc);
+            return err;
+        }
+        free(eng->name_copy); eng->name_copy = nc;
+        eng->name_copy_len = name_len;
+        free(eng->msg_copy); eng->msg_copy = mc;
+        eng->msg_copy_len = msg_len;
+    }
     eng->settings.encoding = (ogs2_text_encoding)v[0];
     eng->settings.scale = (ogs2_scale_mode)v[2];
     eng->settings.volume = (int32_t)v[3];
@@ -6255,22 +6416,38 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     memcpy(eng->overlay_name, overlay_str ? overlay_str : (const uint8_t *)"",
            overlay_len);
     eng->overlay_name[overlay_len] = '\0';
-    free(eng->name_copy);
-    eng->name_copy = (uint8_t *)malloc(name_len ? name_len : 1);
-    if (!eng->name_copy)
-        return OGS2_ERR_NOMEM;
-    if (name_len)
-        memcpy(eng->name_copy, name_str, name_len);
-    eng->name_copy_len = name_len;
-    free(eng->msg_copy);
-    eng->msg_copy = (uint8_t *)malloc(msg_len ? msg_len : 1);
-    if (!eng->msg_copy)
-        return OGS2_ERR_NOMEM;
-    if (msg_len)
-        memcpy(eng->msg_copy, msg_str, msg_len);
-    eng->msg_copy_len = msg_len;
-    snprintf(eng->prev_script, sizeof(eng->prev_script), "%s",
-             ogs2_vm_script_name(eng->vm));
+    sync_prev_script(eng);
+    /* 旧版档无字段一律回默认，不残留读档前状态：skip/auto/btn/
+       chips/sprites/mask/menu 图集/音频登记/延迟音频/ctrl。
+       v3 在下方按档恢复覆盖。 */
+    eng->skip_mode = 0; set_auto_mode(eng, 0);
+    eng->btn_enabled = 0; eng->ctrl_skip = 0;
+    eng->chip_count = 0; eng->menu_flags = 0;
+    eng->bgm_name[0] = eng->se_name[0] = eng->voice_name[0] = 0;
+    eng->mask_name[0] = 0; eng->menu_atlas_name[0] = 0;
+    eng->has_mask = 0; eng->has_menu_atlas = 0;
+    ogs2_image_free(&eng->mask);
+    ogs2_image_free(&eng->menu_atlas);
+    memset(eng->audio_name, 0, sizeof(eng->audio_name));
+    memset(eng->audio_loop, 0, sizeof(eng->audio_loop));
+    memset(eng->audio_vol, 0, sizeof(eng->audio_vol));
+    memset(eng->audio_pan, 0, sizeof(eng->audio_pan));
+    memset(eng->audio_loop_point, 0, sizeof(eng->audio_loop_point));
+    memset(eng->deferred_bgm, 0, sizeof(eng->deferred_bgm));
+    memset(eng->deferred_se, 0, sizeof(eng->deferred_se));
+    snap_clear(&eng->pending_choice);
+    clear_load_transient(eng);
+    {
+        int si;
+        for (si = 0; si < 8; si++) {
+            ogs2_image_free(&eng->sprites[si].img);
+            eng->sprites[si].has = eng->sprites[si].visible = 0;
+            eng->sprites[si].name[0] = 0;
+            eng->sprites[si].alpha = 255; eng->sprites[si].blur = 0;
+            eng->sprites[si].dst_x = eng->sprites[si].dst_y = 0;
+            eng->sprites[si].src_x = eng->sprites[si].src_y = 0;
+        }
+    }
     r.p += vm_len;
     r.left -= vm_len;
     if (version == 3) {
@@ -6306,6 +6483,7 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
                 er_u32(&r, &f[j]);
             sp->has = f[0] != 0;
             sp->visible = f[1] != 0;
+            sp->blur = 0; /* 旧格式无 blur，不残留 */
             sp->alpha = (int32_t)f[2];
             sp->dst_x = (int32_t)f[3];
             sp->dst_y = (int32_t)f[4];
@@ -6352,6 +6530,7 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
             set_image(eng, &eng->mask, &eng->has_mask, eng->mask_name,
                       (const uint8_t *)eng->mask_name,
                       strlen(eng->mask_name));
+        else { ogs2_image_free(&eng->mask); eng->has_mask = 0; }
         if (eng->menu_atlas_name[0])
             set_image(eng, &eng->menu_atlas, &eng->has_menu_atlas,
                       eng->menu_atlas_name,
@@ -6414,6 +6593,9 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
         eng->window_visible = 1;
     } else {
         ogs2_textbox_clear(&eng->box);
+        eng->box.visible = 0;
+        if (version < 2)
+            eng->window_visible = 0;
     }
     /* 读档：切已读表到存档脚本；首条 MSG 去重（原版 e40）；
        恢复的 MSG 索引未知，推进不标记。backlog 本体由存档路
@@ -6424,6 +6606,8 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     /* 读档清零：cfg13/15、btn_enabled、G500、G50 条件镜像、
        timer 基准；TITLE 帧存档清 backlog。 */
     clear_cfg_13_15(eng);
+    set_auto_mode(eng, eng->auto_mode); /* cfg13/15 与恢复值同步 */
+    eng->win_btn_state[2] = eng->skip_mode ? 2 : 0;
     eng->btn_enabled = 0;
     ogs2_vm_set_var(eng->vm, 8, 500, 0);
     if (eng->skip_mode)
@@ -7226,8 +7410,9 @@ static ogs2_err orig_decode_segment(const uint8_t *seg, size_t seg_len,
 /* ----- config 800B <-> ogs2_settings -----
    开关字节 0..127 默认全 1，例外置 0：0,3,4,13,14,15,28,32,33,34,36；
    128..255 默认全 1，例外 151=0。已定位：5 特效、6 光标 warp、
-   9 阴影、11 五开关之一、12 已读 skip、16 选择后停 skip（极性与
-   switches[0] 相反）、24 BGM 启用、25 语音、26 SE。
+   9 阴影、11 五开关之一、12 已读 skip、13 auto 镜像、14 auto
+   窗口按钮禁用条件、15 auto∧14 镜像、16 选择后停 skip（极性
+   与 switches[0] 相反）、24 BGM 启用、25 SE、26 语音。
    i32：256=180、260 文字速度档、264 自动等待档、268 主音量
    （直值 0..256，真实档 256=满格；settings.volume 为百分比，
    换算 volume*256/100，非整百分比回写有量化误差）、272/276 混音（未定位，原样保留）、
@@ -7391,28 +7576,37 @@ static ogs2_err orig_system_load(ogs2_engine *eng, const uint8_t *buf,
     err = orig_decode_segment(buf + ORIG_HEAD_SIZE + extra_len, g_len, 1,
                               plain, ORIG_G_PLAIN);
     if (err == OGS2_OK) {
-        for (i = 0; i < 5000; i++)
-            g[i] = (int32_t)orig_rd32(plain + i * 4);
-        err = ogs2_vm_import_state(eng->vm, NULL, g, NULL, NULL, 0);
+        uint8_t *extra = NULL;
+        if (extra_len) {
+            extra = (uint8_t *)malloc(extra_len);
+            if (!extra)
+                err = OGS2_ERR_NOMEM;
+            else
+                memcpy(extra, buf + ORIG_HEAD_SIZE, extra_len);
+        }
+        if (err == OGS2_OK) {
+            for (i = 0; i < 5000; i++)
+                g[i] = (int32_t)orig_rd32(plain + i * 4);
+            err = ogs2_vm_import_state(eng->vm, NULL, g, NULL, NULL, 0);
+        }
+        if (err == OGS2_OK) {
+            /* 全成功才提交保留区，失败不半提交 */
+            memcpy(eng->sys_config, buf + ORIG_CONFIG_OFF,
+                   ORIG_CONFIG_SIZE);
+            eng->sys_config_valid = 1;
+            memcpy(eng->sys_head_tail, buf + 0x330,
+                   sizeof(eng->sys_head_tail));
+            free(eng->sys_extra);
+            eng->sys_extra = extra;
+            eng->sys_extra_len = extra_len;
+        } else {
+            free(extra);
+        }
     }
     free(plain);
     free(g);
     if (err != OGS2_OK)
         return err;
-    /* 提交成功后保存保留区供回写 */
-    memcpy(eng->sys_config, buf + ORIG_CONFIG_OFF, ORIG_CONFIG_SIZE);
-    eng->sys_config_valid = 1;
-    memcpy(eng->sys_head_tail, buf + 0x330, sizeof(eng->sys_head_tail));
-    free(eng->sys_extra);
-    eng->sys_extra = NULL;
-    eng->sys_extra_len = 0;
-    if (extra_len) {
-        eng->sys_extra = (uint8_t *)malloc(extra_len);
-        if (!eng->sys_extra)
-            return OGS2_ERR_NOMEM;
-        memcpy(eng->sys_extra, buf + ORIG_HEAD_SIZE, extra_len);
-        eng->sys_extra_len = extra_len;
-    }
     orig_config_to_settings(eng->sys_config, eng);
     ogs2_engine_apply_volume(eng);
     system_load_clear_logo_flags(eng);
@@ -7911,8 +8105,11 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     eng->backlog_active = 0;
     eng->window_hidden = 0;
     eng->skip_mode = 0;
-    eng->auto_mode = 0;
+    set_auto_mode(eng, 0);
     eng->ctrl_skip = 0;
+    clear_load_transient(eng);
+    snap_clear(&eng->pending_choice);
+    free(eng->name_copy); eng->name_copy = NULL; eng->name_copy_len = 0;
     eng->done = 0;
     /* 读档清零：cfg13/15、btn、G500、G50 条件清、timer、瞬时 UI */
     clear_cfg_13_15(eng);
@@ -7922,8 +8119,11 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     eng->timer_base_ms = eng->elapsed_ms;
     clear_transient_ui(eng);
     eng->overlay_alpha = 255;
-    snprintf(eng->prev_script, sizeof(eng->prev_script), "%s",
-             ogs2_vm_script_name(eng->vm));
+    sync_prev_script(eng);
+    /* 切已读表到存档脚本、恢复 MSG 索引未知：推进时不得用
+       读档前脚本的表/索引误标已读（legacy 路径同此）。 */
+    read_switch(eng);
+    eng->msg_text_index = -1;
 
     /* backlog：环索引=最新条槽号，条目原位入环（真实档确证），
        读档首条去重。next=最新+1，追加覆盖最旧。 */
@@ -7975,6 +8175,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         ogs2_image_free(&eng->bg);
         eng->has_bg = 0;
         eng->bg_name[0] = 0;
+        eng->bg_dst_x = eng->bg_dst_y = eng->bg_src_x = eng->bg_src_y = 0;
     }
     if (layer_name[1][0]) {
         set_image(eng, &eng->chara, &eng->has_chara, eng->chara_name,
@@ -7987,6 +8188,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         ogs2_image_free(&eng->chara);
         eng->has_chara = 0;
         eng->chara_name[0] = 0;
+        eng->chara_visible = 0;
     }
     {
         int si;
@@ -7995,6 +8197,10 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             eng->sprites[si].has = 0;
             eng->sprites[si].visible = 0;
             eng->sprites[si].name[0] = 0;
+            eng->sprites[si].alpha = 255;
+            eng->sprites[si].blur = 0;
+            eng->sprites[si].dst_x = eng->sprites[si].dst_y = 0;
+            eng->sprites[si].src_x = eng->sprites[si].src_y = 0;
         }
     }
     if (layer_name[2][0]) {
@@ -8005,7 +8211,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             snprintf(eng->sprites[0].name,
                      sizeof(eng->sprites[0].name), "%s", layer_name[2]);
         eng->sprites[0].visible = eng->sprites[0].has;
-        eng->sprites[0].alpha = 255;
+        eng->sprites[0].alpha = 255; eng->sprites[0].blur = 0;
         eng->sprites[0].src_x = layer_rect[2][0];
         eng->sprites[0].src_y = layer_rect[2][1];
         eng->sprites[0].dst_x = layer_rect[2][2];
@@ -8023,6 +8229,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         ogs2_image_free(&eng->overlay);
         eng->has_overlay = 0;
         eng->overlay_name[0] = 0;
+        eng->overlay_x = eng->overlay_y = 0;
     }
     if (layer_name[4][0]) {
         set_image(eng, &eng->sprites[1].img, &eng->sprites[1].has,
@@ -8032,7 +8239,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             snprintf(eng->sprites[1].name,
                      sizeof(eng->sprites[1].name), "%s", layer_name[4]);
         eng->sprites[1].visible = eng->sprites[1].has;
-        eng->sprites[1].alpha = 255;
+        eng->sprites[1].alpha = 255; eng->sprites[1].blur = 0;
         eng->sprites[1].src_x = layer_rect[4][0];
         eng->sprites[1].src_y = layer_rect[4][1];
         eng->sprites[1].dst_x = layer_rect[4][2];
@@ -8106,7 +8313,9 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             eng->waiting_msg = 1;
         }
     } else {
+        free(eng->msg_copy); eng->msg_copy = NULL; eng->msg_copy_len = 0;
         ogs2_textbox_clear(&eng->box);
+        eng->box.visible = 0;
         eng->window_visible = 0;
     }
     set_status(eng, "running");

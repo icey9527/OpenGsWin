@@ -321,13 +321,17 @@ void ogs5_vm_free(ogs5_vm *vm)
 static ogs2_err load_frame(ogs5_vm *vm, int slot, const char *script)
 {
     ogs5_pak_entry entry;
+    ogs5_scw tmp;
     ogs2_err err = ogs5_pak_find(vm->pak, script, &entry);
     if (err != OGS2_OK)
         return err;
-    ogs5_scw_free(&vm->frames[slot].scw);
-    err = ogs5_scw_load(entry.data, entry.size, &vm->frames[slot].scw);
+    /* 先解析到临时 scw，成功才替换：损坏脚本不毁旧帧。 */
+    memset(&tmp, 0, sizeof(tmp));
+    err = ogs5_scw_load(entry.data, entry.size, &tmp);
     if (err != OGS2_OK)
         return err;
+    ogs5_scw_free(&vm->frames[slot].scw);
+    vm->frames[slot].scw = tmp;
     memcpy(vm->frames[slot].script, entry.name, 64);
     vm->frames[slot].script[64] = 0;
     vm->frames[slot].ip = 0;
@@ -340,9 +344,15 @@ ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script)
     ogs2_err err;
     if (!vm || !entry_script)
         return OGS2_ERR_INVAL;
-    for (i = 0; i < vm->depth; i++)
+    /* 先装载入口帧（原子替换 frame0），失败保留旧栈/状态；
+       成功后才清其余帧与会话状态。reset_pending 一并清，
+       二次 start 不带上次 ENTRY/RET_RESET 的待复位。 */
+    err = load_frame(vm, 0, entry_script);
+    if (err != OGS2_OK)
+        return err;
+    for (i = 1; i < vm->depth; i++)
         ogs5_scw_free(&vm->frames[i].scw);
-    vm->depth = 0;
+    vm->depth = 1;
     vm->done = 0;
     vm->sel_waiting = 0;
     vm->sel_active = 0;
@@ -351,10 +361,8 @@ ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script)
     vm->entry[0] = 0;
     vm->steps = 0;
     vm->if_depth = 0;
-    err = load_frame(vm, 0, entry_script);
-    if (err == OGS2_OK)
-        vm->depth = 1;
-    return err;
+    vm->reset_pending = 0;
+    return OGS2_OK;
 }
 
 static int is_wait_op(uint16_t op)
@@ -511,7 +519,18 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
     case 0x0223: /* ENTRY_SCR "script"：登记入口（dispatch 547）后替换执行 */
         if (!ev->args[0].s)
             return OGS2_ERR_FORMAT;
-        strncpy(vm->entry, ev->args[0].s, sizeof(vm->entry) - 1);
+        /* 先装载入口帧，失败不毁旧栈、不留 reset_pending。
+           args[0].s 指向当前帧 scw 字符串表，load_frame 会释放它，
+           先拷贝名字再装载（整合 ASan UAF）。 */
+        {
+            char entry_name[sizeof(vm->entry)];
+            strncpy(entry_name, ev->args[0].s, sizeof(entry_name) - 1);
+            entry_name[sizeof(entry_name) - 1] = 0;
+            err = load_frame(vm, 0, entry_name);
+            if (err != OGS2_OK)
+                return err;
+            strncpy(vm->entry, entry_name, sizeof(vm->entry) - 1);
+        }
         vm->entry[sizeof(vm->entry) - 1] = 0;
         /* 原版 FUN_00424240 系统复位后新建上下文：清调用栈/IF/选择，
            只留入口帧（复位变量范围未完全确证，不清变量组） */
@@ -526,9 +545,6 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
             vm->sel_count = 0;
             vm->reset_pending = 1; /* 后端 reset_all (418c67) */
         }
-        err = load_frame(vm, 0, ev->args[0].s);
-        if (err != OGS2_OK)
-            return err;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
     case 0x01C6: /* RET_SCR：栈空原版报错后 Advance 继续，不停机 */
@@ -559,6 +575,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         return ogs5_vm_step(vm, ev);
     case 0x01CC: /* SEL_START */
         vm->sel_active = 1;
+        vm->sel_waiting = 0; /* 二次收集不带旧等待 */
         vm->sel_count = 0;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
@@ -583,10 +600,14 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         int start = ev->arg_count > 1 ? ev->args[1].i : 0;
         int count = ev->arg_count > 2 ? ev->args[2].i : 0;
         int32_t val = ev->arg_count > 3 ? ev->args[3].i : 0;
-        int i;
-        for (i = 0; i < count; i++)
-            if (start + i >= 0 && start + i < OGS5_VAR_COUNT)
-                arr[start + i] = val;
+        int i, lo, hi;
+        /* 区间钳制：start/count 脚本可控，防 int 溢出与长循环 */
+        lo = start < 0 ? 0 : start;
+        hi = (int64_t)start + count > OGS5_VAR_COUNT
+                 ? OGS5_VAR_COUNT
+                 : (int)((int64_t)start + count);
+        for (i = lo; i < hi; i++)
+            arr[i] = val;
         memset(ev, 0, sizeof(*ev));
         return ogs5_vm_step(vm, ev);
     }
@@ -594,9 +615,13 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         int kind = (ev->arg_count > 0 && ev->args[0].i != 0) ? 0x40 : 0x20;
         int start = ev->arg_count > 1 ? ev->args[1].i : 0;
         int count = ev->arg_count > 2 ? ev->args[2].i : 0;
-        int i;
-        for (i = 0; i < count; i++) {
-            char *slot = str_slot(vm, kind, start + i);
+        int i, lo, hi;
+        lo = start < 0 ? 0 : start;
+        hi = (int64_t)start + count > OGS5_STR_COUNT
+                 ? OGS5_STR_COUNT
+                 : (int)((int64_t)start + count);
+        for (i = lo; i < hi; i++) {
+            char *slot = str_slot(vm, kind, i);
             if (slot)
                 slot[0] = 0;
         }
