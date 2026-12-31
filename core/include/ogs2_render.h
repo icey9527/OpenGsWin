@@ -29,6 +29,11 @@ typedef struct ogs2_image {
    成功后 img 持有 px/alpha，调用方用 ogs2_image_free 释放；失败时 img 清零。 */
 ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img);
 void ogs2_image_free(ogs2_image *img);
+/* BG_FADE 覆盖层（LBG* 752x400 8bpp 无 alpha）原版呈椭圆暗角：
+   四边渐隐 alpha（2027-01-01 原版对比图逐像素量测：距左右边
+   25px alpha~0.1、75px~0.9；距上下边 20px~0.05、60px~0.85）。
+   已有 alpha 平面时不动。返回 1 成功/已有，0 失败。 */
+int ogs2_image_add_edge_alpha(ogs2_image *img);
 
 /* RGB565 帧缓冲。 */
 typedef struct ogs2_fb {

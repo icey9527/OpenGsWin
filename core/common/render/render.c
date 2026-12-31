@@ -142,6 +142,50 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
     return OGS2_OK;
 }
 
+int ogs2_image_add_edge_alpha(ogs2_image *img)
+{
+    size_t pixels;
+    uint16_t *px;
+    uint8_t *alpha;
+    int x, y;
+    if (!img || !img->px || img->width <= 0 || img->height <= 0)
+        return 0;
+    if (img->alpha)
+        return 1;
+    pixels = (size_t)img->width * (size_t)img->height;
+    px = (uint16_t *)malloc(pixels * 2 + pixels +
+                            (img->index ? pixels : 0));
+    if (!px)
+        return 0;
+    memcpy(px, img->px, pixels * 2);
+    alpha = (uint8_t *)(px + pixels);
+    for (y = 0; y < img->height; y++) {
+        int dy = y < img->height - 1 - y ? y : img->height - 1 - y;
+        int fy = dy * 255 / 55;
+        if (fy > 255)
+            fy = 255;
+        fy = fy * fy * (765 - 2 * fy) / 65025; /* smoothstep */
+        for (x = 0; x < img->width; x++) {
+            int dx = x < img->width - 1 - x ? x : img->width - 1 - x;
+            int fx = dx * 255 / 75;
+            if (fx > 255)
+                fx = 255;
+            fx = fx * fx * (765 - 2 * fx) / 65025;
+            alpha[(size_t)y * (size_t)img->width + x] =
+                (uint8_t)(fx * fy / 255);
+        }
+    }
+    if (img->index)
+        memcpy(alpha + pixels, img->index, pixels);
+    free(img->px);
+    img->px = px;
+    img->alpha = alpha;
+    img->has_alpha = 1;
+    if (img->index)
+        img->index = alpha + pixels;
+    return 1;
+}
+
 void ogs2_image_free(ogs2_image *img)
 {
     if (!img)

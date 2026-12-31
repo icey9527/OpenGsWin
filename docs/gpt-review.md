@@ -211,11 +211,15 @@ make -s CC=gcc bench PAK="$pak2"
       25x25、4 帧每 6 tick、色键 0x10000000、出现条件
       （FUN_00411fa0/FUN_004041a0 case 0x67/0x68/0x6b）、
       AUTO/SKIP/隐藏/选择时是否出现、层序
-- [x] 对比图专项（2026-12-31 原版左/咱们右）：椭圆暗角
-      （MASK TRMASK33+EFFECT 21 终态，t=(progress-m)*255/64，
-      progress=256 角部近旧画面；effect_hold 掩膜终态保留，
-      bypass 无暗角）
-- [x] 确认框：EFFECT 83 压暗 160/256、正文灰显、SYSG500
+- [x] 对比图专项（2026-12-31 原版左/咱们右；2027-01-01
+      更正）：椭圆暗角不是 MASK——TRMASK33 是百叶窗掩膜，
+      EFFECT21 终态全亮（LUT 公式）无误；椭圆来自 BG_FADE
+      覆盖层 LBG*（752x400 8bpp 无 alpha）的四边渐隐
+      alpha，移植漏生成故呈矩形全亮，已按原版逐像素量测
+      补 ogs2_image_add_edge_alpha（左右 75px/上下 55px
+      smoothstep）。底部半透明=该渐隐+S​YSG001 alpha 渐变。
+- [x] 确认框：EFFECT 83 黑 alpha160 压暗（保留 96/256，
+      2027-01-01 更正方向）、正文灰显、SYSG500
       mode 0x20/0x21 逐像素 alpha 混合（非 alpha-test/不透明，
       旧版文字重影+按钮黑底白方块）
 - [x] 标题栏：游戏名走 ini（原版「暗与帽子与书之旅人」），

@@ -1218,13 +1218,13 @@ static void draw_run_gdi(HDC hdc, const RECT *dst, double scale,
     free(s);
 }
 
-/* 确认框打开时核心已把帧压暗到 160/256，壳层叠加正文同步
+/* 确认框打开时核心已把帧以黑 alpha160 压暗（保留 96/256），壳层叠加正文同步
    灰显（原版正文保留灰显，2026-12-31 对比图）。 */
 static COLORREF argb_color_dim(uint32_t argb, int dim)
 {
     int r = (argb >> 16) & 255, g = (argb >> 8) & 255, b = argb & 255;
     if (dim) {
-        r = r * 160 / 256; g = g * 160 / 256; b = b * 160 / 256;
+        r = r * 96 / 256; g = g * 96 / 256; b = b * 96 / 256;
     }
     return RGB(r, g, b);
 }

@@ -1800,9 +1800,12 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             ? [UIColor colorWithWhite:0.12 alpha:1] : nil];
         [_nameLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         uint32_t argb = ogs2_engine_msg_color(_engine);
-        UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0
-                                            green:((argb >> 8) & 255) / 255.0
-                                             blue:(argb & 255) / 255.0 alpha:1];
+        /* 确认框压暗保留 96/256，正文同步灰显（原版对比图） */
+        CGFloat dimK = ogs2_engine_confirm_active(_engine)
+            ? (96.0 / 256.0) : 1.0;
+        UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0 * dimK
+                                            green:((argb >> 8) & 255) / 255.0 * dimK
+                                             blue:(argb & 255) / 255.0 * dimK alpha:1];
         [_msgLabel setTextColor:msgColor];
         [_nameLabel setTextColor:msgColor];
         /* 分页：只显示当前页（pageStart..shown），清屏继续 */
@@ -1824,9 +1827,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 if (shown2 > [full2 length])
                     shown2 = [full2 length];
                 [_msg2Label setTextColor:
-                    [UIColor colorWithRed:((argb2 >> 16) & 255) / 255.0
-                                    green:((argb2 >> 8) & 255) / 255.0
-                                     blue:(argb2 & 255) / 255.0 alpha:1]];
+                    [UIColor colorWithRed:((argb2 >> 16) & 255) / 255.0 * dimK
+                                    green:((argb2 >> 8) & 255) / 255.0 * dimK
+                                     blue:(argb2 & 255) / 255.0 * dimK alpha:1]];
                 [_msg2Label setShadowColor:shadow
                     ? [UIColor colorWithWhite:0.12 alpha:1] : nil];
                 [_msg2Label setShadowOffset:
@@ -1839,7 +1842,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 /* frame 高=实际行数：UILabel 垂直居中，固定高会让
                    单行下沉、逐行上跳（坐标 bug 主因） */
                 [_msg2Label setFrame:CGRectMake(
-                    gr.origin.x + textX, gr.origin.y + 508 * scale,
+                    gr.origin.x + textX, gr.origin.y + (508 - 6) * scale, /* UILabel 居中墨迹下沉约6px，上移对齐原版 */
                     (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
                     [self lineCount:wrapped2] * OGS2_MSG_LINE_H * scale)];
                 [_msg2Label setHidden:NO];
@@ -1853,18 +1856,18 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                             [self decodeText:name length:nameLen]]
                   fontSize:fontPx lineHeight:OGS2_MSG_LINE_H * scale];
             [_nameLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                            gr.origin.y + OGS2_MSG_TEXT_Y * scale,
+                                            gr.origin.y + (OGS2_MSG_TEXT_Y - 6) * scale,
                                             OGS2_MSG_COLS * OGS2_MSG_FONT_PX * scale,
                                             OGS2_MSG_LINE_H * scale)];
             [_nameLabel setHidden:NO];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                           gr.origin.y + (OGS2_MSG_TEXT_Y + OGS2_MSG_LINE_H) * scale,
+                                           gr.origin.y + (OGS2_MSG_TEXT_Y + OGS2_MSG_LINE_H - 6) * scale,
                                            (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
                                            (msgLines > 3 ? 3 : msgLines) * OGS2_MSG_LINE_H * scale)];
         } else {
             [_nameLabel setHidden:YES];
             [_msgLabel setFrame:CGRectMake(gr.origin.x + textX,
-                                           gr.origin.y + OGS2_MSG_TEXT_Y * scale,
+                                           gr.origin.y + (OGS2_MSG_TEXT_Y - 6) * scale,
                                            (OGS2_MSG_COLS * OGS2_MSG_FONT_PX + 4) * scale,
                                            (msgLines > 4 ? 4 : msgLines) * OGS2_MSG_LINE_H * scale)];
         }

@@ -417,6 +417,7 @@ struct ogs2_engine {
     ogs2_image cursor_img;    /* SYSG013 等待光标图集 */
     int cursor_state;         /* 0 未查 1 有图 2 无图 */
     int cursor_frame;         /* 等待光标当前帧 0..3（变化才脏） */
+    uint32_t cursor_ms;       /* 进入等待后的累计 ms（原版计数只在等待时推进、确认复位） */
     ogs2_image win_mask;      /* SYSG001M 窗口按钮像素编号命中图 */
     int win_mask_state;       /* 0 未查 1 有图 2 无图 */
     int slider_drag;          /* TITLE_B 滑杆拖动中行号，-1 无 */
@@ -1399,12 +1400,14 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
                   strlen(sn->chara_name));
     else { eng->has_chara = 0; eng->chara_name[0] = 0; }
     eng->chara_visible = sn->chara_visible;
-    if (sn->has_overlay && sn->overlay_name[0])
+    if (sn->has_overlay && sn->overlay_name[0]) {
         set_image(eng, &eng->overlay, &eng->has_overlay,
                   eng->overlay_name,
                   (const uint8_t *)sn->overlay_name,
                   strlen(sn->overlay_name));
-    else { eng->has_overlay = 0; eng->overlay_name[0] = 0; }
+        if (eng->has_overlay)
+            ogs2_image_add_edge_alpha(&eng->overlay);
+    } else { eng->has_overlay = 0; eng->overlay_name[0] = 0; }
     eng->overlay_alpha = sn->overlay_alpha;
     if (eng->has_bg) surface_sync(eng, 0, &eng->bg);
     if (eng->has_chara) surface_sync(eng, 1, &eng->chara);
@@ -2740,7 +2743,9 @@ static void draw_confirm(ogs2_engine *eng)
     /* 打开确认框原版先 EFFECT 83 压暗到 160/256（FUN_0041a240
        调 FUN_00420690 type 0x53），正文/背景整体灰显保留；
        旧实现不压暗（2026-12-31 原版对比图确证）。 */
-    ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 255 - 160);
+    /* 黑色 alpha=160，保留 96/256（对比图正文峰值 85≈240*0.35；
+       旧写 255-160 保留 160/256 方向反了） */
+    ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 160);
     /* SYSG500 面板/文字条 mode 0x20 与 chip 0x21 同走 alpha
        worker FUN_00429620（FUN_00428360 分发），是逐像素 alpha
        混合不是 alpha-test：alpha-test 把文字阴影副本也贴成
@@ -2957,6 +2962,8 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                 image_clone(&eng->overlay, &eng->sprites[3].img);
         }
         if (eng->has_overlay) {
+            /* LBG 覆盖层椭圆四边渐隐（原版对比图确证） */
+            ogs2_image_add_edge_alpha(&eng->overlay);
             eng->overlay_x = arg_seq(ev, 3, 0);
             eng->overlay_y = arg_seq(ev, 4, 0);
             eng->overlay_alpha = 255; /* 终态全 alpha */
@@ -3708,12 +3715,18 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
          120ms）换一帧共 4 帧。只在帧号变化时脏标记；旧实现
          合成时无条件 frame_dirty=1，静止等待也每帧全屏重合成
          +壳层重绘，是闪屏/费电根因之一。 */
-        int f = (int)((eng->elapsed_ms / 120) % 4);
+        int waiting_done = eng->waiting_msg && !eng->window_hidden &&
+            !eng->backlog_active &&
+            eng->box.shown_chars >= msg_page_target(eng);
+        int f;
+        if (waiting_done)
+            eng->cursor_ms += dt_ms;
+        else
+            eng->cursor_ms = 0;
+        f = (int)((eng->cursor_ms / 120) % 4);
         if (f != eng->cursor_frame) {
             eng->cursor_frame = f;
-            if (eng->waiting_msg && !eng->window_hidden &&
-                !eng->backlog_active &&
-                eng->box.shown_chars >= msg_page_target(eng))
+            if (waiting_done && eng->window_visible)
                 eng->frame_dirty = 1;
         }
     }
@@ -6352,7 +6365,7 @@ else
 ogs2_fb_clear(&eng->fb, eng->effect_hold == 1 ? 0 : 0xFFFF);
 effect_rect_restore_outside(eng);
 } else if (eng->effect_hold == 5) {
-/* 掩膜转场终态：progress=256 不透明贴新画面（0x430c50 委托）
+/* 掩膜转场终态：progress=256 保留椭圆暗角（原版对比图裁决）
    （窗口/文字在其上不受影响）。BG/新 EFFECT 清除。 */
 effect_rect_save_outside(eng);
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
@@ -6362,7 +6375,7 @@ effect_rect_restore_outside(eng);
 } else {
 effect_rect_save_outside(eng);
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0,
-eng->effect_hold == 3 ? 255 - 160 : 255 - 128);
+eng->effect_hold == 3 ? 160 : 128); /* 黑 alpha，保留 96/128 */
 effect_rect_restore_outside(eng);
 }
 }
@@ -6430,7 +6443,7 @@ eng->has_mask ? &eng->mask : NULL, cur < 0 ? 0 : cur > 256 ? 256 : cur,
 eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
 } else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
 /* 压暗/解除：cur 0<->160，终态亮度 160/255 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 160) / 160);
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur); /* 黑 alpha 0->160 */
 } else if (ty == 84 || ty == 87) {
 /* 压暗/解除：cur 0<->128，终态亮度 128/255 */
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
@@ -6566,7 +6579,7 @@ TEXT_Y2, color2);
 }
 }
 }
-if (lower && eng->waiting_msg && !eng->window_hidden && !eng->backlog_active && eng->box.shown_chars >= msg_page_target(eng)) {
+if (lower && eng->waiting_msg && eng->window_visible && !eng->window_hidden && !eng->backlog_active && eng->box.shown_chars >= msg_page_target(eng)) {
 /* 等待光标（复逆确证）：图 SYSG013（FUN_004110e0 加载到
 this+0x110），FUN_00411fa0 汇编 dst=(0x2b2,0x21c)=(690,540)
 右下角、src=(帧*25,0) 25x25、模式 0x10000000 色键、每 6 tick
@@ -6826,11 +6839,14 @@ static int stream_has_ore(const ogs2_engine *eng,
                           const uint8_t *text, size_t len, int with_name)
 {
     static const uint8_t pat_cp932[] = {0x81,0x79,0x89,0xB4,0x81,0x7A};
-    static const uint8_t pat_cp936[] = {0xA1,0xBE,0xCE,0xD2,0xA1,0xBF};
+    /* CP936 模式是【俺】(A1BE B0B3 A1BF)：原版 FUN_00413170
+       只 strstr CP932【俺】，汉化版未改模式，故【我】暖白
+       （2027-01-01 对比图实测【我】青像素为 0）。 */
+    static const uint8_t pat_cp936[] = {0xA1,0xBE,0xB0,0xB3,0xA1,0xBF};
     static const uint8_t pat_utf8[] = {0xE3,0x80,0x90,0xE4,0xBF,0xA8,
                                        0xE3,0x80,0x91};
     static const uint8_t ore_cp932[] = {0x89,0xB4};
-    static const uint8_t ore_cp936[] = {0xCE,0xD2};
+    static const uint8_t ore_cp936[] = {0xB0,0xB3};
     static const uint8_t ore_utf8[] = {0xE4,0xBF,0xA8};
     const uint8_t *pat, *ore;
     size_t pat_len, ore_len, i;
@@ -7382,6 +7398,8 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
         set_image(eng, &eng->overlay, &eng->has_overlay, eng->overlay_name,
                   (const uint8_t *)eng->overlay_name,
                   strlen(eng->overlay_name));
+        if (eng->has_overlay)
+            ogs2_image_add_edge_alpha(&eng->overlay);
         if (version < 3) {
             eng->overlay_x = 25;
             eng->overlay_y = 20;
@@ -9054,6 +9072,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     if (layer_name[3][0]) {
         set_image(eng, &eng->overlay, &eng->has_overlay, eng->overlay_name,
                   (const uint8_t *)layer_name[3], strlen(layer_name[3]));
+        if (eng->has_overlay)
+            ogs2_image_add_edge_alpha(&eng->overlay);
         if (!eng->has_overlay)
             snprintf(eng->overlay_name, sizeof(eng->overlay_name), "%s",
                      layer_name[3]);

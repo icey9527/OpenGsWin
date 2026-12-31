@@ -1894,7 +1894,7 @@ static void test_anim_effect(void)
         ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
         b = px_at(fb, 400, 100) & 31;
-        CHECK(b >= 18 && b <= 20); /* 停压暗 160/255 */
+        CHECK(b >= 10 && b <= 12); /* 黑alpha160停压暗，保留96/256（原版对比图） */
         CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 255, 0));
         ogs2_engine_tap(e, 400, 100); /* PAUSE 推进 -> EFFECT85 */
         for (k = 0; k < 40; k++) ogs2_engine_update(e, 25);
@@ -1908,7 +1908,7 @@ static void test_anim_effect(void)
         for (k = 0; k < 22; k++) ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
         b = px_at(fb, 400, 100) & 31;
-        CHECK(b >= 18 && b <= 20); /* 已停压暗（32帧旧实现此时未满） */
+        CHECK(b >= 10 && b <= 12); /* 已停压暗（32帧旧实现此时未满） */
         ogs2_engine_free(e);
     }
     for (i = 0; i < 2; i++) { /* A2/A3 震动振幅 128 vs 32 */
