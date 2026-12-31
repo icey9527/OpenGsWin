@@ -370,10 +370,10 @@ static void blur_sample(const ogs2_image *img, int syy, long long cx,
     *sa += sign * (img->alpha ? img->alpha[si] : 255);
 }
 
-void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
-                                  int dx, int dy, int sx, int sy,
-                                  int w, int h, int global_alpha,
-                                  int blur_r)
+static void blit_rect_blur(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy,
+                           int w, int h, int global_alpha,
+                           int blur_r, int pixel_alpha)
 {
     long long yy, yy0, yy1, xx0, xx1;
     int win, scale;
@@ -383,8 +383,12 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
     if (global_alpha > 255)
         global_alpha = 255;
     if (blur_r <= 0) {
-        ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
-                                global_alpha);
+        if (pixel_alpha)
+            ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
+                                    global_alpha);
+        else
+            ogs2_fb_blit_rect_global_alpha(fb, img, dx, dy, sx, sy,
+                                           w, h, global_alpha);
         return;
     }
     if (blur_r > 512)
@@ -413,8 +417,10 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
                         &sr, &sg, &sb, &sa, 1);
         for (xx = xx0; xx < xx1; xx++) {
             int tx = (int)(dx + xx);
-            int a = div255((int)(((long long)sa * scale + 0x8000) >> 16) *
-                           global_alpha);
+            int a = pixel_alpha
+                        ? div255((int)(((long long)sa * scale + 0x8000) >> 16) *
+                                 global_alpha)
+                        : global_alpha;
             if (a > 0) {
                 uint16_t src = ogs2_rgb565(
                     (int)(((long long)sr * scale + 0x8000) >> 16),
@@ -431,6 +437,25 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
             }
         }
     }
+}
+
+void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h, int global_alpha,
+                                  int blur_r)
+{
+    blit_rect_blur(fb, img, dx, dy, sx, sy, w, h, global_alpha,
+                   blur_r, 1);
+}
+
+void ogs2_fb_blit_rect_blur_global_alpha(ogs2_fb *fb,
+                                         const ogs2_image *img,
+                                         int dx, int dy, int sx, int sy,
+                                         int w, int h, int global_alpha,
+                                         int blur_r)
+{
+    blit_rect_blur(fb, img, dx, dy, sx, sy, w, h, global_alpha,
+                   blur_r, 0);
 }
 
 /* 源矩形缩放贴图（最近邻）：原版贴图分发 dst/src 矩形尺寸不同

@@ -1969,6 +1969,321 @@ static void test_anim_effect(void)
 #undef OP_END
 }
 
+
+/* 带 1 个标签的 SCW（ONKEY/MENU 跳转断言用）：label 指向第
+   label_idx 条指令。 */
+static uint8_t *make_scw1label(const uint32_t *ops, tbuf *bodies, int count,
+                               const char **strings, int nstr,
+                               const char *label, int label_idx,
+                               size_t *out_len)
+{
+    tbuf raw = {0, 0, 0};
+    uint32_t offs[256], str_offs[256], str_lens[256];
+    size_t code_off, strings_off;
+    int i;
+    uint8_t *file;
+    for (i = 0; i < count + nstr + 1; i++) {
+        tb32(&raw, 0); tb32(&raw, 0); tb32(&raw, 0); tb32(&raw, 0);
+    }
+    code_off = raw.len;
+    for (i = 0; i < count; i++) {
+        offs[i] = (uint32_t)(raw.len - code_off);
+        tb32(&raw, ops[i]);
+        tb32(&raw, 24 + (uint32_t)bodies[i].len);
+        tb32(&raw, 0); tb32(&raw, (uint32_t)i); tb32(&raw, 0); tb32(&raw, 0);
+        tb(&raw, bodies[i].d, bodies[i].len);
+    }
+    strings_off = raw.len;
+    for (i = 0; i < nstr; i++) {
+        size_t l = strlen(strings[i]) + 1;
+        str_offs[i] = (uint32_t)(raw.len - strings_off);
+        str_lens[i] = (uint32_t)l;
+        tb(&raw, strings[i], l);
+    }
+    tb(&raw, label, strlen(label) + 1); /* 标签名区 */
+    for (i = 0; i < count; i++) memcpy(raw.d + i * 16, &offs[i], 4);
+    for (i = 0; i < nstr; i++) {
+        memcpy(raw.d + (count + i) * 16, &str_offs[i], 4);
+        memcpy(raw.d + (count + i) * 16 + 8, &str_lens[i], 4);
+    }
+    {
+        uint32_t v = 0;
+        memcpy(raw.d + (count + nstr) * 16, &v, 4);
+        memcpy(raw.d + (count + nstr) * 16 + 4, &offs[label_idx], 4);
+    }
+    file = (uint8_t *)calloc(1, 0xC8 + raw.len);
+    memcpy(file, "SCW for GswSys", 14);
+    {
+        uint32_t v;
+        v = 0x03000003; memcpy(file + 0x10, &v, 4);
+        v = 0; memcpy(file + 0x14, &v, 4);
+        v = (uint32_t)raw.len; memcpy(file + 0x18, &v, 4);
+        memcpy(file + 0x1C, &v, 4);
+        v = 1; memcpy(file + 0x24, &v, 4);
+        v = (uint32_t)count; memcpy(file + 0x28, &v, 4);
+        v = (uint32_t)nstr; memcpy(file + 0x2C, &v, 4);
+        v = 1; memcpy(file + 0x30, &v, 4);
+        v = (uint32_t)(strings_off - code_off); memcpy(file + 0x34, &v, 4);
+        v = (uint32_t)(raw.len - strings_off - strlen(label) - 1);
+        memcpy(file + 0x38, &v, 4);
+        v = (uint32_t)strlen(label) + 1; memcpy(file + 0x3C, &v, 4);
+    }
+    memcpy(file + 0xC8, raw.d, raw.len);
+    free(raw.d);
+    *out_len = 0xC8 + raw.len;
+    return file;
+}
+
+/* ---------- 全面自查分路4：EFFECT44/45、BG_FADE 默认 type、
+   ANIM type3/5 alpha 语义、MENU alpha 绘制/opcode176、
+   ONKEY idle/系统画面门控、MSG 控制码计数 ---------- */
+static void test_selfcheck_fx(void)
+{
+    const char *strs[] = {"BGIMG", "BG2", "OVER", "SPRT", "ATLAS",
+                          "LBL", "AB#DCD#BEF", "SYSG300", "SYSG301"};
+    uint32_t ops[32];
+    tbuf bodies[32];
+    int n, i, k;
+    uint8_t *scw[10];
+    size_t ls[10];
+    uint8_t *bg, *bg2, *over, *sprt, *atlas, *pak;
+    size_t lbg, lbg2, lover, lsprt, latlas, lpak;
+    pak_entry_in entries[17];
+
+    memset(bodies, 0, sizeof(bodies));
+#define FX_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
+    bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
+#define FX_BG(si) do { ops[n] = 118; tb_arg_str(&bodies[n], si); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++; } while (0)
+#define FX_EFFECT(ty) do { ops[n] = 126; tb_arg_int(&bodies[n], ty); \
+    tb_arg_int(&bodies[n], 1); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); n++; } while (0)
+
+    /* F1 EFFECT44 256->0 步长-4 共64帧 / F2 EFFECT45 0->256 */
+    n = 0; FX_BG(0); ops[n] = 89; n++; FX_BG(1); FX_EFFECT(44);
+    ops[n] = 89; n++; FX_BG(0); ops[n] = 2; n++;
+    scw[0] = make_scw(ops, bodies, n, strs, 9, &ls[0]); FX_RESET();
+    FX_BG(0); ops[n] = 89; n++; FX_BG(1); FX_EFFECT(45);
+    ops[n] = 89; n++; FX_BG(0); ops[n] = 2; n++;
+    scw[1] = make_scw(ops, bodies, n, strs, 9, &ls[1]); FX_RESET();
+    /* F3 BG_FADE 只给图名：type 默认 0（两段后即时），非 19 */
+    FX_BG(0);
+    ops[n] = 128; tb_arg_str(&bodies[n], 2);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 2; n++;
+    scw[2] = make_scw(ops, bodies, n, strs, 9, &ls[2]); FX_RESET();
+    /* F4 ANIM type3 / F5 type5：半透明 sprite */
+    for (k = 0; k < 2; k++) {
+        FX_BG(0);
+        ops[n] = 119; tb_arg_int(&bodies[n], 1); tb_arg_str(&bodies[n], 3);
+        tb_arg_int(&bodies[n], 300); tb_arg_int(&bodies[n], 100);
+        tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+        ops[n] = 244; tb_arg_int(&bodies[n], k ? 5 : 3);
+        tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 1);
+        tb_arg_int(&bodies[n], 1); n++;
+        ops[n] = 2; n++;
+        scw[3 + k] = make_scw(ops, bodies, n, strs, 9, &ls[3 + k]);
+        FX_RESET();
+    }
+    /* F6 MENU alpha 位绘制 / F7 opcode176 改色键 */
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x20000000); n++;
+    FX_BG(0);
+    ops[n] = 175; tb_arg_str(&bodies[n], 4); n++;
+    ops[n] = 177; tb_arg_int(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 5); n++;
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw[5] = make_scw1label(ops, bodies, n, strs, 9, "LBL", n - 1, &ls[5]);
+    FX_RESET();
+    ops[n] = 172; tb_arg_int(&bodies[n], 0); n++;
+    FX_BG(0);
+    ops[n] = 175; tb_arg_str(&bodies[n], 4); n++;
+    ops[n] = 176; tb_arg_int(&bodies[n], 150); tb_arg_int(&bodies[n], 10); n++;
+    ops[n] = 177; tb_arg_int(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 5); n++;
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw[6] = make_scw1label(ops, bodies, n, strs, 9, "LBL", n - 1, &ls[6]);
+    FX_RESET();
+    /* F8 ONKEY kind2 idle：同坐标 hover 不重置 */
+    FX_BG(0);
+    ops[n] = 75; tb_arg_int(&bodies[n], 2); tb_arg_int(&bodies[n], 1000);
+    tb_arg_str(&bodies[n], 5); n++;
+    ops[n] = 89; n++;
+    ops[n] = 2; n++;
+    FX_BG(1); /* LBL */
+    ops[n] = 2; n++;
+    scw[7] = make_scw1label(ops, bodies, n, strs, 9, "LBL", 4, &ls[7]);
+    FX_RESET();
+    /* F9 ONKEY kind0 系统画面期间不触发 */
+    FX_BG(0);
+    ops[n] = 75; tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 5); n++;
+    ops[n] = 210; n++; /* TITLE_B */
+    ops[n] = 2; n++;
+    FX_BG(1); /* LBL */
+    ops[n] = 2; n++;
+    scw[8] = make_scw1label(ops, bodies, n, strs, 9, "LBL", 4, &ls[8]);
+    FX_RESET();
+    /* F10 MSG #D 零宽计数：stream1=ABCD stream2=EF */
+    ops[n] = 103; tb32(&bodies[n], 6); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw[9] = make_scw(ops, bodies, n, strs, 9, &ls[9]); FX_RESET();
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
+    over = make_grp_solid(200, 200, 32, 255, 255, 0, 255, &lover);
+    sprt = make_grp_solid(50, 50, 32, 255, 0, 0, 255, &lsprt);
+    { int x, y; for (y = 0; y < 50; y++) for (x = 25; x < 50; x++)
+        sprt[40 + (y * 50 + x) * 4 + 3] = 0; } /* 右半 alpha0 */
+    atlas = make_grp_solid(200, 100, 32, 255, 0, 255, 255, &latlas);
+    { int x, y; for (y = 0; y < 100; y++) for (x = 100; x < 200; x++) {
+        uint8_t *p = atlas + 40 + (y * 200 + x) * 4;
+        p[0] = 255; p[1] = 255; p[2] = 0; } } /* 右半青 */
+    atlas[40 + (10 * 200 + 10) * 4 + 3] = 0; /* (10,10) alpha0 */
+    entries[0] = (pak_entry_in){"F1", scw[0], ls[0]};
+    entries[1] = (pak_entry_in){"F2", scw[1], ls[1]};
+    entries[2] = (pak_entry_in){"F3", scw[2], ls[2]};
+    entries[3] = (pak_entry_in){"F4", scw[3], ls[3]};
+    entries[4] = (pak_entry_in){"F5", scw[4], ls[4]};
+    entries[5] = (pak_entry_in){"F6", scw[5], ls[5]};
+    entries[6] = (pak_entry_in){"F7", scw[6], ls[6]};
+    entries[7] = (pak_entry_in){"F8", scw[7], ls[7]};
+    entries[8] = (pak_entry_in){"F9", scw[8], ls[8]};
+    entries[9] = (pak_entry_in){"F10", scw[9], ls[9]};
+    entries[10] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[11] = (pak_entry_in){"BG2", bg2, lbg2};
+    entries[12] = (pak_entry_in){"OVER", over, lover};
+    entries[13] = (pak_entry_in){"SPRT", sprt, lsprt};
+    entries[14] = (pak_entry_in){"ATLAS", atlas, latlas};
+    entries[15] = (pak_entry_in){"SYSG300", bg, lbg};
+    entries[16] = (pak_entry_in){"SYSG301", atlas, latlas};
+    pak = make_pak(entries, 17, &lpak);
+
+    for (k = 0; k < 2; k++) { /* F1/F2: 44/45 共64帧，50帧未完70帧已完 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, k ? "F2" : "F1") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿+EFFECT */
+        for (i = 0; i < 50; i++) ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* 未完：只跳特效 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
+        CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, k ? "F2" : "F1") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100);
+        for (i = 0; i < 70; i++) ogs2_engine_update(e, 25);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG蓝 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F3: 20 次 update 后覆盖层已全黄（type19 此时仍混合） */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F3") == OGS2_OK);
+        for (i = 0; i < 20; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
+        ogs2_engine_free(e);
+    }
+    for (k = 0; k < 2; k++) { /* F4 type3 全局alpha终态不透明 /
+                                  F5 type5 逐像素alpha透出 BG */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, k ? "F5" : "F4") == OGS2_OK);
+        for (i = 0; i < 200; i++) ogs2_engine_update(e, 20);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 310, 120) == ogs2_rgb565(255, 0, 0));
+        CHECK(px_at(fb, 340, 120) ==
+              (k ? ogs2_rgb565(0, 0, 255) : ogs2_rgb565(255, 0, 0)));
+        ogs2_engine_free(e);
+    }
+    {   /* F6: alpha 位 chip 逐像素 alpha 绘制（非色键） */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F6") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(ogs2_engine_menu_active(e));
+        CHECK(px_at(fb, 110, 110) == ogs2_rgb565(0, 0, 255)); /* a0 透 */
+        CHECK(px_at(fb, 120, 110) == ogs2_rgb565(255, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F7: opcode176 把青设为色键，青 chip 色键绘制消失 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F7") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 120, 110) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F8: idle 1000ms，同坐标重复 hover 不重置、位移重置 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F8") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        ogs2_engine_hover(e, 10, 10); /* 位移：idle 起点 */
+        ogs2_engine_update(e, 600);
+        ogs2_engine_hover(e, 10, 10); /* 同坐标：不重置 */
+        ogs2_engine_update(e, 600);   /* idle 1200>1000 触发跳 LBL */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
+        ogs2_engine_free(e);
+    }
+    {   /* F9: TITLE_B 期间 tap 不触发 ONKEY kind0 */
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F9") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        CHECK(ogs2_engine_title_active(e) == 2);
+        ogs2_engine_tap(e, 100, 100);
+        CHECK(ogs2_engine_title_active(e) == 2); /* 未跳 LBL */
+        ogs2_engine_free(e);
+    }
+    {   /* F10: #D 零宽，shown1=4 shown2=2 */
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "F10") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        CHECK(ogs2_engine_msg_shown1(e) == 4);
+        CHECK(ogs2_engine_msg_shown2(e) == 2);
+        ogs2_engine_free(e);
+    }
+    for (i = 0; i < 10; i++) free(scw[i]);
+    free(bg); free(bg2); free(over); free(sprt); free(atlas); free(pak);
+#undef FX_RESET
+#undef FX_BG
+#undef FX_EFFECT
+}
+
 /* ---------- backlog 完整呈现 + 已读分表 + 选择肢曲线 ---------- */
 static uint8_t *test_msrf_data;
 static size_t test_msrf_len;
@@ -2951,6 +3266,7 @@ int main(int argc, char **argv)
     test_ghidra();
     test_button_effects();
     test_anim_effect();
+    test_selfcheck_fx();
     test_backlog_read();
     test_input_audit();
     if (argc >= 2) {

@@ -38,7 +38,8 @@
 #define TEXT_Y2 508
 
 /* 原版贴图模式逐调用点写死（伪C FUN_00428360 分发）：窗口按钮/
-   等待光标色键、chip/THUMB 矩形模式不透明其余色键、TITLE_A
+   等待光标色键、chip/THUMB 矩形模式不透明/alpha 模式逐像素
+   alpha（mode 0x21）/其余色键、TITLE_A
    面板/页签不透明而数字色键、TITLE_B 全不透明、背景不透明、
    BOOK 说明条仅全局加算、SYSG400 说明条仅全局 alpha/退出 chip
    不透明。模式表见 docs/logo-ui-modes.md。
@@ -110,6 +111,8 @@ typedef struct sprite {
     int visible;  /* ANIM 已使其显示 */
     int alpha;    /* ANIM 全局 alpha 0..255 */
     int blur;     /* ANIM type2/3/5 水平盒模糊半径，alpha+2r=256 */
+    int global_only; /* ANIM type2/3 mode0x10001：只乘全局 alpha；
+                        type5 mode0x10021 清除（逐像素 alpha） */
     int dst_x, dst_y;
     int src_x, src_y;
     char name[64];
@@ -231,7 +234,7 @@ struct ogs2_engine {
     int flicker_t;          /* 原版 +0x39440：BG alpha 0..256 */
     int flicker_frame;      /* 原版 DAT_0046cb98 帧计数，表索引每4帧进1 */
     int flicker_accum_ms;
-    char onkey_label[64];
+    char onkey_label[256]; /* 原版 strncpy 0x100 */
     int onkey_active;
     int onkey_kind;
     int32_t onkey_arg;
@@ -249,7 +252,7 @@ struct ogs2_engine {
     int waiting_se_chan;
     int waiting_voice;
     int effect_opt2;
-    int pending_effect_type;
+    int pending_effect_type; /* -1 无（type0 是合法第二段） */
     int pending_effect_flag;
     int pending_effect_opt3;  /* 第二段速度档（87 原版 idx2） */
     int pending_overlay_alpha;
@@ -322,6 +325,7 @@ struct ogs2_engine {
     int ctrl_skip; /* Ctrl 按住快进 */
     int64_t onkey_start_ms;
     int64_t onkey_idle_ms;
+    int last_hover_x, last_hover_y; /* ONKEY kind2 鼠标位移判定 */
     int movie_active;
     int movie_x0, movie_y0, movie_dx, movie_dy, movie_x1, movie_y1;
     int movie_click_skip;
@@ -753,27 +757,28 @@ static void clear_transient_ui(ogs2_engine *eng)
     eng->exit_requested = 0;
     eng->waiting_voice = 0;
 }
-static void clear_blocking(ogs2_engine *eng)
+/* ONKEY 触发（原版 FUN_00405e00）：跳标签、清特效、VM 解阻塞。
+   不清 menu_flags/window_hidden（原版菜单/窗口对象不动，标签
+   代码可继续 THUMB/绘制）；系统画面（TITLE/确认/SYSG400/
+   backlog）期间原版不跑游戏 update，ONKEY 不触发。 */
+static int onkey_can_trigger(const ogs2_engine *eng)
+{
+    return !eng->waiting_title && !eng->confirm_kind &&
+           !eng->sysg400_active && !eng->backlog_active;
+}
+static void clear_onkey_blocking(ogs2_engine *eng)
 {
     eng->waiting_msg = eng->waiting_choice = eng->waiting_menu = 0;
-    eng->waiting_book = eng->waiting_title = eng->waiting_pause = 0;
-    eng->confirm_kind = 0; eng->confirm_hover = -1;
-    eng->waiting_se = 0;
-    eng->title_save_mode = 0;
-    eng->title_confirm_slot = -1;
-    eng->title_save_stay_until = 0;
-    eng->title_staged_valid = 0;
-    eng->title_hover = -1;
+    eng->waiting_book = eng->waiting_pause = 0;
+    eng->waiting_se = 0; eng->waiting_voice = 0;
     eng->effect_type = -1;
-    eng->pending_effect_type = 0;
+    eng->pending_effect_type = -1; eng->pending_overlay_alpha = 0;
     eng->anim_active = 0;
     eng->movie_active = 0;
-    eng->backlog_active = 0;
-    eng->sysg400_active = 0;
-    eng->window_hidden = 0;
     eng->menu_visible = 0;
     eng->book_retained = 0;
-    clear_transient_ui(eng);
+    eng->choice_exiting = 0;
+    eng->pending_menu_hover0 = 0;
 }
 
 static ogs2_err find_entry(ogs2_engine *eng, ogs2_pak_kind kind,
@@ -851,6 +856,7 @@ ogs2_engine *ogs2_engine_new(void)
     }
     ogs2_settings_default(&eng->settings);
     eng->effect_type = -1;
+    eng->pending_effect_type = -1;
     eng->hover_chip = -1;
     eng->menu_cursor = 0;
     eng->choice_hover = -1;
@@ -867,6 +873,7 @@ ogs2_engine *ogs2_engine_new(void)
     eng->backlog_hover = -1;
     eng->sysg_hover = -1;
     eng->msg_text_index = -1;
+    eng->last_hover_x = eng->last_hover_y = -1;
     host.user = eng;
     host.load_script = load_script;
     eng->vm = ogs2_vm_new(&host);
@@ -1216,7 +1223,7 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
     eng->confirm_kind = 0; eng->confirm_hover = -1;
     eng->backlog_active = 0; eng->window_hidden = 0;
     eng->sysg400_active = 0; eng->effect_type = -1;
-    eng->pending_effect_type = 0;
+    eng->pending_effect_type = -1;
     eng->waiting_pause = 0; eng->waiting_se = 0;
     eng->anim_active = 0; eng->movie_active = 0;
     eng->auto_mode = 0; stop_skip_mode(eng);
@@ -1248,7 +1255,7 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->backlog_page = 0; eng->backlog_hover = -1;
     eng->backlog_dedup_next = 0; eng->msg_text_index = -1;
     ogs2_textbox_clear(&eng->box); /* 台词 */
-    eng->effect_type = -1; eng->pending_effect_type = 0;
+    eng->effect_type = -1; eng->pending_effect_type = -1;
     eng->pending_overlay_alpha = 0; eng->overlay_alpha = 255;
     eng->anim_active = eng->movie_active = eng->onkey_active = 0;
     eng->flicker_active = 0; eng->flicker_mode = 0;
@@ -1466,8 +1473,13 @@ static int effect_range_for(int type, int opt3, int *cur, int *end,
         *cur = 256; *end = 0; *step = -2; return 1;
     case 39: case 41:            /* 模糊 0->256 步长2，128帧 */
         *step = 2; return 1;
-    case 43: case 69:            /* 0->256 步长4，64帧（69 先快照） */
+    case 43: case 45: case 69:   /* 0->256 步长4，64帧（45/69 先快照；
+                                    45 与 43 同 setup，伪C case 0x2d） */
         *step = 4; return 1;
+    case 44:                     /* 256->0 步长-4，64帧（先快照，
+                                    伪C case 0x2c；像素变换 handler
+                                    缺失，交叉近似） */
+        *cur = 256; *end = 0; *step = -4; return 1;
     case 60: case 62: case 64: case 66:
         *cur = 256; *end = 0; *step = -2 * base; return 1;
     case 61: case 63: case 65: case 67:
@@ -1503,7 +1515,8 @@ static int effect_range_for(int type, int opt3, int *cur, int *end,
     case 106:                    /* 震动振幅128 */
         *cur = 128; *end = 0; *step = -4; return 1;
     default:
-        return 0; /* 0-9/44-47/56-59/70-81/94-99/未知：即时 */
+        return 0; /* 0-9/46-47/56-59/70-81/94-99/未知：即时
+                       （原版 default return 4 报错，移植安全即时） */
     }
 }
 
@@ -1546,7 +1559,7 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
         /* 字节5关/skip/Ctrl/即时 type：入口瞬时 bypass，落终态 */
         eng->effect_type = -1;
         if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip) {
-            eng->pending_effect_type = 0;
+            eng->pending_effect_type = -1;
             if (eng->pending_overlay_alpha)
                 eng->overlay_alpha = eng->pending_overlay_alpha;
             eng->pending_overlay_alpha = 0;
@@ -1658,6 +1671,7 @@ static void anim_apply(ogs2_engine *eng)
             if (eng->anim_p2 == 4)
                 continue;
             eng->sprites[1 + i].visible = 1;
+            eng->sprites[1 + i].global_only = 1; /* mode 0x10001 */
             eng->sprites[1 + i].alpha = clamp255(a);
             eng->sprites[1 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
@@ -1672,6 +1686,7 @@ static void anim_apply(ogs2_engine *eng)
             else
                 continue;
             eng->sprites[4 + i].visible = 1;
+            eng->sprites[4 + i].global_only = 1; /* mode 0x10001 */
             eng->sprites[4 + i].alpha = clamp255(a);
             eng->sprites[4 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
@@ -1697,6 +1712,9 @@ static void anim_apply(ogs2_engine *eng)
                 eng->anim_black_mask |= 1 << slot;
             a = eng->anim_p2 == 0 ? 256 - (t + 48 * i) : t + 48 * i;
             eng->sprites[slot].visible = 1;
+            /* type3 mode0x10001 只全局 alpha（黑填上淡入）；
+               type5 mode0x10021 逐像素 alpha（BG 上保形） */
+            eng->sprites[slot].global_only = eng->anim_type == 3;
             eng->sprites[slot].alpha = clamp255(a);
             eng->sprites[slot].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
         }
@@ -2105,6 +2123,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->sprites[slot].visible = 0;
             eng->sprites[slot].alpha = 255;
             eng->sprites[slot].blur = 0;
+            eng->sprites[slot].global_only = 0;
             eng->sprites[slot].dst_x = arg_seq(ev, 2, 0);
             eng->sprites[slot].dst_y = arg_seq(ev, 3, 0);
             eng->sprites[slot].src_x = arg_seq(ev, 4, 0);
@@ -2138,11 +2157,14 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                          arg_seq(ev, 2, 0),
                          (ev->arg_present & 8) ? ev->args[3] : -1);
         break;
-    case 128: { /* BG_FADE: name,type,flag,x,y,mode */
+    case 128: { /* BG_FADE: name,type,flag,x,y,mode。mode!=0 原版
+                   恒重载 slot3+BG alpha128 预合成+覆盖层不透明贴
+                   slot2 再转场；本移植近似为单段（覆盖层 alpha255
+                   压全 BG），真 SCR mode 恒省略，未确证等价。 */
         char buf[64];
         int was_empty = !eng->has_overlay;
         int mode = arg_seq(ev, 5, 0);
-        int type = arg_seq(ev, 1, 19);
+        int type = arg_seq(ev, 1, 0); /* 原版 local 默认 0，非 19 */
         int flag = arg_seq(ev, 2, 0);
         if (!ev->text || ev->text_len >= sizeof(buf))
             break;
@@ -2347,6 +2369,16 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                      sizeof(eng->menu_atlas_name), "%s", name);
             eng->has_menu_atlas = 1;
         }
+        break;
+    }
+    case 176: { /* MENU 色键点 x,y（FUN_00406c90/42b970）：图集
+                   该点像素设为色键，影响色键绘制与命中。原版
+                   边界 <= 宽高疑似越界一像素，移植只取图内点。 */
+        int kx = arg_seq(ev, 0, 0), ky = arg_seq(ev, 1, 0);
+        if (eng->has_menu_atlas && kx >= 0 && ky >= 0 &&
+            kx < eng->menu_atlas.width && ky < eng->menu_atlas.height)
+            eng->menu_atlas.colorkey =
+                eng->menu_atlas.px[ky * eng->menu_atlas.width + kx];
         break;
     }
     case 177: { /* MENU_BTN: N,x,y,w,h,(srcX,srcY)*N,标签,[说明文] */
@@ -2857,16 +2889,18 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (eng->done)
         return;
     if (eng->onkey_active && eng->onkey_kind == 1 &&
+        onkey_can_trigger(eng) &&
         eng->elapsed_ms - eng->onkey_start_ms >= eng->onkey_arg) {
         eng->onkey_active = 0;
-        clear_blocking(eng);
+        clear_onkey_blocking(eng);
         ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
                            strlen(eng->onkey_label));
     }
     if (eng->onkey_active && eng->onkey_kind == 2 &&
+        onkey_can_trigger(eng) &&
         eng->elapsed_ms - eng->onkey_idle_ms >= eng->onkey_arg) {
         eng->onkey_active = 0;
-        clear_blocking(eng);
+        clear_onkey_blocking(eng);
         ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
                            strlen(eng->onkey_label));
     }
@@ -2966,11 +3000,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 eng->chips[0].drawn = !eng->chips[0].dead;
                 eng->pending_menu_hover0 = 0;
             }
-            if (eng->pending_effect_type > 0) {
+            if (eng->pending_effect_type >= 0) {
                 int pt = eng->pending_effect_type;
                 int pf = eng->pending_effect_flag;
                 int po = eng->pending_effect_opt3;
-                eng->pending_effect_type = 0;
+                eng->pending_effect_type = -1;
                 eng->pending_effect_opt3 = -1;
                 /* 先以第一段终值(alpha=128)合成快照，再升终值起第二段，
                    否则第二段是最终画面->最终画面的假转场 */
@@ -3941,8 +3975,9 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
 
 /* MENU flags 三命中模式（Ghidra FUN_00415cb0）：
    0x10000000=矩形命中；0x20000000=alpha 命中；皆无=色键命中
-   （像素 != 左上角透明色）。抑制位 0x01000000
-   只管初绘/THUMB，不参与命中。 */
+   （像素 != 图集色键，默认左上角、opcode176 可改）。抑制位
+   0x01000000 只管初绘/THUMB，不参与命中。原版严格内点
+   （边像素不命中）；触屏扩张 8px 为移植适配，非原版几何。 */
 static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
 {
     int sx, sy;
@@ -4258,11 +4293,12 @@ return;
 eng->frame_dirty = 1;
 eng->onkey_idle_ms = eng->elapsed_ms;
 if (eng->confirm_kind) { confirm_tap(eng, x, y); return; }
-/* ONKEY kind0 只由 confirm 触发，提到全部 overlay 之前，
-   触发清全部阻塞态 */
-if (eng->onkey_active && eng->onkey_kind == 0) {
+/* ONKEY kind0 只由 confirm 触发；系统画面期间不触发（原版
+   游戏 update 不跑），其余 overlay 之前处理 */
+if (eng->onkey_active && eng->onkey_kind == 0 &&
+    onkey_can_trigger(eng)) {
 eng->onkey_active = 0;
-clear_blocking(eng);
+clear_onkey_blocking(eng);
 ogs2_vm_jump_label(eng->vm, (const uint8_t *)eng->onkey_label,
 strlen(eng->onkey_label));
 return;
@@ -4384,8 +4420,8 @@ eng->hover_chip = 0;
 eng->chips[0].drawn = !eng->chips[0].dead;
 eng->pending_menu_hover0 = 0;
 }
-if (eng->pending_effect_type > 0) {
-eng->pending_effect_type = 0;
+if (eng->pending_effect_type >= 0) {
+eng->pending_effect_type = -1;
 eng->overlay_alpha = eng->pending_overlay_alpha
 ? eng->pending_overlay_alpha : 255;
 eng->pending_overlay_alpha = 0;
@@ -5086,10 +5122,18 @@ if (i == 7 && eng->flicker_mode != 0)
 ogs2_fb_blit_rect_add(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha);
+else if (s->blur > 0 && s->global_only)
+ogs2_fb_blit_rect_blur_global_alpha(&eng->fb, &s->img, s->dst_x,
+s->dst_y, s->src_x, s->src_y,
+s->img.width, s->img.height, s->alpha, s->blur);
 else if (s->blur > 0)
 ogs2_fb_blit_rect_blur_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha, s->blur);
+else if (s->global_only)
+ogs2_fb_blit_rect_global_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
+s->src_x, s->src_y,
+s->img.width, s->img.height, s->alpha);
 else
 ogs2_fb_blit_rect_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
@@ -5106,11 +5150,15 @@ int state;
 if (!c->drawn || c->dead)
 continue; /* 抑制位只画 hover 过的；死 chip 不画 */
 state = (i == eng->hover_chip && c->states > 1)? 1: 0;
-/* chip：矩形模式(0x10000000)不透明，其余（含 alpha 命中模式
-   0x20000000，命中判 alpha、绘制仍色键）色键 */
+/* chip 绘制 mode（FUN_00415b20/15bb0）：矩形位不透明(0)；
+   alpha 位逐像素 alpha(0x21，无 alpha 平面色键兜底)；
+   皆无色键(0x10000000) */
 if (eng->menu_flags & 0x10000000)
 ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, c->x, c->y,
 c->src_x[state], c->src_y[state], c->w, c->h, 0);
+else if (eng->menu_flags & 0x20000000)
+blit_rect_alpha_or_key(&eng->fb, &eng->menu_atlas, c->x, c->y,
+c->src_x[state], c->src_y[state], c->w, c->h);
 else
 ogs2_fb_blit_rect_key(&eng->fb, &eng->menu_atlas, c->x, c->y,
 c->src_x[state], c->src_y[state], c->w, c->h);
@@ -5136,11 +5184,15 @@ ogs2_rgb565(250, 250, 250));
 }
 if (lower && eng->has_menu_atlas && eng->thumb_count > 0 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 for (i = 0; i < eng->thumb_count; i++)
-/* THUMB 同 chip：矩形模式不透明，其余色键 */
+/* THUMB 同 chip 三模式（FUN_00416480） */
 if (eng->menu_flags & 0x10000000)
 ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
 eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
 eng->thumbs[i].w, eng->thumbs[i].h, 0);
+else if (eng->menu_flags & 0x20000000)
+blit_rect_alpha_or_key(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
+eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
+eng->thumbs[i].w, eng->thumbs[i].h);
 else
 ogs2_fb_blit_rect_key(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
 eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
@@ -5520,7 +5572,7 @@ ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
 } else if (ty == 69) {
 ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
 } else {
-/* 其余交叉类（18/19/22-43/48-55/60-68/90/91/93）：按量程归一化
+/* 其余交叉类（18/19/22-45/48-55/60-68/90/91/93）：按量程归一化
    快照 -> 新画面。38-42 原版模糊、90/91/93 具体变换未确证，
    时长/量程已按伪C，像素变换以交叉近似并标注。 */
 int span, done, t;
@@ -5565,8 +5617,7 @@ static size_t display_count(const ogs2_engine *eng,
         uint32_t key = ogs2_text_decode_next(eng->settings.encoding,
                                              text + pos, len - pos, &adv);
         pos += adv ? adv : 1;
-        if (key == '#' && pos < len &&
-            (text[pos] == 'F' || text[pos] == 'B' || text[pos] == 'N')) {
+        if (pos < len && ogs2_text_is_control(key, text[pos])) {
             pos++;
             continue;
         }
@@ -6004,7 +6055,7 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     eng->effect_type = -1;
     eng->waiting_pause = 0; eng->pause_ms = -1;
     eng->anim_active = 0; eng->movie_active = 0; eng->onkey_active = 0;
-    eng->wait_until_ms = -1; eng->pending_effect_type = 0;
+    eng->wait_until_ms = -1; eng->pending_effect_type = -1;
     eng->hover_chip = -1; eng->choice_hover = -1; eng->choice_progress = 256;
     eng->choice_exiting = 0; eng->choice_cursor = 0;
     eng->win_btn_hover = 0;
@@ -6264,7 +6315,14 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
         eng->slider_drag = -1;
     else if (eng->slider_drag >= 0 && eng->waiting_title == 2)
         title_slider_set(eng, eng->slider_drag, x);
-    eng->onkey_idle_ms = eng->elapsed_ms;
+    /* ONKEY kind2：鼠标位移才重置 idle（原版比对坐标）；
+       同坐标重复 hover/离场(-1,-1) 不重置 */
+    if (x >= 0 && y >= 0 &&
+        (x != eng->last_hover_x || y != eng->last_hover_y)) {
+        eng->last_hover_x = x;
+        eng->last_hover_y = y;
+        eng->onkey_idle_ms = eng->elapsed_ms;
+    }
     if (eng->confirm_kind) {
         int hov = in_rect(x, y, 316, 290, 60, 27) ? 0
                 : in_rect(x, y, 418, 290, 70, 27) ? 1 : -1;
@@ -7632,7 +7690,7 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
     eng->waiting_se = 0;
     eng->waiting_voice = 0;
     eng->effect_type = -1;
-    eng->pending_effect_type = 0;
+    eng->pending_effect_type = -1;
     eng->anim_active = 0;
     eng->movie_active = 0;
     eng->onkey_active = 0;
