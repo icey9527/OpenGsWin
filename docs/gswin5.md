@@ -241,3 +241,21 @@ SE_WAIT_ALL 等待范围、STAFF 滚动（脚本 BG+WAIT 驱动，本身只等�
 
 未做（不冒充）：系统画面独立脚本上下文、CFG_SET 临时档
 （临时配置档与正式档分离）等大项尚未实现，待后续轮次。
+
+## 生命周期自查（2026-12-31，fix/selfcheck-reset）
+
+- vm_start 先装载入口帧、失败保留旧栈/状态，成功清
+  sel/scene/entry/steps/if/reset_pending；load_frame 先解析
+  临时 scw 成功才替换，损坏脚本不毁旧帧；ENTRY_SCR 先装载
+  后清栈/置 reset_pending，失败不留待复位。
+- SEL_START 清 sel_waiting；FLAG_FILL/STR_FILL 区间钳制
+  （start/count 脚本可控，防 int 溢出与长循环）。
+- 快照读预校验脚本存在/可解析/ip 不越界，失败不 reset
+  当前状态；快照存分配失败不提交半个快照；attach 保留
+  var2/str20 分配失败报错不静默丢，vm_start 失败 VM 仍可
+  正常释放。
+- 未确证未动：ENTRY/RET_RESET/SysTitle 对 var4/str40/IF/
+  sel/config/音频音量的确切清零范围（现 reset_all 对应
+  FUN_00418c67 的 var4 五下标已确证，其余为近似）；进程内
+  快照与原版 data 段差距（layers/btns/audio/msg/menu 不
+  入快照）仍为已知未做，不冒充原版读档。

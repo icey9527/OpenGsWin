@@ -150,3 +150,66 @@
 
 未确证、未动（不乱改）：A3、A4、A5、C5、C6 五项漏清零嫌疑
 尚无汇编/伪 C 或真包证据确证语义，待确证后再修。
+
+## 生命周期自查（2026-12-31，fix/selfcheck-reset）
+
+伪 C 证据：装载脚本 FUN_00401b20（名=TITLE 时清 backlog
+FUN_00414760 + 复位 FUN_004021e0 + G500=0）、回标题
+FUN_0040f530（btn=0）、skip FUN_00402510/高速 FUN_004025a0、
+auto FUN_00402920（cfg13 镜像、cfg15=关时清/开且 cfg14 开时
+置、cfg14 本身不清）、冷启动 FUN_0040f0b0（读 G/已读、写
+本地时间、清 V/S；G60=1 在读前置、G70-79 读后清）、存档
+FUN_0040f230 flag=1 同时写 System（FUN_00416b60）、退出
+FUN_00425790（cfg13=0、cfg32=0、写 G+config）。
+
+生命周期表要点：
+- G：System 持久；冷启动读入后 G70-79 清、G51-55 本地时间
+  覆盖、G60 无文件=1 有文件取文件；G500 装载 TITLE/复位/
+  读档清；G50 skip 条件镜像（冷启动 skip 未开不误清）。
+- V/S：仅冷启动清（FUN_0040f0b0），回标题/读档不全清
+  （读档按 data 段恢复 V/S）；移植与此一致，未改。
+- config：13=auto 镜像、14=窗口按钮禁用条件（不清）、
+  15=auto∧14 镜像；25=SE、26=VOICE（旧注释写反已修正）。
+- auto/skip/btn：auto 唯一路径 set_auto_mode 同步
+  auto_mode/cfg13/15/窗口按钮1；skip 开关同步按钮2 与 G50；
+  btn 回标题确认/读档清，脚本 BTN_EN 置。
+- timer/backlog/已读：timer_base 随 reset/读档重置；backlog
+  装载 TITLE 清、data 段恢复、TITLE 帧存档不清恢复；已读
+  分表随脚本切换，读档/快照恢复切表且恢复 MSG 索引未知
+  不标记（防误标读档前脚本）。
+- 音频/图层/菜单/选择/等待：reset/读档清登记表 vol/pan/
+  loopPoint、延迟音频、sprite alpha/blur/坐标、chara_visible、
+  effect 终态/flicker/pending、确认/暂存、窗口按钮、desc、
+  MSG auto/voice 等瞬时态（clear_load_transient 共用）。
+- 落盘：普通存档/快存同时写 System；G70/G100 新置位即时写；
+  壳层周期/后台/退出写为移植兜底。杀进程最多丢周期内
+  settings/title_page 变化（G70/G100 与存档时刻已即时落盘）。
+
+本轮已修（断言 test_lifecycle2 + test_secondary_paths）：
+- 冷启动 engine_start 入口 TITLE 清 cfg13/15（此前只有
+  start_script 清，残留 cfg13=1+cfg14=1 会禁用窗口按钮），
+  G50 不误清、cfg14 保留；入口全失败不 reset。
+- auto cfg13/15 镜像与窗口按钮状态集中同步（脚本 AUTO_SET/
+  键盘/窗口按钮/MSG confirm/快照/读档全走同一路径）。
+- TITLE 内 JUMP/CALL 重入按 VM 装载代次检测全重置（RET 回
+  TITLE 帧不重置）；start/回标题/重播 logo 先预装载校验，
+  失败不毁当前运行；回标题确认 SE 改 reset 后播。
+- orig 读档切已读表 + msg_text_index=-1（此前恢复 MSG 推进
+  可能误标读档前脚本）；orig/legacy 读档与快照恢复共用
+  clear_load_transient；legacy 旧版档无字段回默认
+  （skip/auto/btn/chips/sprites/mask/menu/音频登记/延迟/
+  ctrl），文本副本预分配失败不半提交；System 读 extra
+  预分配失败不半提交。
+- TITLE_A 普通存档同时写 System（此前只有快存写）。
+- engine_new 按 settings 应用音量默认值；VM 选择肢全槽清
+  （SEL_ITEM 中途失败不泄漏）、空文本 owned 深拷贝不悬空、
+  GOTO/GOSUB/GOTO_IF 坏标签不毁 IF/GOSUB 槽、vm_start
+  装载失败不毁旧帧栈。
+
+未确证、未动：
+- TITLE_B 暂存互切/确认「否」后保留与否；BOOK retained 与
+  系统画面互切背景/thumb 保留；Ctrl+R 快照音频/backlog
+  条目内容恢复范围（移植快照不含音频登记与 backlog 本体，
+  只清瞬时态与切表）；desc_mode/sys_flag/随机种子语义；
+  RET_SCR 时 callee 选择收集状态是否泄漏到 caller。
+- A3/A4/A5/C5/C6 旧编号仍无定义与证据，未凭编号改。

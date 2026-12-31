@@ -2941,9 +2941,186 @@ static void test_secondary_paths(void)
     free(bg); free(atlas); free(idximg); free(pak);
 }
 
+
+/* 生命周期二次断言（本轮）：冷启动入口清 cfg13/15 不误清 G50、
+   auto cfg13/15 镜像、start 失败不毁状态、TITLE 内重入重置、
+   orig 读档切已读表不误标、TITLE_A 存档写 System。 */
+static int msrf_bit(const uint8_t *buf, const char *name, int idx)
+{
+    uint32_t count = trd32(buf), i;
+    size_t bits_base = 8 + (size_t)count * 24;
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = buf + 8 + (size_t)i * 24;
+        if (strncmp((const char *)e, name, strlen(name)) == 0 &&
+            e[strlen(name)] == 0) {
+            uint32_t off = trd32(e + 20);
+            return (buf[bits_base + off + idx / 8] >> (idx % 8)) & 1;
+        }
+    }
+    return -1;
+}
+static void test_lifecycle2(void)
+{
+    const char *strs[] = {"TITLE", "HELLO", "WORLD"};
+    uint32_t ops[8];
+    tbuf bodies[8];
+    int n, i;
+    uint8_t *scw_title, *scw_main, *scw_other, *bg, *atlas, *pak;
+    size_t lt, lmain, lother, lbg, latlas, lpak;
+    pak_entry_in entries[9];
+
+    memset(bodies, 0, sizeof(bodies));
+    n = 0; /* TITLE: MSG -> JUMP_SCR TITLE（重入） */
+    ops[n] = 103; tb32(&bodies[n], 1); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 137; tb_arg_str(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw_title = make_scw(ops, bodies, n, strs, 3, &lt);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; /* MAIN: BTN_EN + MSG + MSG */
+    ops[n] = 83; tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 103; tb32(&bodies[n], 1); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 103; tb32(&bodies[n], 2); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_main = make_scw(ops, bodies, n, strs, 3, &lmain);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0; /* OTHER: MSG */
+    ops[n] = 103; tb32(&bodies[n], 2); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_other = make_scw(ops, bodies, n, strs, 3, &lother);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    entries[0] = (pak_entry_in){"TITLE", scw_title, lt};
+    entries[1] = (pak_entry_in){"MAIN", scw_main, lmain};
+    entries[2] = (pak_entry_in){"OTHER", scw_other, lother};
+    entries[3] = (pak_entry_in){"SYSG100", bg, lbg};
+    entries[4] = (pak_entry_in){"SYSG101", bg, lbg};
+    entries[5] = (pak_entry_in){"SYSG102", atlas, latlas};
+    entries[6] = (pak_entry_in){"SYSG300", bg, lbg};
+    entries[7] = (pak_entry_in){"SYSG301", atlas, latlas};
+    entries[8] = (pak_entry_in){"SYSG500", atlas, latlas};
+    pak = make_pak(entries, 9, &lpak);
+
+    /* 冷启动 engine_start 入口 TITLE：cfg13/15 清、G50 不误清 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        size_t sz = 0, nsz = 0;
+        uint8_t *sys, *nsys;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sz) == OGS2_OK);
+        sys = (uint8_t *)malloc(sz);
+        CHECK(ogs2_engine_system_save(e, sys, sz, &sz) == OGS2_OK);
+        nsys = sys_g_set(sys, sz, 50, 0xFFFF, &nsz);
+        free(sys); sys = nsys; sz = nsz;
+        sys[0x10 + 13] = 1; sys[0x10 + 14] = 1; sys[0x10 + 15] = 1;
+        ogs2_engine_free(e);
+        e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_system_load(e, sys, sz) == OGS2_OK);
+        free(sys);
+        CHECK(ogs2_engine_start(e) == OGS2_OK);
+        CHECK(strcmp(ogs2_engine_script_name(e), "TITLE") == 0);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sz) == OGS2_OK);
+        sys = (uint8_t *)malloc(sz);
+        CHECK(ogs2_engine_system_save(e, sys, sz, &sz) == OGS2_OK);
+        CHECK(sys[0x10 + 13] == 0 && sys[0x10 + 15] == 0);
+        CHECK(sys[0x10 + 14] == 1); /* 字节14 不清 */
+        CHECK(sys_g_get(sys, sz, 50) == 0xFFFF);
+        free(sys);
+        /* auto 镜像：开 -> cfg13=1/cfg15=1（14 开），关 -> 0/0 */
+        CHECK(ogs2_engine_start_script(e, "MAIN") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sz) == OGS2_OK);
+        sys = (uint8_t *)malloc(sz);
+        CHECK(ogs2_engine_system_save(e, sys, sz, &sz) == OGS2_OK);
+        CHECK(sys[0x10 + 13] == 1 && sys[0x10 + 15] == 1);
+        free(sys);
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        CHECK(ogs2_engine_system_save(e, NULL, 0, &sz) == OGS2_OK);
+        sys = (uint8_t *)malloc(sz);
+        CHECK(ogs2_engine_system_save(e, sys, sz, &sz) == OGS2_OK);
+        CHECK(sys[0x10 + 13] == 0 && sys[0x10 + 15] == 0);
+        CHECK(sys[0x10 + 14] == 1);
+        free(sys);
+        ogs2_engine_free(e);
+    }
+    /* start 失败不毁当前状态 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "MAIN") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        CHECK(ogs2_engine_start_script(e, "NOPE") != OGS2_OK);
+        CHECK(strcmp(ogs2_engine_script_name(e), "MAIN") == 0);
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        CHECK(ogs2_engine_msg_active(e));
+        ogs2_engine_free(e);
+    }
+    /* TITLE 内 JUMP 重入：backlog 重置不累积 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "TITLE") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_backlog_count(e) == 1);
+        ogs2_engine_tap(e, 400, 300); /* 推进 -> JUMP TITLE -> MSG */
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        CHECK(ogs2_engine_backlog_count(e) == 1); /* 重入已清 */
+        ogs2_engine_free(e);
+    }
+    /* orig 读档切已读表：恢复 MSG 推进不误标读档前脚本 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        size_t sz = 0, written = 0, need = 0;
+        uint8_t *save, *buf;
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "MAIN") == OGS2_OK);
+        ogs2_engine_update(e, 16); /* MAIN MSG idx1 等待 */
+        CHECK(ogs2_engine_save(e, NULL, 0, &sz) == OGS2_OK);
+        save = (uint8_t *)malloc(sz);
+        CHECK(ogs2_engine_save(e, save, sz, &written) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "OTHER") == OGS2_OK);
+        ogs2_engine_update(e, 16); /* OTHER MSG idx2 等待 */
+        CHECK(ogs2_engine_load(e, save, written) == OGS2_OK);
+        free(save);
+        CHECK(ogs2_engine_msg_active(e)); /* backlog 末条恢复 */
+        ogs2_engine_tap(e, 400, 300);     /* 推进恢复 MSG */
+        CHECK(ogs2_engine_msrf_save(e, NULL, 0, &need) == OGS2_OK);
+        buf = (uint8_t *)malloc(need);
+        CHECK(ogs2_engine_msrf_save(e, buf, need, &need) == OGS2_OK);
+        CHECK(msrf_bit(buf, "OTHER", 2) == 0); /* 不误标 */
+        CHECK(msrf_bit(buf, "MAIN", 1) == 0);  /* 索引未知不标 */
+        free(buf);
+        ogs2_engine_free(e);
+    }
+    /* TITLE_A 存档同时写 System */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_set_save_write_cb(e, test_save_write);
+        ogs2_engine_set_system_write_cb(e, test_system_write);
+        CHECK(ogs2_engine_start_script(e, "MAIN") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        test_write_count = 0; test_sys_write_count = 0;
+        CHECK(ogs2_engine_command(e, 1) == 1); /* 存档画面 */
+        ogs2_engine_tap(e, 200, 165);          /* 空槽存 */
+        CHECK(test_write_count == 1);
+        CHECK(test_sys_write_count == 1);
+        ogs2_engine_free(e);
+    }
+    free(scw_title); free(scw_main); free(scw_other);
+    free(bg); free(atlas); free(pak);
+}
+
 int main(int argc, char **argv)
 {
     test_secondary_paths();
+    test_lifecycle2();
     test_logo_system_load();
     test_text();
     test_layers();

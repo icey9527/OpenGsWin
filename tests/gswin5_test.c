@@ -723,12 +723,51 @@ int main(int argc, char **argv)
         strcpy(vm5.scene, "OldScene");
         strcpy(vm5.entry, "OldEntry");
         vm5.steps = 12345;
+        vm5.reset_pending = 1;
         CHECK(ogs5_vm_start(&vm5, "entry") == OGS2_OK);
         CHECK(vm5.sel_active == 0 && vm5.sel_count == 0 &&
               vm5.sel_waiting == 0 && vm5.scene[0] == 0 &&
-              vm5.entry[0] == 0 && vm5.steps == 0);
+              vm5.entry[0] == 0 && vm5.steps == 0 &&
+              vm5.reset_pending == 0);
+        /* start 失败不毁旧栈/状态 */
+        strcpy(vm5.scene, "KeepScene");
+        CHECK(ogs5_vm_start(&vm5, "nope") != OGS2_OK);
+        CHECK(vm5.depth == 1 && strcmp(vm5.scene, "KeepScene") == 0);
         ogs5_vm_free(&vm5);
         ogs5_pak_close(&pak5);
+    }
+
+    { /* FLAG_FILL/STR_FILL 极端 start/count 不溢出不长循环 */
+        static uint8_t scw6[8192], pak6[16384];
+        size_t scw6_len, pak6_len;
+        scw_builder b;
+        ogs_backend *be6;
+        ogs5_backend_state st;
+        int step;
+        memset(&b, 0, sizeof(b));
+        sb_begin(&b, 0x00C9, 0);
+        sb_int(&b, 1); sb_int(&b, 2147483647);
+        sb_int(&b, 2147483647); sb_int(&b, 7);
+        sb_end(&b);
+        sb_begin(&b, 0x00CC, 0);
+        sb_int(&b, 1); sb_int(&b, -2147483647);
+        sb_int(&b, 2147483647);
+        sb_end(&b);
+        sb_begin(&b, 0x0009, 0); sb_end(&b);
+        scw6_len = sb_build(&b, scw6);
+        pak6_len = build_pak(pak6, scw6, scw6_len);
+        be6 = ogs_backend_new(&ogs_gswin5_ops);
+        CHECK(be6 != NULL);
+        CHECK(ogs5_backend_attach(be6->impl, pak6, pak6_len, "entry") ==
+              OGS2_OK);
+        for (step = 0; step < 50; step++) {
+            be6->ops->update(be6->impl, 16);
+            ogs5_backend_get_state(be6->impl, &st);
+            if (st.done)
+                break;
+        }
+        CHECK(st.done == 1);
+        ogs_backend_free(be6);
     }
 
     if (argc > 1) { /* 真实外传 SCR pak 普查断言 */
