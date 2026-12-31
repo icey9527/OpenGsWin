@@ -66,7 +66,11 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
                              int global_alpha);
 /* 水平一维盒模糊贴图（ANIM type2/3/5，原版 FUN_0040be70）：
    窗口 2*blur_r+1、边缘复制，RGB+alpha 四通道同滤后乘全局 alpha。
-   blur_r<=0 等价 ogs2_fb_blit_rect_alpha。 */
+   blur_r<=0 等价 ogs2_fb_blit_rect_alpha。
+   global 变体只乘全局 alpha、忽略像素 alpha（ANIM type2/3 的
+   mode 0x10001 推断，见 docs/render-audit.md；type5 为
+   0x10021 逐像素 alpha）。blur_r<=0 等价
+   ogs2_fb_blit_rect_global_alpha。 */
 void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
                                   int dx, int dy, int sx, int sy,
                                   int w, int h, int global_alpha,

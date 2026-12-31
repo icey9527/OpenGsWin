@@ -421,8 +421,10 @@ static void blit_rect_blur(ogs2_fb *fb, const ogs2_image *img,
                         &sr, &sg, &sb, &sa, 1, pixel_alpha);
         for (xx = xx0; xx < xx1; xx++) {
             int tx = (int)(dx + xx);
-            int a = div255((int)(((long long)sa * scale + 0x8000) >> 16) *
-                           global_alpha);
+            int a = pixel_alpha
+                        ? div255((int)(((long long)sa * scale + 0x8000) >> 16) *
+                                 global_alpha)
+                        : global_alpha;
             if (a > 0) {
                 uint16_t src = ogs2_rgb565(
                     (int)(((long long)sr * scale + 0x8000) >> 16),

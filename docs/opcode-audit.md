@@ -9,10 +9,10 @@
 | op | 名称 | 参数/语义 | 现实现 |
 |---|---|---|---|
 |2|END|无参停机|done|
-|75|ONKEY|kind,ms,label 不阻塞；kind0 点按/kind1 定时/kind2 静止定时，update 抢占|三 kind 抢占触发清等待|
+|75|ONKEY|kind,ms,label 不阻塞；kind0 confirm/kind1 定时/kind2 静止定时（鼠标位移+confirm/cancel 重置）|三 kind 触发清游戏阻塞态；系统画面期间不触发；不清 menu_flags/窗口隐藏|
 |76|CLR_FLAG|注销 ONKEY|一致|
 |77|TIMER_RST|基准=now 同帧继续|一致|
-|78|WAIT|绝对时刻，skip 旁路，点按不跳|只 skip 旁路|
+|78|WAIT|绝对时刻（TIMER_RST 基准），skip 入口旁路，点按不跳|skip/Ctrl 入口旁路（Ctrl 为移植适配，原版 flags 0x11 不含 Ctrl 位）；等待中开 skip 不旁路|
 |82|SKIP_SET|置 skip 位，镜像 G[50]|skip_mode+G[50]，取消补播延迟音频|
 |83|BTN_EN|窗口按钮开关|存 btn_enabled|
 |85|AUTO_SET|auto，MSG 定时翻页、PAUSE 1000ms|一致|
@@ -25,8 +25,8 @@
 |118|BG|name,dstX,dstY,srcX,srcY；成功后清 slot2/3|成功后清层+thumbs|
 |119|SPRITE|slot,name,dstX,dstY,srcX,srcY；只加载不绘制，槽别名 0/1/3/5|别名替换对应层不改槽名，ANIM 显示|
 |120|MASK|name slot5 掩膜不绘制|一致，121 同|
-|126|EFFECT|type,flag,opt2 软边,opt3 速度档；瞬时 type 集不阻塞|opt 接通，瞬时集，flag1 恢复窗口|
-|128|BG_FADE|name,type,flag,x,y,mode；mode0 空槽非 BLACK 两段 type84+脚本 type|两段 pending，终态 alpha255|
+|126|EFFECT|type,flag,opt2 软边,opt3 速度档（2/3 才生效）；瞬时 type 集不阻塞|逐类型量程/步长/终态停黑白压暗已对伪C（含 44/45）；速度表基值与 opt3 倍率未确证|
+|128|BG_FADE|name,type=0,flag,x,y,mode；mode0 空槽非 BLACK 两段 type84(idx2)+脚本 type|两段 pending（哨兵 -1，type0 合法第二段），终态 alpha255；mode!=0 近似单段未确证|
 |129|EFFECT2|type,flag；slot3 空 no-op，非空清覆盖+第二段 type87|一致|
 |131|CHARA|name,visible=1；同名跳过，异名先清再载|失败清脸，省略默认显示|
 |132|WIN_HIDE|清 slot1 脸图，不关窗口|一致|
@@ -54,16 +54,17 @@
 |169|SE_VOL_FADE|同上音量淡变（2026-12-31 对账纠正）|增益插值|
 |180/181|VOICE_FADE|落 SE 同索引通道音量（原版双重 bug）|增益插值|
 |171|BGM_VOL_FADE|同上 BGM|增益插值|
-|172|MENU_INIT|flags，清 chip/图集|清 atlas/thumb|
+|172|MENU_INIT|flags，清旧 chip（不清图集/hover/cursor，MENU_FREE 才清 hover/cursor）|清 chip/thumb/默认说明，保留图集|
 |173|MENU_FREE|抑制位 0x01000000 不初绘 chip|一致|
 |174|MENU_RUN|type,flag,opt2,opt3；转场期不点选|两阶段，真实 flag|
 |175|MENU_BG|name 只装图集|一致|
-|177|MENU_BTN|N≤10,x,y,w,h,src×N,label,[desc]；三命中模式|0x10000000 矩形/0x20000000 alpha/色键|
+|176|MENU_KEY|图集色键点 x,y（本包未用）|该点像素设色键，影响色键绘制/命中；原版边界疑似越界一像素，移植只取图内|
+|177|MENU_BTN|N,x,y,w,h,src×N,label,[desc]；N 不在 1..3 为死 chip；三命中模式|命中与绘制同分三模式：0x10000000 矩形不透明/0x20000000 alpha 命中+逐像素 alpha 绘制/皆无色键；触屏命中扩张 8px 非原版几何（原版严格内点）|
 |186|MOVIE|实为 BG 平移 x0,y0,dx,dy,x1,y1,clickSkip|平移状态机|
 |208|TITLE_A|读档系统画面独立面|title_bg 独立，5页×20槽|
 |210|TITLE_B|设置系统画面独立面|滑杆/开关/单选|
 |212|BOOK_SEL|V[52] 模式，结果 V[51]，独立图集|book_atlas 独立，清脸图/chip|
-|244|ANIM|type,p2,p3,p4；阻塞不可跳|alpha/黑填，模糊半径未做|
+|244|ANIM|type,p2,p3,p4；阻塞不可跳（type1 p2=0/1 后台）|alpha/黑填/水平盒模糊；type2/3 只全局 alpha、type5 逐像素 alpha（mode 位推断）；type10 径向未做|
 |245|THUMB|x,y,w,h,srcX,srcY 图集贴场景|登记合成，BG/MENU_INIT 清|
 
 未用 70 个：dispatch 有 handler 125 个，default 131 个原版报错停机；
@@ -78,5 +79,39 @@ JUMP_SCR 失败重载旧脚本、CALL 栈满钳制覆盖、RET_SCR 加载失败�
 音频通道 BGM2/SE5/VOICE5，dB 衰减公式 clamp((3*cfg-vol)*10,-10000,0)，
 skip 高速延迟登记补播、0x1111 一次性 SE/语音不播。
 System.sav：原版格式（config+G 段），启动读、退出/存档写，旧自定格式迁移读取。
-未验：真实 GRP 行序/alpha、SYSG002 尺寸、BOOK 光晕粒子、ANIM 模糊、
+未验：真实 GRP 行序/alpha、SYSG002 尺寸、BOOK 光晕粒子、ANIM type10 径向、
 TITLE_A 章节元数据、Ports 真机、iOS 真机布局。
+
+## 全面自查分路4（2026-12-31，脚本驱动画面特殊逻辑）
+
+已修（确证）：MENU alpha 位 chip/THUMB 改逐像素 alpha 绘制
+（旧误作色键，伪 C mode 0x21）；opcode176 色键点接通；
+EFFECT 44（256->0 步长-4）/45（0->256 步长 4）补量程；
+BG_FADE 省略 type 默认改 0（旧自创 19），并修 pending 哨兵
+0 与 type0 第二段冲突（改 -1，旧实现第二段永不执行、
+覆盖层停 alpha128+压暗）；ANIM type2/3 改只乘全局 alpha
+（mode 0x10001，黑填上淡入终态不透明）、type5 逐像素 alpha
+（0x10021）——mode 到 worker 的虚表选择不在伪 C，此为
+强推断；MSG 双流 shown 分配改与正文一致的控制码集
+（旧只认 #F/#B/#N，#D/#S/#M/#W 误计入 stream1）；
+ONKEY kind2 同坐标重复 hover 不再重置 idle、系统画面
+（TITLE/确认/SYSG400/backlog）期间不触发、触发不清
+menu_flags/window_hidden。
+
+未确证/近似（不冒充原版）：EFFECT update 函数表在伪 C
+缺失段——38-42 径向、90/91/93、44/45 像素变换以交叉
+近似，量程/步长/时长已确证；震动 100-106 步长启动函数
+未设置，现衰减与波形近似；速度表基值（现取 2）与 opt3
+档 2/3 倍率（现 x2/x4）表不在伪 C；掩膜 20/21 软边公式
+与 92 是否用 opt2 软边未确证；BG_FADE mode!=0（恒重载+
+BG alpha128 预合成）近似单段，本包 mode 恒省略；MENU
+flags 0x10000 单独语义与 MENU_FREE 快照面等价未确证，
+chip 触屏命中扩张 8px 为移植适配；MSG #N/#M 显示不展开
+（backlog 展开，#M 原版预处理有死循环 bug 不照抄）、
+#D/#S 消费脚本后续节点求值未接（本包不用，展开为空）、
+#W 逐字绘制原版画出 '#' 现零宽、第二次 #B 显示不覆盖
+第二流（backlog 覆盖）、backlog 分隔串与禁则表内容不在
+伪 C；WAIT/WAIT_ALT/PAUSE 入口 Ctrl 旁路为移植适配，
+flags 0x1000 位语义未确证；SPRITE slot 越界原版照写
+移植限 0..7，存档不存 sprite global_only（读档后
+ANIM type2/3 终态 sprite 按逐像素 alpha 合成）。
