@@ -1,13 +1,22 @@
 #!/bin/sh
-# Windows 交叉编译（mingw-w64 + SDL2 mingw 开发包，静态链接 SDL2）。
-# 用法：SDL2_MINGW=/path/to/SDL2-2.x.x ./platform/windows/build.sh [x86_64|i686]
-# 产物：build/windows/OpenGsWin.exe（单文件，无 SDL2.dll 依赖）
+# Windows 交叉编译（原生 Win32+GDI+waveOut，无 SDL，单 exe 几百 K）。
+# 用法：./platform/windows/build.sh [x86_64|i686]
+# 编译器：$CC 优先，其次 PATH 里的 <arch>-w64-mingw32-gcc，
+# 再其次 ~/workspace/tools/llvm-mingw/bin（本地工具链）。
+# 产物：build/windows/OpenGsWin.exe（只依赖系统 DLL）
 set -eu
 cd "$(dirname "$0")/../.."
 ARCH="${1:-x86_64}"
-CC="${ARCH}-w64-mingw32-gcc"
-: "${SDL2_MINGW:?set SDL2_MINGW to extracted SDL2-devel-*-mingw dir}"
-SDL_PREFIX="$SDL2_MINGW/${ARCH}-w64-mingw32"
+if [ -n "${CC:-}" ]; then
+    :
+elif command -v "${ARCH}-w64-mingw32-gcc" >/dev/null 2>&1; then
+    CC="${ARCH}-w64-mingw32-gcc"
+elif [ -x "$HOME/workspace/tools/llvm-mingw/bin/${ARCH}-w64-mingw32-gcc" ]; then
+    CC="$HOME/workspace/tools/llvm-mingw/bin/${ARCH}-w64-mingw32-gcc"
+else
+    echo "no ${ARCH}-w64-mingw32-gcc found (set CC)" >&2
+    exit 1
+fi
 CORE="core/src/version.c core/src/pak/lzss.c core/src/pak/pak.c core/src/pak/inflate.c \
 core/src/scw/scw.c core/src/render/render.c core/src/vm/vm.c \
 core/src/text/text.c core/src/audio/audio.c core/src/engine/engine.c \
@@ -16,12 +25,11 @@ core/gswin5/backend.c core/gswin5/pak5.c core/gswin5/scw5.c \
 core/gswin5/img5.c core/gswin5/opcodes.c core/gswin5/vm5.c core/gswin5/save5.c"
 mkdir -p build/windows
 # shellcheck disable=SC2086
-$CC -O2 -std=c99 -Wall -Wextra -Icore/include -I"$SDL_PREFIX/include/SDL2" \
-    -Dmain=SDL_main $CORE platform/linux/main.c \
-    -L"$SDL_PREFIX/lib" -lmingw32 -lSDL2main -Wl,-Bstatic -lSDL2 \
-    -Wl,-Bdynamic -mwindows \
-    -lsetupapi -limm32 -lversion -lole32 -loleaut32 -luuid -lwinmm \
-    -lgdi32 -luser32 -lshell32 -ladvapi32 -lcfgmgr32 -lm \
-    -static-libgcc -o build/windows/OpenGsWin.exe
-"${ARCH}-w64-mingw32-strip" build/windows/OpenGsWin.exe 2>/dev/null || true
+$CC -Os -std=c99 -Wall -Wextra -Icore/include \
+    -ffunction-sections -fdata-sections \
+    $CORE platform/windows/main.c \
+    -Wl,--gc-sections -s -mwindows \
+    -lgdi32 -luser32 -lwinmm -lshell32 -lm \
+    -o build/windows/OpenGsWin.exe
+ls -l build/windows/OpenGsWin.exe
 file build/windows/OpenGsWin.exe
