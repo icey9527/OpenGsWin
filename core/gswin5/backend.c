@@ -63,6 +63,10 @@ typedef struct {
     char scene[128];
     char entry[65];
     char bg_name[65];
+    /* MSG 等待中快存（折叠菜单快存）：ip 已越过 MSG 指令，
+       不存正文读档就会跳过当前句。菜单等待不存（按钮未快照）。 */
+    char msg_buf[512];
+    int msg_id, msg_waiting, win_visible, ui_hidden;
 } snap5;
 
 typedef struct {
@@ -340,6 +344,11 @@ static void snapshot_save(impl5 *im, int slot)
     memcpy(sn->scene, im->vm.scene, sizeof(sn->scene));
     memcpy(sn->entry, im->vm.entry, sizeof(sn->entry));
     memcpy(sn->bg_name, im->bg_name, sizeof(sn->bg_name));
+    memcpy(sn->msg_buf, im->msg_buf, sizeof(sn->msg_buf));
+    sn->msg_id = im->msg_id;
+    sn->msg_waiting = im->wait_kind == OGS5_WAIT_MSG;
+    sn->win_visible = im->win_visible;
+    sn->ui_hidden = im->ui_hidden;
     sn->used = 1;
 }
 
@@ -401,6 +410,16 @@ static int snapshot_load(impl5 *im, int slot)
     im->sel_hover = -1;
     im->wait_chan = -1;
     im->box.visible = 0;
+    im->ui_hidden = sn->ui_hidden;
+    if (sn->msg_waiting && sn->msg_buf[0]) {
+        memcpy(im->msg_buf, sn->msg_buf, sizeof(im->msg_buf));
+        im->msg_id = sn->msg_id;
+        ogs2_textbox_set(&im->box, (const uint8_t *)im->msg_buf,
+                         strlen(im->msg_buf),
+                         (ogs2_text_encoding)im->encoding);
+        im->win_visible = sn->win_visible;
+        im->wait_kind = OGS5_WAIT_MSG;
+    }
     im->dirty = 1;
     return 1;
 }
@@ -1406,10 +1425,25 @@ static int command(void *p, int cmd)
 {
     impl5 *im = (impl5 *)p;
     /* 与 GsWin2 折叠菜单同编号；GsWin5 系统画面由脚本菜单驱动，
-       存/读/设置等未接壳层时返回 0（不冒充 tap/cancel 推进）。
-       6=隐藏窗口切换可用。 */
+       存/读画面/设置/回标题等未接壳层时返回 0（不冒充 tap/
+       cancel 推进）。6=隐藏窗口；13/14=快存/快读进程内快照
+       （专用槽 SNAP_MAX-1，与脚本 SAVE_SLOT 槽隔离；不落盘，
+       原版 data%03d.sav 段互转未实现，壳层须如实提示）。 */
+    if (!im->vm_ready || im->vm.done)
+        return 0;
     if (cmd == 6) {
         im->ui_hidden = !im->ui_hidden;
+        im->dirty = 1;
+        render(im);
+        return 1;
+    }
+    if (cmd == 13) {
+        snapshot_save(im, SNAP_MAX - 1);
+        return im->snaps[SNAP_MAX - 1].used ? 1 : 0;
+    }
+    if (cmd == 14) {
+        if (!snapshot_load(im, SNAP_MAX - 1))
+            return 0;
         im->dirty = 1;
         render(im);
         return 1;
@@ -1510,17 +1544,88 @@ ogs2_err ogs5_backend_add_pak(void *impl, const uint8_t *pak_data,
     return OGS2_OK;
 }
 
+ogs2_err ogs5_backend_attach_paks(void *impl,
+                                  const uint8_t *const *datas,
+                                  const size_t *sizes, int count,
+                                  const char *entry_script,
+                                  int *script_index)
+{
+    impl5 *im = (impl5 *)impl;
+    int i, script = -1, others, skip;
+    ogs2_err err;
+    if (script_index)
+        *script_index = -1;
+    if (!im || !datas || !sizes || count <= 0 ||
+        !entry_script || !entry_script[0])
+        return OGS2_ERR_INVAL;
+    /* 先探全部包：含入口者取最高优先（下标最大）；坏包跳过，
+       不因一个无关坏包整游戏启动失败。 */
+    for (i = 0; i < count; i++) {
+        ogs5_pak probe;
+        ogs5_pak_entry entry;
+        if (!datas[i] || sizes[i] == 0)
+            continue;
+        memset(&probe, 0, sizeof(probe));
+        if (ogs5_pak_open(datas[i], sizes[i], &probe) != OGS2_OK)
+            continue;
+        if (ogs5_pak_find(&probe, entry_script, &entry) == OGS2_OK)
+            script = i;
+        ogs5_pak_close(&probe);
+    }
+    if (script < 0)
+        return OGS2_ERR_RANGE; /* 无脚本包：不启动、不冒充可玩 */
+    err = ogs5_backend_attach(impl, datas[script], sizes[script],
+                              entry_script);
+    if (err != OGS2_OK)
+        return err;
+    if (script_index)
+        *script_index = script;
+    /* 资源包按低->高追加（find_res 逆序找，后加优先）；
+       超上限时跳过最低优先者，保留高优先覆盖包。 */
+    others = count - 1;
+    skip = others - (RES_PAK_MAX - im->res_count);
+    if (skip < 0)
+        skip = 0;
+    for (i = 0; i < count; i++) {
+        if (i == script)
+            continue;
+        if (skip > 0) {
+            skip--;
+            continue;
+        }
+        /* 坏资源包不拖垮已启动的脚本：缺失资源后端占位计数 */
+        (void)ogs5_backend_add_pak(impl, datas[i], sizes[i]);
+    }
+    return OGS2_OK;
+}
+
+void ogs5_backend_set_volume(void *impl, int percent)
+{
+    impl5 *im = (impl5 *)impl;
+    if (im && im->audio)
+        ogs2_audio_set_master_volume(im->audio,
+                                     clampi(percent, 0, 100));
+}
+
 void ogs5_backend_set_atlas(void *impl, const ogs2_atlas *atlas)
 {
     impl5 *im = (impl5 *)impl;
-    if (im)
+    if (im && im->atlas != atlas) {
         im->atlas = atlas;
+        im->dirty = 1;
+        if (im->vm_ready)
+            render(im); /* 壳层后设图集/切换时帧立即更新 */
+    }
 }
 void ogs5_backend_set_encoding(void *impl, int encoding)
 {
     impl5 *im = (impl5 *)impl;
-    if (im)
+    if (im && im->encoding != encoding) {
         im->encoding = encoding;
+        im->dirty = 1;
+        if (im->vm_ready)
+            render(im);
+    }
 }
 void ogs5_backend_audio_render(void *impl, int16_t *out, size_t frames)
 {

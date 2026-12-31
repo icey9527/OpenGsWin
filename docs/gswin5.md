@@ -186,9 +186,12 @@ SE_WAIT_ALL 等待范围、STAFF 滚动（脚本 BG+WAIT 驱动，本身只等�
 
 ## 未做
 
-壳层（iOS/Linux launcher）尚未调用 attach/add_pak/audio_render
-（不在 core/gswin5 范围）；原版存档段内容与 VM 状态互转（快照为
-进程内格式，非 data%03d.sav 段布局）；140 个未用 opcode；
+iOS 壳已调用 attach_paks/audio_render 并接输入/帧缓冲/折叠
+菜单（隐藏/快存/快读可用，存读画面/设置/回标题/自动/快进等
+未接项如实提示不推进）；Linux 壳仍未接（stub 提示留在列表）。
+原版存档段内容与 VM 状态互转未实现（快照为进程内格式，非
+data%03d.sav 段布局，SysFlag/SysEnv/SysMsgFlag 亦未落盘）；
+140 个未用 opcode；
 字符串拼接/比较表达式（本包未用，降级不崩）；CG/BGM 鉴赏的
 缩略图/列表文字绘制（按钮与跳转已接，MENU_BTN_IMG 只记录参数）；
 已读标志/自动/快进模式。

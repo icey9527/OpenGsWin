@@ -449,6 +449,44 @@ int main(int argc, char **argv)
         CHECK(ogs5_opcode_info(0x0202)->category == OGS5_CAT_MENU);
         CHECK(ogs5_opcode_info(0x1234) == NULL);
     }
+    { /* 壳层多包启动：最高优先含入口者作脚本包，坏包/无入口不冒充 */
+        ogs_backend *be5 = ogs_backend_new(&ogs_gswin5_ops);
+        const uint8_t *datas[2];
+        size_t sizes[2];
+        int script_idx = -2;
+        static const uint8_t junk[] = "not a pak at all......";
+        CHECK(be5 != NULL);
+        datas[0] = pakbuf; sizes[0] = pak_len;
+        datas[1] = pakbuf; sizes[1] = pak_len;
+        CHECK(ogs5_backend_attach_paks(be5->impl, datas, sizes, 2,
+                                       "entry", &script_idx) == OGS2_OK);
+        CHECK(script_idx == 1); /* 后者高优先 */
+        ogs_backend_free(be5);
+        be5 = ogs_backend_new(&ogs_gswin5_ops);
+        datas[0] = junk; sizes[0] = sizeof(junk) - 1;
+        datas[1] = pakbuf; sizes[1] = pak_len;
+        CHECK(ogs5_backend_attach_paks(be5->impl, datas, sizes, 2,
+                                       "entry", &script_idx) == OGS2_OK);
+        CHECK(script_idx == 1);
+        be5->ops->update(be5->impl, 16);
+        CHECK(be5->ops->done(be5->impl) == 1);
+        CHECK(be5->ops->command(be5->impl, 13) == 0); /* done 不快存 */
+        ogs5_backend_set_volume(be5->impl, 50);
+        ogs5_backend_set_volume(NULL, 50); /* 不崩 */
+        ogs_backend_free(be5);
+        be5 = ogs_backend_new(&ogs_gswin5_ops);
+        datas[0] = pakbuf; sizes[0] = pak_len;
+        CHECK(ogs5_backend_attach_paks(be5->impl, datas, sizes, 1,
+                                       "nope", &script_idx) ==
+              OGS2_ERR_RANGE);
+        CHECK(script_idx == -1);
+        CHECK(be5->ops->done(be5->impl) == 0);
+        CHECK(ogs5_backend_attach_paks(be5->impl, datas, sizes, 0,
+                                       "entry", NULL) == OGS2_ERR_INVAL);
+        CHECK(ogs5_backend_attach_paks(be5->impl, datas, sizes, 1,
+                                       "", NULL) == OGS2_ERR_INVAL);
+        ogs_backend_free(be5);
+    }
     { /* 合成脚本：IF/ELIF/ELSE 栈、菜单、选择肢、存读快照 */
         static scw_builder b;
         static uint8_t scw2[40000], pak2[44000];
@@ -605,6 +643,19 @@ int main(int argc, char **argv)
         CHECK(ogs5_backend_attach(be4->impl, pak3, pak3_len, "entry") ==
               OGS2_OK);
         be4->ops->update(be4->impl, 100);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 0);
+        /* 折叠菜单快存/快读（进程内快照）：无快照快读被挡，
+           快存后推进到选择肢，快读回到 MSG 0 重演 */
+        CHECK(be4->ops->command(be4->impl, 14) == 0);
+        CHECK(be4->ops->command(be4->impl, 13) == 1);
+        be4->ops->tap(be4->impl, 400, 300);
+        be4->ops->tap(be4->impl, 400, 300);
+        be4->ops->update(be4->impl, 16);
+        ogs5_backend_get_state(be4->impl, &st);
+        CHECK(st.wait_kind == OGS5_WAIT_SEL);
+        CHECK(be4->ops->command(be4->impl, 14) == 1);
+        be4->ops->update(be4->impl, 16);
         ogs5_backend_get_state(be4->impl, &st);
         CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 0);
         be4->ops->wheel(be4->impl, -1, 400, 300); /* 上不推进 */

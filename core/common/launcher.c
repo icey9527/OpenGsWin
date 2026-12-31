@@ -172,6 +172,8 @@ int ogs_launcher_parse_ini(const uint8_t *data, size_t size,
         } else if (eq_ci(key, "entry") || eq_ci(key, "entry_script") ||
                    eq_ci(key, "script")) {
             size_t i;
+            if (strcmp(val, ".") == 0 || strcmp(val, "..") == 0)
+                goto bad;
             for (i = 0; val[i]; i++)
                 if (!isalnum((unsigned char)val[i]) && val[i] != '_' &&
                     val[i] != '-' && val[i] != '.') goto bad;
@@ -185,7 +187,9 @@ int ogs_launcher_parse_ini(const uint8_t *data, size_t size,
         } else if (eq_ci(key, "order")) {
             char *end = NULL;
             long v = strtol(val, &end, 10);
-            if (end == val) goto bad;
+            if (end == val || *end != '\0') goto bad;
+            if (v > 100000) v = 100000;
+            if (v < -100000) v = -100000;
             entry->order = (int)v;
         } else if (eq_ci(key, "hidden")) {
             if (!parse_bool(val, &entry->hidden)) goto bad;
@@ -310,29 +314,56 @@ static const char *base_name(const char *path)
     return s;
 }
 
-/* 加入或按 id 替换（legacy 累积 roots）。返回下标，满返回 -1。 */
+/* roots 按扫描先后（低->高优先）去重累积。 */
+static void roots_append(ogs_launcher_entry *dst,
+                         const ogs_launcher_entry *src)
+{
+    int r, k;
+    for (r = 0; r < src->root_count &&
+                dst->root_count < OGS_LAUNCHER_MAX_ROOTS; r++) {
+        int dup = 0;
+        for (k = 0; k < dst->root_count; k++)
+            if (strcmp(dst->roots[k], src->roots[r]) == 0) dup = 1;
+        if (!dup)
+            copy_str(dst->roots[dst->root_count++],
+                     sizeof(dst->roots[0]), src->roots[r]);
+    }
+}
+
+/* 加入或按 id 替换。legacy 与 ini/自动条目同 id（根 game.ini 的
+   id="" 与平铺 legacy 相撞）时合并 roots 并保留 ini 字段，不整项
+   替换——否则 bundle 根 ini 游戏会被 Documents 平铺项吞掉，
+   name/entry/encoding 与 bundle 资源根全丢。两非 legacy 同 id
+   仍高优先根整体替换。返回下标，满返回 -1。 */
 static int list_put(ogs_launcher_list *list, const ogs_launcher_entry *e)
 {
     int i;
     for (i = 0; i < list->count; i++) {
-        if (strcmp(list->entries[i].id, e->id) != 0) continue;
-        if (e->legacy && list->entries[i].legacy) {
-            ogs_launcher_entry *dst = &list->entries[i];
-            int r;
-            for (r = 0; r < e->root_count &&
-                        dst->root_count < OGS_LAUNCHER_MAX_ROOTS; r++) {
-                int dup = 0, k;
-                for (k = 0; k < dst->root_count; k++)
-                    if (strcmp(dst->roots[k], e->roots[r]) == 0) dup = 1;
-                if (!dup)
-                    copy_str(dst->roots[dst->root_count++],
-                             sizeof(dst->roots[0]), e->roots[r]);
-            }
+        ogs_launcher_entry *dst = &list->entries[i];
+        if (strcmp(dst->id, e->id) != 0) continue;
+        if (e->legacy && dst->legacy) {
+            roots_append(dst, e);
             if (dst->engine == OGS_VERSION_UNKNOWN)
                 dst->engine = e->engine;
+            if (e->mixed_engine) dst->mixed_engine = 1;
             return i;
         }
-        list->entries[i] = *e; /* 高优先根整体替换，位置不变 */
+        if (e->legacy != dst->legacy) {
+            ogs_launcher_entry merged = e->legacy ? *dst : *e;
+            ogs_version legacy_engine =
+                e->legacy ? e->engine : dst->engine;
+            int mixed = dst->mixed_engine || e->mixed_engine;
+            merged.root_count = 0;
+            roots_append(&merged, dst); /* 先扫到的根优先级低 */
+            roots_append(&merged, e);
+            if (merged.engine == OGS_VERSION_UNKNOWN)
+                merged.engine = legacy_engine;
+            merged.mixed_engine = mixed;
+            merged.legacy = 0;
+            *dst = merged;
+            return i;
+        }
+        *dst = *e; /* 高优先根整体替换，位置不变 */
         return i;
     }
     if (list->count >= OGS_LAUNCHER_MAX_GAMES) return -1;
@@ -479,15 +510,28 @@ void ogs_launcher_finalize(ogs_launcher_list *list)
         else { non_legacy++; non_legacy_idx = i; }
     }
     /* 单个 ini/自动游戏 + 平铺 legacy：并入为额外资源根（旧合并）。
-       多个游戏时 legacy 独立成项，用户自己选。 */
-    if (legacy_idx >= 0 && non_legacy == 1) {
+       多个游戏时 legacy 独立成项，用户自己选。唯一非 legacy 是
+       hidden 时不合并：可见的平铺游戏不能被隐藏项吞掉变零游戏。
+       roots 顺序按条目出现先后（扫描低->高优先）：legacy 先出现
+       （如 Documents 根平铺在 Documents/game/<游戏> 之前扫到）
+       其根排在游戏根之前，不反客为主覆盖游戏文件夹的包。 */
+    if (legacy_idx >= 0 && non_legacy == 1 &&
+        !list->entries[non_legacy_idx].hidden) {
         ogs_launcher_entry *dst = &list->entries[non_legacy_idx];
         ogs_launcher_entry *src = &list->entries[legacy_idx];
-        int r;
-        for (r = 0; r < src->root_count &&
-                    dst->root_count < OGS_LAUNCHER_MAX_ROOTS; r++)
-            copy_str(dst->roots[dst->root_count++],
-                     sizeof(dst->roots[0]), src->roots[r]);
+        ogs_launcher_entry merged = *dst;
+        merged.root_count = 0;
+        if (legacy_idx < non_legacy_idx) {
+            roots_append(&merged, src);
+            roots_append(&merged, dst);
+        } else {
+            roots_append(&merged, dst);
+            roots_append(&merged, src);
+        }
+        if (merged.engine == OGS_VERSION_UNKNOWN)
+            merged.engine = src->engine;
+        if (src->mixed_engine) merged.mixed_engine = 1;
+        *dst = merged;
         memmove(&list->entries[legacy_idx], &list->entries[legacy_idx + 1],
                 (size_t)(list->count - legacy_idx - 1) *
                     sizeof(list->entries[0]));
@@ -500,7 +544,8 @@ void ogs_launcher_finalize(ogs_launcher_list *list)
         ogs_launcher_entry tmp = list->entries[i];
         for (j = i - 1; j >= 0; j--) {
             ogs_launcher_entry *a = &list->entries[j];
-            int cmp = a->order != tmp.order ? a->order - tmp.order
+            int cmp = a->order != tmp.order
+                          ? (a->order < tmp.order ? -1 : 1)
                       : strcmp(a->name, tmp.name) != 0
                           ? strcmp(a->name, tmp.name)
                           : strcmp(a->id, tmp.id);
@@ -579,6 +624,7 @@ static int cover_decode_bmp(const uint8_t *data, size_t size,
     w = rd32(data + 18);
     hgt = rd32(data + 22);
     top_down = (int32_t)hgt < 0;
+    if (hgt == 0x80000000u) return 0; /* -INT_MIN 是 UB，先挡 */
     if (top_down) hgt = (uint32_t)(-(int32_t)hgt);
     bpp = rd16(data + 28);
     compression = rd32(data + 30);
