@@ -143,6 +143,16 @@ static void test_parse(void)
         CHECK(ogs_launcher_parse_ini((const uint8_t *)bad, sizeof(bad) - 1,
                                      &e, err, sizeof(err)) == 0);
     }
+    {
+        static const char bad[] = "entry=..\n";
+        CHECK(ogs_launcher_parse_ini((const uint8_t *)bad, sizeof(bad) - 1,
+                                     &e, err, sizeof(err)) == 0);
+    }
+    {
+        static const char bad[] = "order=1abc\n";
+        CHECK(ogs_launcher_parse_ini((const uint8_t *)bad, sizeof(bad) - 1,
+                                     &e, err, sizeof(err)) == 0);
+    }
     /* auto / 别名 / 无节头 */
     {
         static const char ok[] = "engine=auto\nencoding=utf8\n";
@@ -288,6 +298,94 @@ static void test_scan_legacy_and_merge(void)
         free(list);
     }
 
+    /* 根 game.ini(id="") + 平铺 legacy 同 id 合并：ini 字段与
+       两根都保留，roots 低->高（bundle 根在前、平铺在后） */
+    {
+        static const memfile rootini[] = {
+            F("game.ini", "[game]\nname=Root Game\nengine=gswin2\n"
+                          "entry=TITLE\nencoding=cp936\n"),
+            { "SCR.pak", PACK2, sizeof(PACK2) - 1 },
+        };
+        memfs mr = { rootini, 2 };
+        ogs_launcher_fs fsr = make_fs(&mr);
+        list = (ogs_launcher_list *)calloc(1, sizeof(*list));
+        ogs_launcher_list_init(list);
+        ogs_launcher_scan(list, &fsr, "/bundle/game", NULL);
+        ogs_launcher_add_legacy(list, "/docs", OGS_VERSION_GSWIN2, NULL);
+        ogs_launcher_finalize(list);
+        CHECK(list->count == 1);
+        CHECK(strcmp(list->entries[0].name, "Root Game") == 0);
+        CHECK(strcmp(list->entries[0].entry_script, "TITLE") == 0);
+        CHECK(list->entries[0].has_encoding &&
+              list->entries[0].encoding == OGS2_ENCODING_CP936);
+        CHECK(!list->entries[0].legacy);
+        CHECK(list->entries[0].root_count == 2);
+        CHECK(strcmp(list->entries[0].roots[0], "/bundle/game") == 0);
+        CHECK(strcmp(list->entries[0].roots[1], "/docs") == 0);
+        free(list);
+    }
+
+    /* 平铺 legacy 先扫、根 game.ini 后扫：roots 仍按扫描先后 */
+    {
+        static const memfile rootini[] = {
+            F("game.ini", "[game]\nname=Docs Game\nengine=gswin2\n"),
+            { "SCR.pak", PACK2, sizeof(PACK2) - 1 },
+        };
+        memfs mr = { rootini, 2 };
+        ogs_launcher_fs fsr = make_fs(&mr);
+        list = (ogs_launcher_list *)calloc(1, sizeof(*list));
+        ogs_launcher_list_init(list);
+        ogs_launcher_add_legacy(list, "/docs", OGS_VERSION_GSWIN2, NULL);
+        ogs_launcher_scan(list, &fsr, "/docs/game", NULL);
+        ogs_launcher_finalize(list);
+        CHECK(list->count == 1);
+        CHECK(strcmp(list->entries[0].name, "Docs Game") == 0);
+        CHECK(list->entries[0].root_count == 2);
+        CHECK(strcmp(list->entries[0].roots[0], "/docs") == 0);
+        CHECK(strcmp(list->entries[0].roots[1], "/docs/game") == 0);
+        free(list);
+    }
+
+    /* legacy 先于子文件夹游戏出现：合并后 legacy 根在前，
+       不覆盖游戏文件夹的包 */
+    {
+        static const memfile solo[] = {
+            F("solo/game.ini", "[game]\nname=Solo\nengine=gswin2\n"),
+            { "solo/SCR.pak", PACK2, sizeof(PACK2) - 1 },
+        };
+        memfs ms = { solo, 2 };
+        ogs_launcher_fs fss = make_fs(&ms);
+        list = (ogs_launcher_list *)calloc(1, sizeof(*list));
+        ogs_launcher_list_init(list);
+        ogs_launcher_add_legacy(list, "/docs", OGS_VERSION_GSWIN2, NULL);
+        ogs_launcher_scan(list, &fss, "/docs/game", NULL);
+        ogs_launcher_finalize(list);
+        CHECK(list->count == 1);
+        CHECK(list->entries[0].root_count == 2);
+        CHECK(strcmp(list->entries[0].roots[0], "/docs") == 0);
+        CHECK(strcmp(list->entries[0].roots[1], "/docs/game/solo") == 0);
+        free(list);
+    }
+
+    /* 唯一非 legacy 是 hidden：平铺 legacy 不被吞，可见数仍 1 */
+    {
+        static const memfile hid[] = {
+            F("secret/game.ini",
+              "[game]\nname=Secret\nhidden=1\nengine=gswin2\n"),
+            { "secret/SCR.pak", PACK2, sizeof(PACK2) - 1 },
+        };
+        memfs mh = { hid, 2 };
+        ogs_launcher_fs fsh = make_fs(&mh);
+        list = (ogs_launcher_list *)calloc(1, sizeof(*list));
+        ogs_launcher_list_init(list);
+        ogs_launcher_scan(list, &fsh, "/docs/game", NULL);
+        ogs_launcher_add_legacy(list, "/docs", OGS_VERSION_GSWIN2, NULL);
+        ogs_launcher_finalize(list);
+        CHECK(list->count == 2);
+        CHECK(ogs_launcher_visible_count(list) == 1);
+        free(list);
+    }
+
     /* 空目录 / 不存在：0 项不崩 */
     {
         memfs me = { NULL, 0 };
@@ -392,6 +490,9 @@ static void test_cover_bmp(void)
     CHECK(img.px[3] == ogs2_rgb565(255, 255, 255));
     ogs2_image_free(&img);
     CHECK(ogs_launcher_cover_decode((const uint8_t *)"junk", 4, &img) == 0);
+    /* BMP 高度 INT_MIN：取负 UB，必须先挡下（ASan/UBSan 回归） */
+    bmp[22] = 0; bmp[23] = 0; bmp[24] = 0; bmp[25] = 0x80;
+    CHECK(ogs_launcher_cover_decode(bmp, sizeof(bmp), &img) == 0);
 }
 
 int main(void)

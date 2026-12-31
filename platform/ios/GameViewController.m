@@ -7,6 +7,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include "ogs2_engine.h"
 #include "ogs_launcher.h"
+#include "ogs_gswin5.h"
 
 /* iOS 壳：手动内存管理，不用 ARC/AutoLayout/Swift。
    资源根（低->高优先）：bundle game/、Documents 根平铺 pak、
@@ -20,7 +21,14 @@
    零游戏显示启动列表 + 中文原因 + 重新扫描。
    声音：AudioQueue 拉核心混音器 PCM。
    存档：单游戏/平铺 Documents/saves/data%02d.sav（原版名，旧
-   slotN.sav 迁移读取）；多游戏各进 saves/<save_dir>/ 隔离。 */
+   slotN.sav 迁移读取）；多游戏各进 saves/<save_dir>/ 隔离。
+   GsWin5：真接 core/gswin5 后端（99 opcode 事件接线）——资源根
+   本层 DataPack5 全收，含入口脚本（ini entry，缺省 SysEntry，
+   原版 FUN_00419082）最高优先者作脚本包、其余作资源包，
+   update/tap/cancel/wheel/hover/音频/帧缓冲全走后端；存档为
+   进程内快照（脚本 SAVE_SLOT + 折叠快存/快读），原版
+   data%03d.sav 段互转未实现，不落盘、不冒充。_engine 在
+   GsWin5 时只作壳层设置（缩放/编码/音量）载体，不推进。 */
 
 #define OGS2_IOS_AUDIO_BUFFERS 3
 #define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
@@ -28,6 +36,9 @@
 
 @interface GameViewController () {
     ogs2_engine *_engine;
+    ogs_backend *_backend5;  /* GsWin5 后端（NULL=GsWin2 模式） */
+    BOOL _gswin5Active;
+    int _gswin5Scale;        /* GsWin5 无 System.sav，缩放跨启动保留 */
     ogs2_atlas _atlas;
     NSMutableArray *_pakData;   /* 持有 pak 字节，引擎只借指针 */
     NSString *_docsDir;
@@ -106,20 +117,28 @@
 - (NSString *)chineseEngineStatus;
 - (NSString *)zeroGameReason;
 - (void)rescanGames;
+- (int)launchGsWin5:(const ogs_launcher_entry *)entry;
+- (void)teardownBackend5;
+- (void)renderAudio:(int16_t *)out frames:(size_t)frames;
+- (void)hideMenuPanel;
+- (void)clearCtrl;
+- (void)returnToLauncher;
+- (void)launchFailed:(const ogs_launcher_entry *)entry
+              reason:(NSString *)reason;
+- (BOOL)gamePoint:(CGPoint)p x:(int *)x y:(int *)y;
+- (void)saveSystem;
+- (void)toggleMenu;
 @end
 
 /* AudioQueue 回调（队列内部线程）：拉混音器 PCM 填满后重新入队。
-   user 是引擎指针；stopAudio 在引擎释放前先销毁队列，不会悬空。 */
+   user 是 VC，按当前模式分发 GsWin2/GsWin5 混音器；模式切换与
+   引擎释放前 stopAudio 先销毁队列，回调不会读到半切换状态。 */
 static void audio_queue_cb(void *user, AudioQueueRef queue,
                            AudioQueueBufferRef buffer)
 {
-    ogs2_engine *engine = (ogs2_engine *)user;
     size_t frames = buffer->mAudioDataBytesCapacity / (2 * sizeof(int16_t));
-    if (engine && ogs2_engine_audio(engine))
-        ogs2_audio_render(ogs2_engine_audio(engine),
-                          (int16_t *)buffer->mAudioData, frames);
-    else
-        memset(buffer->mAudioData, 0, buffer->mAudioDataBytesCapacity);
+    [(GameViewController *)user renderAudio:(int16_t *)buffer->mAudioData
+                                     frames:frames];
     buffer->mAudioDataByteSize = buffer->mAudioDataBytesCapacity;
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
@@ -324,6 +343,12 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
         data = [NSData dataWithContentsOfMappedFile:path];
         if (!data || [data length] < 0x1C)
             continue;
+        if (memcmp([data bytes], "DataPack5", 9) == 0) {
+            [self diagLog:[NSString stringWithFormat:
+                @"pak %@ 是 DataPack5（GsWin5），GsWin2 启动忽略"
+                @"（混合引擎目录？）", path]];
+            continue;
+        }
         if (memcmp([data bytes], "GswSys PACK 2.0", 15) != 0 &&
             memcmp([data bytes], "OGS2 PACK 1.0", 13) != 0)
             continue; /* 只认 PAK，散文件/存档跳过 */
@@ -421,10 +446,11 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     fmt.mChannelsPerFrame = 2;
     fmt.mBitsPerChannel = 16;
     /* runloop 传 NULL：回调在 AudioQueue 内部线程，不依赖主 runloop */
-    err = AudioQueueNewOutput(&fmt, audio_queue_cb, _engine,
+    err = AudioQueueNewOutput(&fmt, audio_queue_cb, self,
                               NULL, NULL, 0, &queue);
     if (err != noErr || !queue) {
-        NSLog(@"AudioQueueNewOutput failed: %d", (int)err);
+        [self diagLog:[NSString stringWithFormat:
+            @"AudioQueueNewOutput 失败 err=%d", (int)err]];
         return;
     }
     for (i = 0; i < OGS2_IOS_AUDIO_BUFFERS; i++) {
@@ -433,12 +459,13 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
             queue, (UInt32)(OGS2_IOS_AUDIO_FRAMES * 2 * sizeof(int16_t)), &buffer);
         if (err != noErr || !buffer)
             break;
-        audio_queue_cb(_engine, queue, buffer); /* 预填并入队 */
+        audio_queue_cb(self, queue, buffer); /* 预填并入队 */
     }
     if (err == noErr)
         err = AudioQueueStart(queue, NULL);
     if (err != noErr) {
-        NSLog(@"AudioQueue start failed: %d", (int)err);
+        [self diagLog:[NSString stringWithFormat:
+            @"AudioQueue 启动失败 err=%d", (int)err]];
         AudioQueueDispose(queue, true);
         return;
     }
@@ -509,6 +536,8 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 - (int)saveWriteForSlot:(int)slot data:(const uint8_t *)data
                    size:(size_t)size
 {
+    if (slot < 0 || slot >= 200 || !data)
+        return 0;
     [[NSFileManager defaultManager] createDirectoryAtPath:[self saveDirPath]
                               withIntermediateDirectories:YES
                                                attributes:nil error:NULL];
@@ -549,9 +578,9 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
 
 - (void)flashMessage:(NSString *)message
 {
+    /* 不释放 _loadData：save_load/msrf 回调借出的指针可能仍被
+       核心持有，释放时机只在下次回调覆盖与 dealloc。 */
     [_flashMessage release];
-    [_loadData release];
-    _loadData = nil;
     _flashMessage = [message retain];
     _flashUntil = CACurrentMediaTime() + 2.5;
 }
@@ -637,8 +666,11 @@ static int ios_fs_head(void *user, const char *rel, uint8_t *buf,
 - (void)scanDocsRootLegacy
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *files = [fm contentsOfDirectoryAtPath:_docsDir error:NULL];
+    NSArray *files = [[fm contentsOfDirectoryAtPath:_docsDir error:NULL]
+        sortedArrayUsingSelector:@selector(compare:)];
     NSString *file;
+    const ogs_backend_ops *found = NULL;
+    int mixed = 0;
     for (file in files) {
         NSString *path = [_docsDir stringByAppendingPathComponent:file];
         BOOL isDir = NO;
@@ -657,9 +689,19 @@ static int ios_fs_head(void *user, const char *rel, uint8_t *buf,
             memcmp([head bytes], "OGS2 PACK 1.0", 13) == 0)
             ops = &ogs_gswin2_ops;
         if (ops) {
-            ogs_launcher_add_legacy(_games, [_docsDir UTF8String],
-                                    ops->version, NULL);
-            return;
+            if (!found)
+                found = ops; /* 文件名序首个，确定性 */
+            else if (ops->version != found->version)
+                mixed = 1;
+        }
+    }
+    if (found) {
+        int idx = ogs_launcher_add_legacy(_games, [_docsDir UTF8String],
+                                          found->version, NULL);
+        if (mixed && idx >= 0) {
+            _games->entries[idx].mixed_engine = 1;
+            [self diagLog:@"Documents 根平铺混有两种引擎包，"
+                          @"按文件名序首个引擎启动，另一引擎包忽略"];
         }
     }
 }
@@ -687,8 +729,9 @@ static int ios_fs_head(void *user, const char *rel, uint8_t *buf,
             [roots appendFormat:@"%@%s", r ? @" | " : @"", e->roots[r]];
         [self diagLog:[NSString stringWithFormat:
             @"game[%d] id=%s name=%s engine=%d legacy=%d hidden=%d "
-            @"entry=%s save_dir=%s roots=[%@]",
+            @"mixed=%d entry=%s save_dir=%s roots=[%@]",
             i, e->id, e->name, (int)e->engine, e->legacy, e->hidden,
+            e->mixed_engine,
             e->entry_script[0] ? e->entry_script : "(默认)",
             e->save_dir[0] ? e->save_dir : "(平铺)", roots]];
     }
@@ -701,15 +744,206 @@ static int ios_launch_gswin2(void *user, const ogs_launcher_entry *entry)
 
 static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
-    GameViewController *vc = (GameViewController *)user;
-    /* GsWin5 后端未实现：提示并留在列表，实现后在此加载资源。 */
-    [vc setLauncherStatus:[NSString stringWithFormat:
-        @"%@ 启动失败：GsWin5 引擎尚未实现，无法启动",
-        [NSString stringWithUTF8String:entry->name]]];
-    [vc diagLog:[NSString stringWithFormat:
-        @"启动失败 id=%s name=%s 原因=GsWin5 引擎尚未实现",
-        entry->id, entry->name]];
-    return 0;
+    return [(GameViewController *)user launchGsWin5:entry];
+}
+
+/* GsWin5 存读回调：后端进程内快照已完成，这里只记诊断。
+   原版 data%03d.sav 段与 VM 状态互转未实现，不写假档。 */
+static int gswin5_save_cb(void *user, int slot, int is_load)
+{
+    [(GameViewController *)user diagLog:[NSString stringWithFormat:
+        @"GsWin5 %s槽 %d（进程内快照，未落盘；原版段互转未实现）",
+        is_load ? "读" : "存", slot]];
+    return 1;
+}
+
+- (void)clearCtrl
+{
+    if (_ctrlHeld) {
+        _ctrlHeld = NO;
+        if (_engine)
+            ogs2_engine_set_ctrl_skip(_engine, 0);
+    }
+}
+
+- (void)hideMenuPanel
+{
+    [self clearCtrl]; /* 面板藏起时按住快进必须松开，防粘连 */
+    [_menuPanel setHidden:YES];
+}
+
+- (void)teardownBackend5
+{
+    if (_backend5) {
+        ogs_backend_free(_backend5);
+        _backend5 = NULL;
+    }
+    _gswin5Active = NO;
+}
+
+/* 启动失败统一回列表：列表可见、菜单钮/面板藏、Ctrl 松开。
+   单游戏直启时列表 UI 可能还没建（_launcherView=nil），
+   viewDidLoad 随后按 _launcherActive 建。 */
+- (void)launchFailed:(const ogs_launcher_entry *)entry
+              reason:(NSString *)reason
+{
+    _started = NO;
+    _launcherActive = YES;
+    [_launcherView setHidden:NO];
+    [_menuBtn setHidden:YES];
+    [self hideMenuPanel];
+    [self setLauncherStatus:[NSString stringWithFormat:
+        @"%@ 启动失败：%@。补齐/修正文件后点「重新扫描」，"
+        @"详情见 Documents/opengswin.log",
+        [NSString stringWithUTF8String:entry->name], reason]];
+    [self diagLog:[NSString stringWithFormat:
+        @"启动失败 id=%s name=%s 原因=%@", entry->id, entry->name,
+        reason]];
+}
+
+/* GsWin5 启动：资源根低->高、本层（depth 0 防串包）收全部
+   DataPack5 + font.atlas，核心 attach_paks 选脚本包。失败
+   回列表并说明，不冒充可玩。 */
+- (int)launchGsWin5:(const ogs_launcher_entry *)entry
+{
+    int i;
+    NSMutableArray *roots = [NSMutableArray array];
+    NSMutableArray *pakDatas = [NSMutableArray array];
+    NSMutableArray *pakPaths = [NSMutableArray array];
+    const char *entryScript = entry->entry_script[0]
+        ? entry->entry_script : "SysEntry";
+    if (_started && !_gswin5Active)
+        [self saveSystem]; /* 上一 GsWin2 游戏先落盘再拆 */
+    [self stopAudio];
+    [self teardownBackend5];
+    ogs2_engine_free(_engine);
+    _engine = ogs2_engine_new(); /* 只作壳层设置载体 */
+    [_pakData removeAllObjects];
+    [_looseData removeAllObjects];
+    ogs2_atlas_free(&_atlas);
+    memset(&_atlas, 0, sizeof(_atlas));
+    [_saveSubdir release];
+    _saveSubdir = entry->save_dir[0]
+        ? [[NSString stringWithUTF8String:entry->save_dir] retain] : nil;
+    _lastImageFailCount = 0;
+    _started = NO;
+    for (i = 0; i < entry->root_count; i++)
+        [roots addObject:[NSString stringWithUTF8String:entry->roots[i]]];
+    [_entryRoots release];
+    _entryRoots = [roots retain];
+    [self diagLog:[NSString stringWithFormat:
+        @"启动游戏 id=%s name=%s engine=GsWin5 entry=%s encoding=%s "
+        @"save_dir=%s build=%@",
+        entry->id, entry->name, entryScript,
+        entry->has_encoding ? "ini 指定" : "默认 CP936",
+        entry->save_dir[0] ? entry->save_dir : "(平铺)",
+        [self buildHash]]];
+    for (i = 0; i < entry->root_count; i++) {
+        NSString *dir = [roots objectAtIndex:(NSUInteger)i];
+        NSArray *files = [[[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:dir error:NULL]
+            sortedArrayUsingSelector:@selector(compare:)];
+        NSString *file;
+        [self diagLog:[NSString stringWithFormat:
+            @"root[%d]（低->高优先）=%@", i, dir]];
+        for (file in files) {
+            NSString *path = [dir stringByAppendingPathComponent:file];
+            BOOL isDir = NO;
+            NSData *data;
+            if (![[NSFileManager defaultManager]
+                    fileExistsAtPath:path isDirectory:&isDir] || isDir)
+                continue; /* depth 0：子文件夹是别的游戏，不串包 */
+            if ([[file lowercaseString] isEqualToString:@"font.atlas"]) {
+                data = [NSData dataWithContentsOfFile:path];
+                if (data) {
+                    ogs2_atlas tmp;
+                    memset(&tmp, 0, sizeof(tmp));
+                    if (ogs2_atlas_load([data bytes], [data length],
+                                        &tmp) == OGS2_OK) {
+                        ogs2_atlas_free(&_atlas);
+                        _atlas = tmp;
+                        [self diagLog:[NSString stringWithFormat:
+                            @"font.atlas %@ OK", path]];
+                    }
+                }
+                continue;
+            }
+            data = [NSData dataWithContentsOfMappedFile:path];
+            if (!data || [data length] < 0x48)
+                continue;
+            if (memcmp([data bytes], "DataPack5", 9) == 0) {
+                [pakDatas addObject:data];
+                [pakPaths addObject:path];
+                [self diagLog:[NSString stringWithFormat:
+                    @"DataPack5 %@ size=%lu", path,
+                    (unsigned long)[data length]]];
+            } else if (memcmp([data bytes], "GswSys PACK 2.0", 15) == 0 ||
+                       memcmp([data bytes], "OGS2 PACK 1.0", 13) == 0) {
+                [self diagLog:[NSString stringWithFormat:
+                    @"pak %@ 是 GsWin2 包，GsWin5 启动忽略"
+                    @"（混合引擎目录？）", path]];
+            }
+        }
+    }
+    _backend5 = ogs_backend_new(&ogs_gswin5_ops);
+    if (!_backend5) {
+        [self launchFailed:entry reason:@"GsWin5 后端创建失败"];
+        [self startAudio];
+        return 0;
+    }
+    {
+        int n = (int)[pakDatas count], scriptIdx = -1;
+        const uint8_t **datas = (const uint8_t **)malloc(
+            sizeof(*datas) * (size_t)(n > 0 ? n : 1));
+        size_t *sizes = (size_t *)malloc(
+            sizeof(*sizes) * (size_t)(n > 0 ? n : 1));
+        ogs2_err err;
+        for (i = 0; i < n; i++) {
+            datas[i] = [[pakDatas objectAtIndex:(NSUInteger)i] bytes];
+            sizes[i] = [[pakDatas objectAtIndex:(NSUInteger)i] length];
+        }
+        err = ogs5_backend_attach_paks(_backend5->impl, datas, sizes, n,
+                                       entryScript, &scriptIdx);
+        free(datas);
+        free(sizes);
+        if (err != OGS2_OK) {
+            [self teardownBackend5];
+            [self launchFailed:entry reason:[NSString stringWithFormat:
+                @"未找到含入口脚本 %s 的 DataPack5 脚本包"
+                @"（共 %d 个 DataPack5，游戏数据不完整或入口名不对）",
+                entryScript, n]];
+            [self startAudio];
+            return 0;
+        }
+        [self diagLog:[NSString stringWithFormat:
+            @"GsWin5 脚本包=%@ 入口=%s 资源包=%d 个",
+            [pakPaths objectAtIndex:(NSUInteger)scriptIdx],
+            entryScript, n - 1]];
+    }
+    [_pakData addObjectsFromArray:pakDatas]; /* 后端借指针，持有 */
+    _gswin5Active = YES;
+    _started = YES;
+    if (_atlas.data)
+        ogs5_backend_set_atlas(_backend5->impl, &_atlas);
+    ogs2_engine_settings(_engine)->encoding = entry->has_encoding
+        ? entry->encoding : OGS2_ENCODING_CP936;
+    ogs2_engine_settings(_engine)->scale =
+        (ogs2_scale_mode)_gswin5Scale;
+    ogs5_backend_set_encoding(_backend5->impl,
+        (int)ogs2_engine_settings(_engine)->encoding);
+    ogs5_backend_set_volume(_backend5->impl,
+        ogs2_engine_settings(_engine)->volume);
+    ogs5_backend_set_save_cb(_backend5->impl, gswin5_save_cb, self);
+    _lastGen = 0;
+    _launcherActive = NO;
+    [_launcherView setHidden:YES];
+    [_menuBtn setHidden:NO];
+    [self hideMenuPanel];
+    [_launcherReason release];
+    _launcherReason = nil;
+    [self diagLog:@"GsWin5 启动成功（存档为进程内快照，未落盘）"];
+    [self startAudio];
+    return 1;
 }
 
 /* GsWin2 启动：重建引擎，按资源根低->高优先加载 pak（旧合并顺序）。 */
@@ -717,7 +951,10 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     int i;
     NSMutableArray *roots = [NSMutableArray array];
+    if (_started && !_gswin5Active)
+        [self saveSystem]; /* 上一游戏先落盘再拆 */
     [self stopAudio]; /* 引擎指针换新前先销毁队列，回调不悬空 */
+    [self teardownBackend5];
     ogs2_engine_free(_engine);
     _engine = ogs2_engine_new();
     [_pakData removeAllObjects];
@@ -788,6 +1025,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         _launcherActive = NO;
         [_launcherView setHidden:YES];
         [_menuBtn setHidden:NO];
+        [self hideMenuPanel];
         [_launcherReason release];
         _launcherReason = nil;
         [self diagLog:[NSString stringWithFormat:
@@ -795,14 +1033,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
             entry->id, ogs2_engine_script_name(_engine),
             ogs2_engine_status(_engine)]];
     } else {
-        [self setLauncherStatus:[NSString stringWithFormat:
-            @"%@ 启动失败：%@。补齐/修正文件后点「重新扫描」，"
-            @"详情见 Documents/opengswin.log",
-            [NSString stringWithUTF8String:entry->name],
-            [self chineseEngineStatus]]];
-        [self diagLog:[NSString stringWithFormat:
-            @"启动失败 id=%s status=%s", entry->id,
-            ogs2_engine_status(_engine)]];
+        [self launchFailed:entry reason:[self chineseEngineStatus]];
     }
     [self startAudio];
     return _started ? 1 : 0;
@@ -845,6 +1076,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     int visible, i;
     [self diagLog:@"重新扫描游戏"];
+    [self hideMenuPanel];
     [self scanGames];
     if (_launcherView) {
         [_launcherView removeFromSuperview];
@@ -882,6 +1114,28 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     }
     [self diagLog:[NSString stringWithFormat:
         @"重新扫描结果 visible=%d started=%d", visible, (int)_started]];
+}
+
+/* 折叠菜单「返回游戏列表」：当前游戏退出（GsWin2 先落
+   System.sav，GsWin5 快照随进程内状态保留到下次启动拆毁），
+   显示列表不自动重启动（单游戏也停在列表，可重新扫描/点选）。 */
+- (void)returnToLauncher
+{
+    if (_started && !_gswin5Active)
+        [self saveSystem];
+    [self stopAudio];
+    [self hideMenuPanel];
+    _started = NO;
+    _launcherActive = YES;
+    [_menuBtn setHidden:YES];
+    if (!_launcherView)
+        [self buildLauncherUI];
+    [_launcherView setHidden:NO];
+    [[self view] bringSubviewToFront:_launcherView];
+    [self setLauncherStatus:[NSString stringWithFormat:
+        @"已返回游戏列表（当前游戏已退出）：发现 %d 个游戏，请点选启动",
+        ogs_launcher_visible_count(_games)]];
+    [self diagLog:@"返回游戏列表"];
 }
 
 /* 原生列表：封面图（UIImage 可解 png/jpg/bmp）+ 游戏名 + 引擎/简介，
@@ -1026,6 +1280,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     _saveSlotButtons = [[NSMutableArray alloc] init];
     _loadSlotButtons = [[NSMutableArray alloc] init];
     _rgba = (uint32_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 4);
+    _gswin5Scale = OGS2_SCALE_FIT;
     _engine = ogs2_engine_new();
 
     docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
@@ -1151,7 +1406,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
        启动都是首运行（logo 后重走 OP、永远进不了主菜单；
        logo 本身每冷启动都播，读入清 G[70..79]）。 */
     [[NSNotificationCenter defaultCenter]
-        addObserver:self selector:@selector(saveSystem)
+        addObserver:self selector:@selector(willResignActive)
                name:UIApplicationWillResignActiveNotification object:nil];
     [[NSNotificationCenter defaultCenter]
         addObserver:self selector:@selector(saveSystem)
@@ -1165,6 +1420,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     [[NSNotificationCenter defaultCenter]
         addObserver:self selector:@selector(restartAudio)
                name:UIApplicationDidBecomeActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(audioRouteChanged:)
+               name:AVAudioSessionRouteChangeNotification object:nil];
     [[_imageView layer] setMagnificationFilter:kCAFilterNearest];
     _link = [CADisplayLink displayLinkWithTarget:self
                                         selector:@selector(frame:)];
@@ -1175,6 +1433,15 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     [self startAudio];
 }
 
+- (void)renderAudio:(int16_t *)out frames:(size_t)frames
+{
+    if (_gswin5Active && _backend5)
+        ogs5_backend_audio_render(_backend5->impl, out, frames);
+    else if (_engine && ogs2_engine_audio(_engine))
+        ogs2_audio_render(ogs2_engine_audio(_engine), out, frames);
+    else
+        memset(out, 0, frames * 2 * sizeof(int16_t));
+}
 - (void)restartAudio
 {
     [[AVAudioSession sharedInstance] setActive:YES error:NULL];
@@ -1186,11 +1453,30 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     NSNumber *type = [[note userInfo]
         objectForKey:AVAudioSessionInterruptionTypeKey];
     if ([type unsignedIntegerValue] ==
-        AVAudioSessionInterruptionTypeEnded) {
-        [[AVAudioSession sharedInstance] setActive:YES error:NULL];
-        [self stopAudio];
-        [self startAudio];
+        AVAudioSessionInterruptionTypeBegan) {
+        [self stopAudio]; /* 中断期停队列，防恢复后队列僵死无声 */
+        [self diagLog:@"音频中断开始，停 AudioQueue"];
+    } else if ([type unsignedIntegerValue] ==
+               AVAudioSessionInterruptionTypeEnded) {
+        [self diagLog:@"音频中断结束，重建 AudioQueue"];
+        [self restartAudio];
     }
+}
+- (void)audioRouteChanged:(NSNotification *)note
+{
+    NSNumber *reason = [[note userInfo]
+        objectForKey:AVAudioSessionRouteChangeReasonKey];
+    /* 拔耳机等旧设备消失：重建队列切到新路由（扬声器） */
+    if ([reason unsignedIntegerValue] ==
+        AVAudioSessionRouteChangeReasonOldDeviceUnavailable)
+        [self restartAudio];
+}
+- (void)willResignActive
+{
+    [self clearCtrl]; /* 按住快进不粘连到回前台 */
+    _longPressed = NO;
+    _maxTouches = 0;
+    [self saveSystem];
 }
 - (void)viewWillAppear:(BOOL)animated
 {
@@ -1246,8 +1532,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)saveSystem
 {
     size_t size = 0;
-    if (!_engine || !_docsDir || !_started)
-        return; /* 启动失败/无数据不写默认 System.sav */
+    if (!_engine || !_docsDir || !_started || _gswin5Active)
+        return; /* 启动失败不写默认档；GsWin5 无 System.sav 概念，
+                   不把 GsWin2 格式写进外传存档目录 */
     ogs2_engine_msrf_flush(_engine); /* 已读分表同步落盘 */
     if (ogs2_engine_system_save(_engine, NULL, 0, &size) != OGS2_OK)
         return;
@@ -1384,8 +1671,13 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 
 - (void)presentFrame
 {
-    const ogs2_fb *fb = ogs2_engine_frame(_engine);
-    uint32_t gen = ogs2_engine_frame_gen(_engine);
+    /* 绘制与命中同一 gameRect（见 gamePoint:）；帧源按模式选 */
+    const ogs2_fb *fb = (_gswin5Active && _backend5)
+        ? _backend5->ops->frame(_backend5->impl)
+        : ogs2_engine_frame(_engine);
+    uint32_t gen = (_gswin5Active && _backend5)
+        ? _backend5->ops->frame_gen(_backend5->impl)
+        : ogs2_engine_frame_gen(_engine);
     CGSize bounds = [[self view] bounds].size;
     if (_flashMessage && CACurrentMediaTime() >= _flashUntil) {
         [_flashMessage release]; _flashMessage = nil;
@@ -1428,6 +1720,45 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     CGImageRelease(img);
     CGContextRelease(ctx);
     CGColorSpaceRelease(cs);
+
+    if (_gswin5Active && _backend5) {
+        ogs5_backend_state st;
+        UILabel *l;
+        ogs5_backend_get_state(_backend5->impl, &st);
+        [_msg2Label setHidden:YES];
+        [_nameLabel setHidden:YES];
+        [_descLabel setHidden:YES];
+        for (l in _choiceLabels) [l setHidden:YES];
+        for (l in _backlogLabels) [l setHidden:YES];
+        /* 无字形图集时后端正文是占位方块：原生叠 MSG 原文
+           （全文显示，不跟逐字进度）；有图集后端已画字不双写 */
+        if (!_atlas.data && st.wait_kind == OGS5_WAIT_MSG &&
+            st.msg_text[0]) {
+            NSString *full = [self cleanText:
+                [self decodeText:(const uint8_t *)st.msg_text
+                          length:strlen(st.msg_text)]];
+            [self setLabel:_msgLabel text:[self wrapText:full]
+                  fontSize:20 * scale lineHeight:26 * scale];
+            [_msgLabel setTextColor:[UIColor whiteColor]];
+            [_msgLabel setFrame:CGRectMake(gr.origin.x + 52 * scale,
+                                           gr.origin.y + 448 * scale,
+                                           696 * scale, 130 * scale)];
+            [_msgLabel setHidden:NO];
+        } else {
+            [_msgLabel setHidden:YES];
+        }
+        [_statusLabel setFrame:CGRectInset(gr, 40, gr.size.height / 3)];
+        if (_flashMessage && CACurrentMediaTime() < _flashUntil) {
+            [_statusLabel setText:_flashMessage];
+            [_statusLabel setHidden:NO];
+        } else if (st.done || !_started) {
+            [_statusLabel setText:@"游戏已结束（菜单可返回游戏列表）"];
+            [_statusLabel setHidden:NO];
+        } else {
+            [_statusLabel setHidden:YES];
+        }
+        return;
+    }
 
     /* 原生文字叠加（核心占位字形之上的可读层） */
     if (ogs2_engine_msg_visible(_engine) && !_atlas.data) { /* 有图集核心已画字，UILabel 不双写 */
@@ -1654,9 +1985,18 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         }
         return;
     }
-    if (!_menuPanel || [_menuPanel isHidden] || _ctrlHeld)
-        ogs2_engine_update(_engine, dt); /* 菜单暂停；按住快进时照常推进 */
-    { /* 图片失败名进诊断日志（核心已有 getter，计数变化才写） */
+    if (_ctrlHeld && (!_menuPanel || [_menuPanel isHidden]))
+        [self clearCtrl]; /* 不变式：面板藏起按住快进必松开 */
+    if (!_menuPanel || [_menuPanel isHidden] || _ctrlHeld) {
+        /* 菜单暂停；按住快进时照常推进（GsWin5 无快进，面板开即停） */
+        if (_gswin5Active && _backend5) {
+            if (!_menuPanel || [_menuPanel isHidden])
+                _backend5->ops->update(_backend5->impl, dt);
+        } else {
+            ogs2_engine_update(_engine, dt);
+        }
+    }
+    if (!_gswin5Active) { /* 图片失败名进诊断日志（计数变化才写） */
         uint32_t failCount = ogs2_engine_image_fail_count(_engine);
         if (failCount != _lastImageFailCount) {
             _lastImageFailCount = failCount;
@@ -1672,91 +2012,128 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     [self presentFrame];
 }
 
+/* 触摸坐标单源：绘制（presentFrame 的 gameRect）与命中
+   （tap/cancel/wheel/hover/press）共用此换算。letterbox 黑边
+   与壳菜单按钮区不进引擎；边缘点钳到 799/599 不越界。 */
+- (BOOL)gamePoint:(CGPoint)p x:(int *)x y:(int *)y
+{
+    CGRect gr = [self gameRect];
+    CGFloat scale;
+    int gx, gy;
+    if (_launcherActive || CGRectContainsPoint([_menuBtn frame], p) ||
+        !CGRectContainsPoint(gr, p))
+        return NO;
+    scale = gr.size.width / OGS2_LOGICAL_W;
+    if (scale <= 0)
+        return NO;
+    gx = (int)((p.x - gr.origin.x) / scale);
+    gy = (int)((p.y - gr.origin.y) / scale);
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    if (gx >= OGS2_LOGICAL_W) gx = OGS2_LOGICAL_W - 1;
+    if (gy >= OGS2_LOGICAL_H) gy = OGS2_LOGICAL_H - 1;
+    *x = gx;
+    *y = gy;
+    return YES;
+}
+
+- (void)dispatchTapX:(int)x y:(int)y
+{
+    if (_gswin5Active && _backend5)
+        _backend5->ops->tap(_backend5->impl, x, y);
+    else
+        ogs2_engine_tap(_engine, x, y);
+}
+
 - (void)onTap:(UITapGestureRecognizer *)tap
 {
     CGPoint p = [tap locationInView:[self view]];
-    CGRect gr = [self gameRect];
-    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    int x, y;
     if (_menuPanel && ![_menuPanel isHidden]) {
         if (!CGRectContainsPoint([_menuPanel frame], p) &&
             !CGRectContainsPoint([_menuBtn frame], p))
-            [_menuPanel setHidden:YES]; /* 点面板外关菜单，不进引擎 */
+            [self hideMenuPanel]; /* 点面板外关菜单，不进引擎 */
         return;
     }
-    if (CGRectContainsPoint([_menuBtn frame], p))
-        return; /* 壳菜单按钮区（实际 frame，不写死排除区） */
-    if (!CGRectContainsPoint(gr, p))
-        return; /* letterbox 黑边不进引擎 */
-    ogs2_engine_tap(_engine,
-                    (int)((p.x - gr.origin.x) / scale),
-                    (int)((p.y - gr.origin.y) / scale));
+    if ([self gamePoint:p x:&x y:&y])
+        [self dispatchTapX:x y:y];
 }
 
 - (void)onCancel:(UIGestureRecognizer *)g
 {
+    CGPoint p;
+    int x, y;
     if (_launcherActive) return;
     if (_menuPanel && ![_menuPanel isHidden]) return;
     if ([g isKindOfClass:[UILongPressGestureRecognizer class]]) {
         if ([g state] != UIGestureRecognizerStateBegan) return;
+        if ([g numberOfTouches] != 1) return; /* 双指走 twoTap */
         _longPressed = YES; /* 松手不补点按 */
     }
-    CGPoint p = [g locationInView:[self view]];
-    CGRect gr = [self gameRect];
-    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (!CGRectContainsPoint(gr, p))
-        return;
-    ogs2_engine_cancel(_engine, (int)((p.x - gr.origin.x) / scale),
-                       (int)((p.y - gr.origin.y) / scale));
+    p = [g locationInView:[self view]];
+    if (![self gamePoint:p x:&x y:&y])
+        return; /* 菜单按钮/黑边长按不取消游戏 */
+    if (_gswin5Active && _backend5)
+        _backend5->ops->cancel(_backend5->impl, x, y);
+    else
+        ogs2_engine_cancel(_engine, x, y);
 }
-- (void)onSwipeUp:(UIGestureRecognizer *)g
+- (void)onSwipe:(int)dir
 {
+    int x, y;
     if (_menuPanel && ![_menuPanel isHidden]) return;
-    CGPoint p = g ? [g locationInView:[self view]] : _touchStart;
-    CGRect gr = [self gameRect];
-    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (!CGRectContainsPoint(gr, p)) return;
-    ogs2_engine_wheel(_engine, -1, (int)((p.x - gr.origin.x) / scale),
-                      (int)((p.y - gr.origin.y) / scale));
+    if (![self gamePoint:_touchStart x:&x y:&y]) return;
+    if (_gswin5Active && _backend5)
+        _backend5->ops->wheel(_backend5->impl, dir, x, y);
+    else
+        ogs2_engine_wheel(_engine, dir, x, y);
 }
-- (void)onSwipeDown:(UIGestureRecognizer *)g
-{
-    if (_menuPanel && ![_menuPanel isHidden]) return;
-    CGPoint p = g ? [g locationInView:[self view]] : _touchStart;
-    CGRect gr = [self gameRect];
-    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-    if (!CGRectContainsPoint(gr, p)) return;
-    ogs2_engine_wheel(_engine, 1, (int)((p.x - gr.origin.x) / scale),
-                      (int)((p.y - gr.origin.y) / scale));
-}
-/* 触摸按下/移动即 hover（菜单说明文/chip 悬停态），抬起由 tap 手势点选 */
+/* 触摸按下/移动即 hover（菜单说明文/chip 悬停态），抬起判定点选 */
 - (void)hoverAt:(CGPoint)p
 {
-    CGRect gr = [self gameRect];
-    CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+    int x, y;
     if ((_menuPanel && ![_menuPanel isHidden]) ||
-        !CGRectContainsPoint(gr, p) ||
-        CGRectContainsPoint([_menuBtn frame], p))
+        ![self gamePoint:p x:&x y:&y])
         return; /* 折叠面板打开时触摸不穿透引擎 hover/press */
-    ogs2_engine_hover(_engine, (int)((p.x - gr.origin.x) / scale),
-                      (int)((p.y - gr.origin.y) / scale));
+    if (_gswin5Active && _backend5)
+        _backend5->ops->hover(_backend5->impl, x, y);
+    else
+        ogs2_engine_hover(_engine, x, y);
+}
+/* 仍有手指按着（Began/Moved/Stationary）时不结算手势：
+   双指取消时先抬的一指若结算并清 _maxTouches，后抬的一指
+   会误补一次点按（手势互相撤销的根源）。 */
+- (BOOL)hasActiveTouches:(UIEvent *)event
+{
+    UITouch *t;
+    for (t in [event allTouches]) {
+        UITouchPhase ph = [t phase];
+        if (ph == UITouchPhaseBegan || ph == UITouchPhaseMoved ||
+            ph == UITouchPhaseStationary)
+            return YES;
+    }
+    return NO;
 }
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    int all = (int)[[event allTouches] count];
+    int x, y;
     if (_launcherActive) return;
+    if (all > _maxTouches)
+        _maxTouches = all;
+    if (all > (int)[touches count])
+        return; /* 后落的手指：不重置起点/长按标记，不跳 press */
     _touchStart = [[touches anyObject] locationInView:[self view]];
     _touchStartTime = CACurrentMediaTime();
     _longPressed = NO;
-    _maxTouches = (int)[[event allTouches] count];
     [self hoverAt:_touchStart];
-    { /* TITLE_B 滑杆拖动起点 */
-        CGRect gr = [self gameRect];
-        CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
-        if (!(_menuPanel && ![_menuPanel isHidden]) &&
-            CGRectContainsPoint(gr, _touchStart) &&
-            !CGRectContainsPoint([_menuBtn frame], _touchStart))
-            ogs2_engine_press(_engine,
-                (int)((_touchStart.x - gr.origin.x) / scale),
-                (int)((_touchStart.y - gr.origin.y) / scale));
+    if (!(_menuPanel && ![_menuPanel isHidden]) &&
+        [self gamePoint:_touchStart x:&x y:&y]) {
+        /* TITLE_B 滑杆拖动起点（GsWin5 press=hover） */
+        if (_gswin5Active && _backend5)
+            _backend5->ops->press(_backend5->impl, x, y);
+        else
+            ogs2_engine_press(_engine, x, y);
     }
     [super touchesBegan:touches withEvent:event];
 }
@@ -1765,33 +2142,34 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     if (_launcherActive) return;
     if ((int)[[event allTouches] count] > _maxTouches)
         _maxTouches = (int)[[event allTouches] count];
-    [self hoverAt:[[touches anyObject] locationInView:[self view]]];
+    if (_maxTouches < 2) /* 双指时不让 hover 在两指间乱跳 */
+        [self hoverAt:[[touches anyObject] locationInView:[self view]]];
     [super touchesMoved:touches withEvent:event];
 }
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    CGPoint p;
+    CGFloat dy;
     if (_launcherActive) return;
-    CGPoint p = [[touches anyObject] locationInView:[self view]];
-    CGFloat dy = p.y - _touchStart.y;
-    ogs2_engine_release(_engine); /* 抬手只结束拖动，保留 hover
-                                     （清 hover 会误触发 BOOK 淡出） */
+    if ([self hasActiveTouches:event])
+        return; /* 还有手指按着：等最后一指抬起再结算 */
+    p = [[touches anyObject] locationInView:[self view]];
+    dy = p.y - _touchStart.y;
+    if (!_gswin5Active)
+        ogs2_engine_release(_engine); /* 抬手只结束拖动，保留 hover
+                                         （清 hover 会误触发 BOOK 淡出） */
     if (!_longPressed && _maxTouches < 2 &&
         CACurrentMediaTime() - _touchStartTime < 0.45) {
-        if (dy < -40) [self onSwipeUp:nil];
-        else if (dy > 40) [self onSwipeDown:nil];
+        if (dy < -40) [self onSwipe:-1];
+        else if (dy > 40) [self onSwipe:1];
         else if (fabs(p.x - _touchStart.x) < 40) {
-            /* 复用 onTap 逻辑：构造假手势不可行，直接内联 */
-            CGRect gr = [self gameRect];
-            CGFloat scale = gr.size.width / OGS2_LOGICAL_W;
+            int x, y;
             if (_menuPanel && ![_menuPanel isHidden]) {
                 if (!CGRectContainsPoint([_menuPanel frame], p) &&
                     !CGRectContainsPoint([_menuBtn frame], p))
-                    [_menuPanel setHidden:YES];
-            } else if (!CGRectContainsPoint([_menuBtn frame], p) &&
-                       CGRectContainsPoint(gr, p)) {
-                ogs2_engine_tap(_engine,
-                    (int)((p.x - gr.origin.x) / scale),
-                    (int)((p.y - gr.origin.y) / scale));
+                    [self hideMenuPanel];
+            } else if ([self gamePoint:p x:&x y:&y]) {
+                [self dispatchTapX:x y:y];
             }
         }
     }
@@ -1800,7 +2178,10 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 }
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
 {
-    ogs2_engine_release(_engine);
+    if ([self hasActiveTouches:event])
+        return;
+    if (!_gswin5Active && _engine)
+        ogs2_engine_release(_engine);
     _longPressed = NO; _maxTouches = 0;
     [super touchesCancelled:touches withEvent:event];
 }
@@ -1808,6 +2189,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)onChoice:(UIButton *)btn
 {
     int x, y, w, h;
+    if (_gswin5Active) return;
     ogs2_engine_choice_rect(_engine, (uint32_t)[btn tag], &x, &y, &w, &h);
     ogs2_engine_tap(_engine, x + w / 2, y + h / 2);
 }
@@ -1851,22 +2233,24 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         [NSString stringWithFormat:@"音量: %d", s->volume],
         @"关闭", nil];
     NSUInteger i;
-    NSFileManager *fm = [NSFileManager defaultManager];
     for (i = 0; i < [titles count] && i < [_menuButtons count]; i++)
         [[_menuButtons objectAtIndex:i]
             setTitle:[titles objectAtIndex:i]
             forState:UIControlStateNormal];
     for (i = 0; i < [_saveSlotButtons count]; i++) {
-        BOOL exists = [fm fileExistsAtPath:[self savePathForSlot:(int)i]] ||
-                      [fm fileExistsAtPath:
-                              [self legacySavePathForSlot:(int)i]];
+        /* 存在判定与读档同源（含旧平铺迁移位置），不显示假空槽；
+           GsWin5 无落盘槽位，标题用 —，点按说明快照现状 */
+        BOOL exists = !_gswin5Active &&
+                      [self saveDataForSlot:(int)i] != nil;
         [[_saveSlotButtons objectAtIndex:i]
-            setTitle:[NSString stringWithFormat:@"存%lu",
-                          (unsigned long)(i + 1)]
+            setTitle:_gswin5Active ? @"—" :
+                [NSString stringWithFormat:@"存%lu",
+                    (unsigned long)(i + 1)]
             forState:UIControlStateNormal];
         [[_loadSlotButtons objectAtIndex:i]
-            setTitle:[NSString stringWithFormat:exists ? @"读%lu" : @"空%lu",
-                          (unsigned long)(i + 1)]
+            setTitle:_gswin5Active ? @"—" :
+                [NSString stringWithFormat:exists ? @"读%lu" : @"空%lu",
+                    (unsigned long)(i + 1)]
             forState:UIControlStateNormal];
     }
 }
@@ -1882,7 +2266,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 240, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 670)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 712)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
         { /* 折叠菜单顶部显示 build hash，真机核对装的是哪一版 */
@@ -1970,13 +2354,18 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"" y:624 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"返回游戏列表" y:624
+                        action:@selector(returnToLauncher)];
+        [_menuPanel addSubview:btn];
+        btn = [self menuButton:@"" y:666 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
     }
     /* 首次创建直接显示（新建 view 默认不隐藏，再 toggle 会误藏） */
     [_menuPanel setHidden:created ? NO : ![_menuPanel isHidden]];
+    if ([_menuPanel isHidden])
+        [self clearCtrl];
     [self refreshMenuTitles];
 }
 
@@ -2005,17 +2394,46 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     [self flashMessage:[NSString stringWithFormat:
         @"%@ 当前不可用（被游戏状态挡下）", name]];
+    if (_gswin5Active && _backend5) {
+        ogs5_backend_state st;
+        ogs5_backend_get_state(_backend5->impl, &st);
+        [self diagLog:[NSString stringWithFormat:
+            @"命令失败 %@ GsWin5 wait=%d events=%llu scene=%s",
+            name, st.wait_kind, (unsigned long long)st.events,
+            st.scene]];
+    } else {
+        [self diagLog:[NSString stringWithFormat:
+            @"命令失败 %@ script=%s status=%s", name,
+            ogs2_engine_script_name(_engine),
+            ogs2_engine_status(_engine)]];
+    }
+}
+
+/* GsWin5 未接项如实说明，不冒充成功、不推进游戏 */
+- (void)unavailable5:(NSString *)name
+{
+    [self flashMessage:[NSString stringWithFormat:
+        @"%@：GsWin5 尚未实现", name]];
     [self diagLog:[NSString stringWithFormat:
-        @"命令失败 %@ script=%s status=%s", name,
-        ogs2_engine_script_name(_engine), ogs2_engine_status(_engine)]];
+        @"命令未实现 %@（GsWin5）", name]];
 }
 
 - (void)runCommand:(int)cmd
 {
-    if (ogs2_engine_command(_engine, cmd))
-        [_menuPanel setHidden:YES];
+    int ok;
+    if (_gswin5Active && _backend5)
+        ok = _backend5->ops->command(_backend5->impl, cmd);
     else
+        ok = ogs2_engine_command(_engine, cmd);
+    if (ok) {
+        [self hideMenuPanel];
+        if (_gswin5Active && (cmd == 13 || cmd == 14))
+            [self flashMessage:cmd == 13
+                ? @"已快存（仅本次运行，未落盘）"
+                : @"已快读（进程内快照）"];
+    } else {
         [self commandFailed:[self commandName:cmd]];
+    }
 }
 - (void)cmdSave { [self runCommand:1]; }
 - (void)cmdLoad { [self runCommand:2]; }
@@ -2024,8 +2442,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)cmdExit { [self runCommand:11]; } /* SYSG500 退出确认，是后 done */
 - (void)cmdLogo
 {
+    if (_gswin5Active) { [self unavailable5:@"重播logo"]; return; }
     if (ogs2_engine_command(_engine, 7)) {
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
         [self saveSystem]; /* G70=0 落盘 */
         [self diagLog:@"重播logo：清 G70 回 TITLE"];
     } else {
@@ -2034,8 +2453,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 }
 - (void)cmdFirstRunReset
 {
+    if (_gswin5Active) { [self unavailable5:@"首运行重置"]; return; }
     if (ogs2_engine_command(_engine, 15)) {
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
         [self saveSystem]; /* G70/G100=0 落盘，杀进程也保持首运行 */
         [self flashMessage:@"已重置为首运行：logo 与 OP 将重演"];
         [self diagLog:@"首运行重置：清 G70+G100 回 TITLE"];
@@ -2050,29 +2470,40 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
 {
+    if (_gswin5Active) { [self unavailable5:@"自动"]; return; }
     if (ogs2_engine_toggle_auto(_engine))
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
     else
         [self commandFailed:@"自动"];
 }
 - (void)cmdSkip
 {
+    if (_gswin5Active) { [self unavailable5:@"快进"]; return; }
     if (ogs2_engine_toggle_skip(_engine))
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
     else
         [self commandFailed:@"快进"];
 }
-- (void)ctrlDown { _ctrlHeld = YES; ogs2_engine_set_ctrl_skip(_engine, 1); }
-- (void)ctrlUp { _ctrlHeld = NO; ogs2_engine_set_ctrl_skip(_engine, 0); }
+- (void)ctrlDown
+{
+    if (_gswin5Active) { [self unavailable5:@"按住快进"]; return; }
+    _ctrlHeld = YES;
+    ogs2_engine_set_ctrl_skip(_engine, 1);
+}
+- (void)ctrlUp { [self clearCtrl]; }
 - (void)menuEncoding
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
     s->encoding = (ogs2_text_encoding)((s->encoding + 1) % 3);
+    if (_gswin5Active && _backend5)
+        ogs5_backend_set_encoding(_backend5->impl, (int)s->encoding);
     [self refreshMenuTitles];
 }
 - (void)menuSpeed
 {
-    ogs2_settings *s = ogs2_engine_settings(_engine);
+    ogs2_settings *s;
+    if (_gswin5Active) { [self unavailable5:@"文字速度"]; return; }
+    s = ogs2_engine_settings(_engine);
     s->text_speed_level = (s->text_speed_level + 1) % 4; /* level 单源 */
     [self refreshMenuTitles];
 }
@@ -2081,6 +2512,8 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     ogs2_settings *s = ogs2_engine_settings(_engine);
     s->scale = s->scale == OGS2_SCALE_INTEGER ? OGS2_SCALE_FIT
                                               : OGS2_SCALE_INTEGER;
+    _gswin5Scale = (int)s->scale;
+    /* presentFrame 查 _lastScale，缩放切换下一帧即时重贴 */
     [self refreshMenuTitles];
 }
 - (void)menuVolume
@@ -2089,7 +2522,10 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     s->volume = (s->volume + 25) % 125;
     if (s->volume > 100)
         s->volume = 0;
-    ogs2_engine_apply_volume(_engine);
+    if (_gswin5Active && _backend5)
+        ogs5_backend_set_volume(_backend5->impl, s->volume);
+    else
+        ogs2_engine_apply_volume(_engine);
     [self refreshMenuTitles];
 }
 
@@ -2102,6 +2538,11 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     uint8_t *buf;
     NSData *data;
     NSString *dir, *path;
+    if (_gswin5Active) {
+        [self flashMessage:@"GsWin5 存档为进程内快照：用游戏内"
+                           @"存档画面或折叠菜单快存（未落盘）"];
+        return;
+    }
     if (ogs2_engine_save(_engine, NULL, 0, &need) != OGS2_OK || need == 0) {
         [self flashMessage:[NSString stringWithFormat:
                                 @"存档失败（槽位 %d）", slot + 1]];
@@ -2126,7 +2567,7 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     if ([data writeToFile:path atomically:YES]) {
         [self flashMessage:[NSString stringWithFormat:
                                 @"已存档到槽位 %d", slot + 1]];
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
     } else {
         [self flashMessage:[NSString stringWithFormat:
                                 @"存档写入失败（槽位 %d）", slot + 1]];
@@ -2137,7 +2578,13 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)onLoadSlot:(UIButton *)btn
 {
     int slot = (int)[btn tag];
-    NSData *data = [self saveDataForSlot:slot];
+    NSData *data;
+    if (_gswin5Active) {
+        [self flashMessage:@"GsWin5 读档为进程内快照：用游戏内"
+                           @"读档画面或折叠菜单快读（未落盘）"];
+        return;
+    }
+    data = [self saveDataForSlot:slot];
     if (!data || [data length] == 0) {
         [self flashMessage:[NSString stringWithFormat:
                                 @"槽位 %d 为空", slot + 1]];
@@ -2148,12 +2595,37 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
         ogs2_engine_apply_volume(_engine);
         [self flashMessage:[NSString stringWithFormat:
                                 @"已读取槽位 %d", slot + 1]];
-        [_menuPanel setHidden:YES];
+        [self hideMenuPanel];
     } else {
         [self flashMessage:[NSString stringWithFormat:
                                 @"读档失败（槽位 %d）", slot + 1]];
     }
     [self refreshMenuTitles];
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    if (_menuBtn) {
+        CGFloat x = 0, y = 0;
+        /* 刘海/圆角安全区（iOS 11+，旧系统退回 0,0） */
+        if ([[self view] respondsToSelector:@selector(safeAreaInsets)]) {
+            UIEdgeInsets insets = [[self view] safeAreaInsets];
+            x = insets.left;
+            y = insets.top;
+        }
+        [_menuBtn setFrame:CGRectMake(x, y, 64, 36)];
+    }
+    if (_menuPanel) {
+        CGFloat panelH = [[self view] bounds].size.height - 50;
+        if (panelH > 520) panelH = 520;
+        if (panelH < 200) panelH = 200;
+        [_menuPanel setFrame:CGRectMake(10, 40, 240, panelH)];
+    }
+    if (_launcherView && _launcherActive) {
+        [_launcherView setFrame:[[self view] bounds]];
+        [self layoutLauncherCards];
+    }
 }
 
 - (BOOL)shouldAutorotate
@@ -2172,8 +2644,10 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
 - (void)dealloc
 {
     [_link invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self saveSystem];
     [self stopAudio]; /* 先销毁队列再释放引擎，回调 user 不悬空 */
+    [self teardownBackend5];
     ogs2_engine_free(_engine);
     ogs2_atlas_free(&_atlas);
     free(_rgba);
@@ -2186,6 +2660,9 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     [_saveSlotButtons release];
     [_loadSlotButtons release];
     [_choiceButtons release];
+    [_choiceLabels release];
+    [_backlogLabels release];
+    [_loadData release];
     [_imageView release];
     [_msgLabel release];
     [_msg2Label release];

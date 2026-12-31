@@ -12,6 +12,18 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
    脚本包本身也自动作为资源查找的最后一档。 */
 ogs2_err ogs5_backend_add_pak(void *impl, const uint8_t *pak_data,
                               size_t pak_size);
+/* 壳层多包启动：datas/sizes 按低->高优先（资源根顺序，根内文件
+   名序）。含入口脚本的包里取最高优先者作脚本包，其余作资源包
+   按序追加（资源上限内保留高优先者）；无包含入口返回
+   OGS2_ERR_RANGE 且不启动。script_index 非 NULL 时回填脚本包
+   下标（失败为 -1）。data 由调用方持有。 */
+ogs2_err ogs5_backend_attach_paks(void *impl,
+                                  const uint8_t *const *datas,
+                                  const size_t *sizes, int count,
+                                  const char *entry_script,
+                                  int *script_index);
+/* 壳层主音量百分比 0..100（脚本 CFG 音量在其下叠加）。 */
+void ogs5_backend_set_volume(void *impl, int percent);
 /* 字形图集（调用方持有，可为 NULL=占位方块）与文本编码
    （ogs2_text_encoding；外传中文版为 CP936，由 ini/壳层指定）。 */
 void ogs5_backend_set_atlas(void *impl, const ogs2_atlas *atlas);

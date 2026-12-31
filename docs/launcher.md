@@ -87,10 +87,16 @@ UIImage 解码，png/jpg/bmp 均可。无封面画占位色块 + 名字。
 
 核心 `ogs_launcher_launch()` 按 `engine` 分发到壳层回调：
 GsWin2 走现有 `ogs2_engine` 全功能路径（重建引擎、加载该游戏全部
-资源根、应用 ini 编码、按 entry 启动）；GsWin5 后端未实现前壳层
-提示「GsWin5 引擎尚未实现」并留在列表，后端落地后在同一回调里
-加载 DataPack5 资源即可，ini/列表不用改。启动失败同样回列表并
-显示原因（单游戏则显示错误屏）。
+资源根、应用 ini 编码、按 entry 启动）。GsWin5 在 iOS 壳已真接
+core/gswin5 后端：资源根低→高、本层（depth 0 防串包）收全部
+DataPack5，含入口脚本（ini `entry`，缺省 `SysEntry`）最高优先者
+作脚本包、其余作资源包（`ogs5_backend_attach_paks`），
+update/tap/cancel/wheel/hover/音频/帧缓冲全走后端 99 opcode
+接线；编码缺省 CP936（ini 可改）。GsWin5 存档为进程内快照
+（脚本存读 + 折叠菜单快存/快读），原版 `data%03d.sav` 段互转
+未实现，不落盘。Linux 壳 GsWin5 仍是提示留在列表的 stub。
+启动失败回列表并显示中文原因 + 重新扫描；折叠菜单可返回列表
+（当前游戏退出，单游戏也停在列表不自动重启动）。
 
 ## 核心接口（core/include/ogs_launcher.h）
 
