@@ -236,3 +236,10 @@ A 等待光标：GPT 同意 (690,540) 右下坐标算术，AUTO/SKIP/
 选择时出现条件无法凭节选验证，待原版录像/汇编追踪。
 B 暗角公式自洽同意，终态保留/bypass 无法独立验证；
 确认框压暗+alpha 混合方向合理，mode 语义待参数级证据。
+
+## 6. 特效渐变过场（2027-01-01，gpt-6.1-sol max）
+清单：bypass保留/slot3矩形/SPRITE别名分离/活动特效层序/渐变采样首帧/
+ANIM累积alpha/dt逐帧。GPT结论：层序、首帧、不补步同意；指出
+hold6 sprite重复叠加、矩形外压暗消失、BG_FADE未同步slot3矩形、
+ANIM终帧清snap跳变、闪烁bg_*非slot0矩形、lag_skip终帧仍apply。
+逐条核实修复中。
