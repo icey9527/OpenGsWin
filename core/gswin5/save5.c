@@ -17,7 +17,6 @@
    真实 PC 档验证：8 个 data*.sav + SysFlag.dat 解密解压恰好
    消费全部载荷、输出恰为头内原始大小，重压逐字节一致。 */
 
-#define SAVE5_MAX_SEG 16u
 #define SAVE5_HDR_BASE 0x40u   /* magic32+count+0+key+raw+comp+保留 */
 #define SAVE5_META 0x1C0u      /* 段表后 0x40+0x80*3（标志/时间/标题） */
 #define SYSFLAG_HDR 0x40u
@@ -94,7 +93,8 @@ static ogs2_err compress_encrypt(const uint8_t *plain, size_t raw_len,
 ogs2_err ogs5_save_parse(const uint8_t *data, size_t size, ogs5_save *save)
 {
     uint32_t count, raw_len, comp_len, i;
-    size_t header_len, sum = 0;
+    size_t header_len;
+    uint64_t sum = 0;
     ogs2_err err;
 
     if (!data || !save)
@@ -105,7 +105,7 @@ ogs2_err ogs5_save_parse(const uint8_t *data, size_t size, ogs5_save *save)
     if (memcmp(data, "LILITH LocalData", 16) != 0)
         return OGS2_ERR_FORMAT;
     count = ogs2_rd32(data + 0x20);
-    if (count == 0 || count > SAVE5_MAX_SEG)
+    if (count == 0 || count > OGS5_SAVE_MAX_SEG)
         return OGS2_ERR_FORMAT;
     header_len = SAVE5_HDR_BASE + (size_t)count * 4 + SAVE5_META;
     if (size < header_len)
@@ -144,10 +144,16 @@ const uint8_t *ogs5_save_segment(const ogs5_save *save, uint32_t index,
 {
     size_t off = 0;
     uint32_t i;
-    if (!save || !save->plain || index >= save->seg_count)
+    if (!save || !save->plain || index >= save->seg_count ||
+        save->seg_count > OGS5_SAVE_MAX_SEG)
         return NULL;
-    for (i = 0; i < index; i++)
+    for (i = 0; i < index; i++) {
+        if (save->seg_sizes[i] > save->plain_len - off)
+            return NULL;
         off += save->seg_sizes[i];
+    }
+    if (save->seg_sizes[index] > save->plain_len - off)
+        return NULL;
     if (out_len)
         *out_len = save->seg_sizes[index];
     return save->plain + off;
@@ -158,20 +164,36 @@ ogs2_err ogs5_save_build(const ogs5_save *save, uint8_t key,
 {
     uint8_t *payload = NULL, *out;
     size_t payload_len = 0;
+    uint64_t sum = 0;
     ogs2_err err;
 
     if (!save || !save->header || !save->plain || !out_data || !out_size)
         return OGS2_ERR_INVAL;
+    if (!save->seg_count || save->seg_count > OGS5_SAVE_MAX_SEG ||
+        save->header_len != SAVE5_HDR_BASE + save->seg_count * 4 + SAVE5_META ||
+        memcmp(save->header, "LILITH LocalData", 16) != 0)
+        return OGS2_ERR_FORMAT;
+    for (uint32_t index = 0; index < save->seg_count; index++)
+        sum += save->seg_sizes[index];
+    if (sum != save->plain_len || sum > UINT32_MAX)
+        return OGS2_ERR_FORMAT;
     err = compress_encrypt(save->plain, save->plain_len, key,
                            &payload, &payload_len);
     if (err != OGS2_OK)
         return err;
+    if (payload_len > UINT32_MAX || payload_len > SIZE_MAX - save->header_len) {
+        free(payload);
+        return OGS2_ERR_RANGE;
+    }
     out = (uint8_t *)malloc(save->header_len + payload_len);
     if (!out) {
         free(payload);
         return OGS2_ERR_NOMEM;
     }
     memcpy(out, save->header, save->header_len);
+    wr32(out + 0x20, save->seg_count);
+    for (uint32_t index = 0; index < save->seg_count; index++)
+        wr32(out + SAVE5_HDR_BASE + index * 4, save->seg_sizes[index]);
     memset(out + 0x28, 0, 4);
     out[0x28] = key;
     wr32(out + 0x2C, (uint32_t)save->plain_len);
@@ -330,7 +352,7 @@ ogs2_err ogs5_msgflag_parse(const uint8_t *data, size_t size,
     if (count > cap)
         return OGS2_ERR_RANGE;
     off = 0x18;
-    if (size < off + (size_t)count * 36)
+    if (count > (size - off) / 36)
         return OGS2_ERR_TRUNCATED;
     bits_off = off + (size_t)count * 36;
     for (i = 0; i < count; i++) {
@@ -338,7 +360,7 @@ ogs2_err ogs5_msgflag_parse(const uint8_t *data, size_t size,
         memcpy(entries[i].name, rec, 32);
         entries[i].name[32] = 0;
         entries[i].bits_len = ogs2_rd32(rec + 32);
-        if (bits_off + entries[i].bits_len > size)
+        if (entries[i].bits_len > size - bits_off)
             return OGS2_ERR_TRUNCATED;
         entries[i].bits = data + bits_off;
         bits_off += entries[i].bits_len;
@@ -352,11 +374,15 @@ ogs2_err ogs5_msgflag_build(const ogs5_msgflag_entry *entries,
                             size_t *out_size)
 {
     uint32_t i;
-    size_t need = 0x18 + (size_t)count * 36, off;
+    size_t need, off;
+    uint64_t total = 0x18 + (uint64_t)count * 36;
     if (!out_size || (count && !entries))
         return OGS2_ERR_INVAL;
     for (i = 0; i < count; i++)
-        need += entries[i].bits_len;
+        total += entries[i].bits_len;
+    if (total > SIZE_MAX)
+        return OGS2_ERR_RANGE;
+    need = (size_t)total;
     *out_size = need;
     if (!out || cap < need)
         return OGS2_ERR_RANGE;
@@ -366,9 +392,9 @@ ogs2_err ogs5_msgflag_build(const ogs5_msgflag_entry *entries,
     off = 0x18 + (size_t)count * 36;
     for (i = 0; i < count; i++) {
         uint8_t *rec = out + 0x18 + (size_t)i * 36;
-        size_t nl = strlen(entries[i].name);
-        if (nl > 32)
-            nl = 32;
+        size_t nl = 0;
+        while (nl < 32 && entries[i].name[nl])
+            nl++;
         memcpy(rec, entries[i].name, nl);
         wr32(rec + 32, entries[i].bits_len);
         if (entries[i].bits_len) {

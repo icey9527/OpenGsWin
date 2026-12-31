@@ -56,12 +56,13 @@ typedef struct voice {
 struct ogs2_audio {
     float mix[MIX_CHUNK * 2];
     voice bgm[OGS2_AUDIO_BGM_SLOTS];
-    voice se[OGS2_AUDIO_SE_SLOTS];
     voice voice_ch[OGS2_AUDIO_VOICE_SLOTS];
     int cfg_volume[3]; /* 原版 config 偏移（滑杆-256，默认 BGM-40/SE-20/语音0） */
     int master;
     uint32_t seq_counter;
     volatile int lock;
+    int se_slots;
+    voice se[];
 };
 
 /* 渲染在平台音频线程、play/stop 在主线程，简单自旋锁护住状态。 */
@@ -86,14 +87,21 @@ static void voice_clear(voice *v)
 
 ogs2_audio *ogs2_audio_new(void)
 {
-    ogs2_audio *a = (ogs2_audio *)calloc(1, sizeof(*a));
-    int i;
-    if (!a)
+    return ogs2_audio_new_with_se_slots(OGS2_AUDIO_SE_SLOTS);
+}
+
+ogs2_audio *ogs2_audio_new_with_se_slots(int slots)
+{
+    ogs2_audio *audio;
+    if (slots < OGS2_AUDIO_SE_SLOTS ||
+        (size_t)slots > (SIZE_MAX - sizeof(*audio)) / sizeof(voice))
         return NULL;
-    for (i = 0; i < 3; i++)
-        a->cfg_volume[i] = 0;
-    a->master = 100;
-    return a;
+    audio = (ogs2_audio *)calloc(1, sizeof(*audio) + (size_t)slots * sizeof(voice));
+    if (!audio)
+        return NULL;
+    audio->se_slots = slots;
+    audio->master = 100;
+    return audio;
 }
 
 void ogs2_audio_free(ogs2_audio *a)
@@ -103,7 +111,7 @@ void ogs2_audio_free(ogs2_audio *a)
         return;
     for (i = 0; i < OGS2_AUDIO_BGM_SLOTS; i++) voice_clear(&a->bgm[i]);
     for (i = 0; i < OGS2_AUDIO_VOICE_SLOTS; i++) voice_clear(&a->voice_ch[i]);
-    for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++)
+    for (i = 0; i < a->se_slots; i++)
         voice_clear(&a->se[i]);
     free(a);
 }
@@ -288,7 +296,7 @@ static voice *chan_voice(ogs2_audio *a, ogs2_audio_kind kind, int chan)
         return chan >= 0 && chan < OGS2_AUDIO_BGM_SLOTS ? &a->bgm[chan] : NULL;
     if (kind == OGS2_AUDIO_VOICE)
         return chan >= 0 && chan < OGS2_AUDIO_VOICE_SLOTS ? &a->voice_ch[chan] : NULL;
-    return chan >= 0 && chan < OGS2_AUDIO_SE_SLOTS ? &a->se[chan] : NULL;
+    return chan >= 0 && chan < a->se_slots ? &a->se[chan] : NULL;
 }
 
 ogs2_err ogs2_audio_play_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan,
@@ -389,7 +397,7 @@ ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
         int i, oldest = 0;
         chan = -1;
         audio_lock(a);
-        for (i = 0; i < OGS2_AUDIO_UI_SE_CHAN; i++) { /* 不占 UI 通道 */
+        for (i = 0; i < a->se_slots - 1; i++) { /* 不占 UI 通道 */
             if (!a->se[i].active) { chan = i; break; }
             if (a->se[i].seq < a->se[oldest].seq) oldest = i;
         }
@@ -411,10 +419,10 @@ ogs2_err ogs2_audio_play(ogs2_audio *a, ogs2_audio_kind kind,
 
 void ogs2_audio_stop(ogs2_audio *a, ogs2_audio_kind kind, int fade_ms)
 {
+    if (!a) return;
     int i, n = kind == OGS2_AUDIO_BGM ? OGS2_AUDIO_BGM_SLOTS
              : kind == OGS2_AUDIO_VOICE ? OGS2_AUDIO_VOICE_SLOTS
-             : OGS2_AUDIO_SE_SLOTS;
-    if (!a) return;
+             : a->se_slots;
     audio_lock(a);
     for (i = 0; i < n; i++) {
         voice *v = chan_voice(a, kind, i);
@@ -430,15 +438,16 @@ void ogs2_audio_stop_all(ogs2_audio *a)
     audio_lock(a);
     for (i = 0; i < OGS2_AUDIO_BGM_SLOTS; i++) voice_clear(&a->bgm[i]);
     for (i = 0; i < OGS2_AUDIO_VOICE_SLOTS; i++) voice_clear(&a->voice_ch[i]);
-    for (i = 0; i < OGS2_AUDIO_SE_SLOTS; i++) voice_clear(&a->se[i]);
+    for (i = 0; i < a->se_slots; i++) voice_clear(&a->se[i]);
     audio_unlock(a);
 }
 
 int ogs2_audio_playing(const ogs2_audio *a, ogs2_audio_kind kind)
 {
+    if (!a) return 0;
     int i, n = kind == OGS2_AUDIO_BGM ? OGS2_AUDIO_BGM_SLOTS
              : kind == OGS2_AUDIO_VOICE ? OGS2_AUDIO_VOICE_SLOTS
-             : OGS2_AUDIO_SE_SLOTS;
+             : a->se_slots;
     for (i = 0; i < n; i++)
         if (ogs2_audio_playing_chan(a, kind, i)) return 1;
     return 0;
@@ -604,7 +613,7 @@ void ogs2_audio_render(ogs2_audio *a, int16_t *out, size_t frames)
             render_voice(a, &a->bgm[s], a->mix, chunk);
         for (s = 0; s < OGS2_AUDIO_VOICE_SLOTS; s++)
             render_voice(a, &a->voice_ch[s], a->mix, chunk);
-        for (s = 0; s < OGS2_AUDIO_SE_SLOTS; s++)
+        for (s = 0; s < a->se_slots; s++)
             render_voice(a, &a->se[s], a->mix, chunk);
         for (i = 0; i < chunk * 2; i++) {
             float x = a->mix[i];

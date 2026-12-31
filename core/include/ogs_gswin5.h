@@ -84,7 +84,7 @@ extern "C" {
    version 0x00050001@0x30、索引压缩长@0x34、条目数@0x3C、
    数据区偏移@0x40、索引偏移@0x44（原版索引在数据区末尾，
    工具封包亦可放尾部；两种布局都按字段读）。
-   索引只 LZSS 无 XOR，解压后每条目 0x68：名 0x40（无扩展名）、
+   压缩长为 0 时直存，否则按 @0x38 低字节还原后 LZSS；5.x 每条 0x68，旧版 0x48：名 0x40、
    相对偏移@0x40、大小@0x44，其余字段原版保留（本实现忽略）。
    data 由调用方持有，pak 只持有解压后的索引。 */
 typedef struct ogs5_pak {
@@ -92,7 +92,8 @@ typedef struct ogs5_pak {
     size_t size;
     uint32_t count;
     uint32_t data_off;
-    uint8_t *index; /* count * 0x68 */
+    uint32_t index_stride;
+    uint8_t *index;
     char game_id[17];
 } ogs5_pak;
 
@@ -116,7 +117,7 @@ ogs2_err ogs5_pak_find(const ogs5_pak *pak, const char *name,
    u1@0x20、指令数@0x24、字符串数@0x28、标签数@0x2C、
    opcode 区长@0x30、字符串区1长@0x34、字符串区2长@0x38、
    desc@0xC8（0x100 字节）。
-   载荷先 XOR（byte[i]^=i&0xFF）再 LZSS；解压后依次：
+   载荷均先 XOR（byte[i]^=i&0xFF），仅压缩时再 LZSS；还原后依次：
    指令表（每项 8B：偏移/大小）、字符串表（8B：偏移/长度含 NUL）、
    标签表（8B：名偏移/指令偏移）、opcode 区、字符串区1、区2。
    指令：opcode u16@0、大小 u16@2、保留@4、序号 u16@6、
@@ -301,10 +302,16 @@ typedef struct ogs5_event {
     int wait;                  /* 1=需壳层等待（MSG/WAIT/选择/菜单等） */
 } ogs5_event;
 
+typedef struct ogs5_if_state {
+    uint8_t depth;
+    uint8_t taken[31];
+} ogs5_if_state;
+
 typedef struct ogs5_frame {
     char script[65];
     ogs5_scw scw;
     uint32_t ip;
+    ogs5_if_state caller_if;
 } ogs5_frame;
 
 typedef struct ogs5_vm {
@@ -337,7 +344,8 @@ void ogs5_vm_free(ogs5_vm *vm);
 /* 载入入口脚本（名字由 ini/壳层给）；清调用栈。 */
 ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script);
 /* 执行一步：流程类内部处理，其余以事件返回（wait 标记需等待类）。
-   返回 OGS2_OK 且 ev->opcode!=0 为事件；done 时 opcode=0。 */
+   返回 OGS2_OK 且 ev->opcode!=0 为事件；opcode=0 时 done 表示结束，
+   否则为连续 4096 条内部指令后让出本帧，下次调用从当前 IP 继续。 */
 ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev);
 /* 选择肢等待时选第 index 项跳标签。 */
 ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index);

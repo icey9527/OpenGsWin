@@ -10,7 +10,7 @@
 /* GswSys PACK 2.0：
    头 0x1C：magic(15) + ?(1) + 索引压缩大小 u32@0x10 + 条目数 u32@0x14
             + 数据区偏移 u32@0x18
-   索引紧跟头：XOR+LZSS，解压后每条 0x28：名字 0x20 + 相对偏移 u32 + 大小 u32
+   索引紧跟头：压缩长为 0 时直存，否则 XOR+LZSS；每条 0x28：名字 0x20 + 相对偏移 u32 + 大小 u32
    条目数据在 data_off + 相对偏移 处。 */
 #define OGS2_PAK_HEADER_SIZE 0x1Cu
 #define OGS2_PAK_ENTRY_SIZE 0x28u
@@ -28,7 +28,8 @@ static ogs2_err repack_open(const uint8_t *data, size_t size, ogs2_pak *pak)
     uint32_t data_off = ogs2_rd32(data + 0x18);
     size_t index_size = (size_t)count * OGS2_REPACK_ENTRY_SIZE;
     uint32_t i;
-    if (data_off > size || index_size > size - OGS2_PAK_HEADER_SIZE ||
+    if (index_size / OGS2_REPACK_ENTRY_SIZE != count ||
+        data_off > size || index_size > size - OGS2_PAK_HEADER_SIZE ||
         OGS2_PAK_HEADER_SIZE + index_size > data_off)
         return OGS2_ERR_RANGE;
     pak->index = (uint8_t *)malloc(index_size ? index_size : 1);
@@ -40,7 +41,8 @@ static ogs2_err repack_open(const uint8_t *data, size_t size, ogs2_pak *pak)
         uint32_t rel = ogs2_rd32(e + 0x20);
         uint32_t comp = ogs2_rd32(e + 0x24);
         uint32_t method = ogs2_rd32(e + 0x2C);
-        if (method > 1 || (size_t)rel > size - data_off ||
+        if (method > 1 || (method == 0 && comp != ogs2_rd32(e + 0x28)) ||
+            (size_t)rel > size - data_off ||
             (size_t)comp > size - data_off - rel) {
             free(pak->index);
             memset(pak, 0, sizeof(*pak));
@@ -85,23 +87,31 @@ ogs2_err ogs2_pak_open(const uint8_t *data, size_t size, ogs2_pak *pak)
     if (index_size / OGS2_PAK_ENTRY_SIZE != count)
         return OGS2_ERR_RANGE;
 
-    idx_comp = (uint8_t *)malloc(idx_comp_size ? idx_comp_size : 1);
+    if (!idx_comp_size && index_size > size - OGS2_PAK_HEADER_SIZE)
+        return OGS2_ERR_TRUNCATED;
     index = (uint8_t *)malloc(index_size ? index_size : 1);
-    if (!idx_comp || !index) {
-        err = OGS2_ERR_NOMEM;
-        goto fail;
-    }
-    memcpy(idx_comp, data + OGS2_PAK_HEADER_SIZE, idx_comp_size);
-    ogs2_xor_inplace(idx_comp, idx_comp_size);
-    err = ogs2_lzss_decompress(idx_comp, idx_comp_size,
-                               index, index_size, &out_len);
-    free(idx_comp);
-    idx_comp = NULL;
-    if (err != OGS2_OK)
-        goto fail;
-    if (out_len != index_size) {
-        err = OGS2_ERR_FORMAT;
-        goto fail;
+    if (!index)
+        return OGS2_ERR_NOMEM;
+    if (!idx_comp_size) {
+        memcpy(index, data + OGS2_PAK_HEADER_SIZE, index_size);
+    } else {
+        idx_comp = (uint8_t *)malloc(idx_comp_size);
+        if (!idx_comp) {
+            err = OGS2_ERR_NOMEM;
+            goto fail;
+        }
+        memcpy(idx_comp, data + OGS2_PAK_HEADER_SIZE, idx_comp_size);
+        ogs2_xor_inplace(idx_comp, idx_comp_size);
+        err = ogs2_lzss_decompress(idx_comp, idx_comp_size,
+                                   index, index_size, &out_len);
+        free(idx_comp);
+        idx_comp = NULL;
+        if (err != OGS2_OK)
+            goto fail;
+        if (out_len != index_size) {
+            err = OGS2_ERR_FORMAT;
+            goto fail;
+        }
     }
 
     /* 每条条目的数据范围都必须落在文件内。 */
@@ -175,6 +185,7 @@ ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
                 mp->cache = nb;
                 mp->cache_cap = raw;
             }
+            mp->cache_index = 0xFFFFFFFFu;
             err = ogs2_inflate(pak->data + pak->data_off + rel, comp,
                                mp->cache, raw, &out_len);
             if (err != OGS2_OK)
@@ -195,35 +206,34 @@ ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
     return OGS2_OK;
 }
 
-static int ogs2_ascii_ieq(const char *a, const char *b)
+static int ogs2_pak_name_eq(const uint8_t *stored, const char *name)
 {
-    while (*a && *b) {
-        char ca = *a++, cb = *b++;
+    for (size_t pos = 0; pos < OGS2_PAK_NAME_SIZE; pos++) {
+        uint8_t ca = stored[pos], cb = (uint8_t)name[pos];
         if (ca >= 'A' && ca <= 'Z')
-            ca = (char)(ca - 'A' + 'a');
+            ca += 'a' - 'A';
         if (cb >= 'A' && cb <= 'Z')
-            cb = (char)(cb - 'A' + 'a');
+            cb += 'a' - 'A';
         if (ca != cb)
             return 0;
+        if (!ca)
+            return 1;
     }
-    return *a == *b;
+    return name[OGS2_PAK_NAME_SIZE] == 0;
 }
 
 ogs2_err ogs2_pak_find(const ogs2_pak *pak, const char *name,
                        ogs2_pak_entry *entry)
 {
-    uint32_t i;
+    size_t stride;
     if (!pak || !name || !entry)
         return OGS2_ERR_INVAL;
-    for (i = 0; i < pak->count; i++) {
-        ogs2_pak_entry cur;
-        ogs2_err err = ogs2_pak_entry_at(pak, i, &cur);
-        if (err != OGS2_OK)
-            return err;
-        if (ogs2_ascii_ieq(cur.name, name)) {
-            *entry = cur;
-            return OGS2_OK;
-        }
+    if (pak->count && !pak->index)
+        return OGS2_ERR_INVAL;
+    stride = pak->repacked ? OGS2_REPACK_ENTRY_SIZE : OGS2_PAK_ENTRY_SIZE;
+    for (uint32_t index = 0; index < pak->count; index++) {
+        if (ogs2_pak_name_eq(pak->index + (size_t)index * stride, name))
+            return ogs2_pak_entry_at(pak, index, entry);
     }
     return OGS2_ERR_RANGE;
 }

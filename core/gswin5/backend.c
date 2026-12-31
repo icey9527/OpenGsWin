@@ -17,6 +17,9 @@
 #define BTN_MAX 128
 #define RES_PAK_MAX 16
 #define SNAP_MAX 128
+#define LOOP_SLOTS 4
+#define SE_SLOTS 32
+#define UI_SE_CHAN (LOOP_SLOTS + SE_SLOTS - 1)
 
 typedef struct {
     int used;
@@ -53,6 +56,7 @@ typedef struct {
     int depth;
     char script[OGS5_CALL_MAX][65];
     uint32_t ip[OGS5_CALL_MAX];
+    ogs5_if_state caller_if[OGS5_CALL_MAX];
     int32_t *var4;          /* var2 不回滚（系统标志保留现值） */
     char *str40;            /* kind0x40 字符串 500x512 */
     int if_stack[32];
@@ -96,7 +100,7 @@ typedef struct {
     char title_se[65];
     int wait_kind;
     int wait_ms;             /* TIMER 剩余 */
-    int wait_chan;           /* SE_WAIT 通道，-1 全部 */
+    int wait_chan;
     ogs2_textbox box;
     char msg_buf[512];
     int msg_id;
@@ -233,11 +237,14 @@ static void play_sound(impl5 *im, ogs2_audio_kind kind, int chan,
                              loop, atten, 0, loop_point) != OGS2_OK)
         im->missing_res++;
 }
+static int loop_chan(int chan)
+{
+    return chan >= 0 && chan < LOOP_SLOTS ? chan : -1;
+}
+
 static int se_chan(int chan)
 {
-    if (chan == 31)
-        return OGS2_AUDIO_UI_SE_CHAN;
-    return clampi(chan, 0, OGS2_AUDIO_SE_SLOTS - 2);
+    return chan >= 0 && chan < SE_SLOTS ? LOOP_SLOTS + chan : -1;
 }
 
 static btn5 *btn_get(impl5 *im, int id, int create)
@@ -342,6 +349,7 @@ static void snapshot_save(impl5 *im, int slot)
         strncpy(sn->script[i], im->vm.frames[i].script, 64);
         sn->script[i][64] = 0;
         sn->ip[i] = im->vm.frames[i].ip;
+        sn->caller_if[i] = im->vm.frames[i].caller_if;
     }
     memcpy(sn->if_stack, im->vm.if_stack, sizeof(sn->if_stack));
     sn->if_depth = im->vm.if_depth;
@@ -401,8 +409,10 @@ static int snapshot_load(impl5 *im, int slot)
     for (i = 1; i < sn->depth; i++)
         if (ogs5_vm_push_script(&im->vm, sn->script[i]) != OGS2_OK)
             return 0;
-    for (i = 0; i < im->vm.depth && i < sn->depth; i++)
+    for (i = 0; i < im->vm.depth && i < sn->depth; i++) {
         im->vm.frames[i].ip = sn->ip[i]; /* 预校验已保证不越界 */
+        im->vm.frames[i].caller_if = sn->caller_if[i];
+    }
     memcpy(im->vm.var4, sn->var4, sizeof(im->vm.var4));
     memcpy(im->vm.str40, sn->str40,
            (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
@@ -509,19 +519,19 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                 sizeof(im->staff_label) - 1);
         break;
     case 0x00E4: /* STAFF_WAIT */
-        im->wait_kind = OGS5_WAIT_STAFF;
-        return 1;
+        im->staff_label[0] = 0;
+        break;
     case 0x00EB: /* CFG_LAYER 605/606：UI 图层组切换（记录+显隐对话框层） */
         l = layer_get(im, 624);
         if (l && a0 == 606)
             l->visible = 0;
         break;
     case 0x0224: /* CFG_OPT 0,val */
-        im->cfg_opt[clampi(a0, 0, 1)] = a1;
+        im->cfg_opt[a0 == 1] = a1;
         break;
     case 0x0225: /* CFG_VAL 0,var_idx：cfg_opt 载入 kind4（dispatch 549） */
         if (a1 >= 0 && a1 < OGS5_VAR_COUNT)
-            im->vm.var4[a1] = im->cfg_opt[clampi(a0, 0, 1)];
+            im->vm.var4[a1] = im->cfg_opt[a0 == 1];
         break;
     case 0x022A: /* TITLE_OPT arg 严格：1=读档 2=配置，其余无动作 */
         if (a0 == 1)
@@ -584,31 +594,25 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                 layer_anim(l, 2, a2, l->alpha, 0);
         }
         break;
-    case 0x0156: /* SPR_HIDE layer,flag：等该层动画后隐藏（阻塞） */
-        l = layer_get(im, a0);
-        if (l) {
-            if (l->anim_type && l->anim_dur > l->anim_elapsed) {
-                im->wait_kind = OGS5_WAIT_TIMER;
+    case 0x0156: /* SPR_HIDE：等待动画，不改变显隐 */
+        if (a0 < -1 || a0 >= LAYER_MAX)
+            break;
+        im->wait_ms = 0;
+        for (int id = a0 < 0 ? 0 : a0; id < (a0 < 0 ? LAYER_MAX : a0 + 1); id++) {
+            l = &im->layers[id];
+            if (l->anim_type && l->anim_dur - l->anim_elapsed > im->wait_ms)
                 im->wait_ms = l->anim_dur - l->anim_elapsed;
-                l->anim_elapsed = l->anim_dur;
-                l->alpha = l->anim_to;
-                l->anim_type = 0;
-                l->visible = 0;
-                return 1;
-            }
-            l->visible = 0;
+        }
+        if (im->wait_ms > 0) {
+            im->wait_kind = OGS5_WAIT_TIMER;
+            return 1;
         }
         break;
-    case 0x0168: /* FADE layer?,type,ms,0：591 淡入（阻塞） */
-        l = layer_get(im, 591);
+    case 0x0168: /* FADE flags,type,ms,0：启动转场，另由 156 等待 */
+        l = layer_get(im, (a0 & 0x10000000) ? 1023 : 591);
         if (l) {
             l->visible = 1;
             layer_anim(l, 1, a2, 0, 256);
-        }
-        if (a2 > 0) {
-            im->wait_kind = OGS5_WAIT_TIMER;
-            im->wait_ms = a2;
-            return 1;
         }
         break;
     case 0x0169: /* UI_MODE 0 / 0x10000000 */
@@ -683,7 +687,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             l->sx = l->sy = l->sw = l->sh = 0;
             layer_load_image(im, l, s0);
             l->visible = 1;
-            l->alpha = 0; /* 等 FADE 淡入；无 FADE 时 update 兜底显现 */
+            l->anim_type = 0;
+            l->alpha = 256;
             l->param[11] = 60000;
         }
         break;
@@ -817,32 +822,37 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         }
         break;
     case 0x01D9: /* SE_LOOP chan,"name",atten,pan,1,loop_point */
-        play_sound(im, OGS2_AUDIO_SE, se_chan(a0), s1, 1, a2,
+        play_sound(im, OGS2_AUDIO_SE, loop_chan(a0), s1, 1, a2,
                    arg_i(ev, 5, 0));
         break;
     case 0x01DA: /* SE_WAIT chan */
-        im->wait_kind = OGS5_WAIT_SE;
-        im->wait_chan = se_chan(a0);
-        return 1;
+        ogs2_audio_stop_chan(im->audio, OGS2_AUDIO_SE, loop_chan(a0));
+        break;
     case 0x01DD: /* SND_FADE chan,1,flag,target_atten,ms */
     case 0x01E3: /* SND_FADE2 */
     case 0x01E9: /* SND_FADE3 */
+        ogs2_audio_fade_chan(im->audio,
+                             ev->opcode == 0x01E9 ? OGS2_AUDIO_VOICE : OGS2_AUDIO_SE,
+                             ev->opcode == 0x01DD ? loop_chan(a0) :
+                             ev->opcode == 0x01E3 ? se_chan(a0) : a0,
+                             0, a3, a4 > 0 ? a4 : 1000);
+        break;
     case 0x029A: /* SND_STOP_FADE */
-        if (im->audio)
-            ogs2_audio_fade_chan(im->audio, OGS2_AUDIO_SE, se_chan(a0),
-                                 0, a3, a4);
         break;
     case 0x01DF: /* SE_PLAY chan,"name",atten,0,0,0 */
         play_sound(im, OGS2_AUDIO_SE, se_chan(a0), s1, 0, a2, 0);
         break;
     case 0x01E0: /* SE_STOP chan */
-    case 0x01E6: /* SE_STOP_ALL chan（dispatch 同 LABEL_340） */
-        if (im->audio)
-            ogs2_audio_stop_chan(im->audio, OGS2_AUDIO_SE, se_chan(a0));
+        ogs2_audio_stop_chan(im->audio, OGS2_AUDIO_SE, se_chan(a0));
         break;
-    case 0x01E2: /* SE_WAIT_ALL 0 */
+    case 0x01E6: /* SE_STOP_ALL chan */
+        ogs2_audio_stop_chan(im->audio, OGS2_AUDIO_VOICE, a0);
+        break;
+    case 0x01E2: /* SE_WAIT_ALL */
+        im->wait_chan = se_chan(a0);
+        if (!im->audio || im->wait_chan < 0)
+            break;
         im->wait_kind = OGS5_WAIT_SE;
-        im->wait_chan = -1;
         return 1;
 
     /* ---- 菜单 ---- */
@@ -1119,7 +1129,7 @@ static void *create(void)
         return NULL;
     im->pixels = (uint16_t *)calloc(800 * 600, sizeof(uint16_t));
     im->layers = (layer5 *)calloc(LAYER_MAX, sizeof(layer5));
-    im->audio = ogs2_audio_new();
+    im->audio = ogs2_audio_new_with_se_slots(LOOP_SLOTS + SE_SLOTS);
     if (!im->pixels || !im->layers) {
         free(im->pixels);
         free(im->layers);
@@ -1181,25 +1191,19 @@ static void advance_anims(impl5 *im, uint32_t dt_ms)
         if (!l->used || !l->anim_type)
             continue;
         im->dirty = 1;
-        l->anim_elapsed += (int)dt_ms;
-        if (l->anim_dur <= 0 || l->anim_elapsed >= l->anim_dur) {
+        if (dt_ms >= (uint32_t)(l->anim_dur - l->anim_elapsed)) {
+            l->anim_elapsed = l->anim_dur;
             l->alpha = l->anim_to;
             if (l->anim_type == 2 && l->anim_to == 0 &&
                 i != 591 && i != 590 && i != 589)
                 l->visible = 0;
             l->anim_type = 0;
         } else {
+            l->anim_elapsed += (int)dt_ms;
             l->alpha = l->anim_from +
-                       (l->anim_to - l->anim_from) * l->anim_elapsed /
-                           l->anim_dur;
+                       (int)((int64_t)(l->anim_to - l->anim_from) *
+                             l->anim_elapsed / l->anim_dur);
         }
-    }
-    /* LOGO_LOAD 后无 FADE 时兜底显现，避免黑屏卡死 */
-    {
-        layer5 *l = &im->layers[591];
-        if (l->used && l->visible && l->alpha == 0 && !l->anim_type &&
-            im->wait_kind == OGS5_WAIT_MENU)
-            l->alpha = 256;
     }
 }
 
@@ -1214,9 +1218,10 @@ static void update(void *p, uint32_t dt_ms)
     }
     advance_anims(im, dt_ms);
     if (im->wait_kind == OGS5_WAIT_TIMER) {
-        im->wait_ms -= (int)dt_ms;
-        if (im->wait_ms <= 0)
+        if (dt_ms >= (uint32_t)im->wait_ms)
             im->wait_kind = OGS5_WAIT_NONE;
+        else
+            im->wait_ms -= (int)dt_ms;
     } else if (im->wait_kind == OGS5_WAIT_MSG) {
         int speed = 30;
         int cfg = im->vm.var4[54];
@@ -1231,13 +1236,7 @@ static void update(void *p, uint32_t dt_ms)
                 im->dirty = 1;
         }
     } else if (im->wait_kind == OGS5_WAIT_SE && im->audio) {
-        int playing;
-        if (im->wait_chan >= 0)
-            playing = ogs2_audio_playing_chan(im->audio, OGS2_AUDIO_SE,
-                                              im->wait_chan);
-        else
-            playing = ogs2_audio_playing(im->audio, OGS2_AUDIO_SE);
-        if (!playing)
+        if (!ogs2_audio_playing_chan(im->audio, OGS2_AUDIO_SE, im->wait_chan))
             im->wait_kind = OGS5_WAIT_NONE;
     }
     if (im->wait_kind == OGS5_WAIT_NONE && !im->vm.done) {
@@ -1293,7 +1292,7 @@ static void tap(void *p, int x, int y)
     case OGS5_WAIT_KEY:
     case OGS5_WAIT_STAFF:
     case OGS5_WAIT_SE:
-        advance_anims(im, 100000);
+        advance_anims(im, UINT32_MAX);
         im->wait_kind = OGS5_WAIT_NONE;
         break;
     case OGS5_WAIT_SEL: {
@@ -1319,7 +1318,7 @@ static void tap(void *p, int x, int y)
             im->menu_hover = idx;
             if (b->enabled && b->label[0]) {
                 if (im->title_se[0])
-                    play_sound(im, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN,
+                    play_sound(im, OGS2_AUDIO_SE, UI_SE_CHAN,
                                im->title_se, 0, 0, 0);
                 if (ogs5_vm_jump_label(&im->vm, b->label) == OGS2_OK) {
                     im->wait_kind = OGS5_WAIT_NONE;
@@ -1396,7 +1395,7 @@ static void wheel(void *p, int dir, int x, int y)
         if (i < BTN_MAX && cur != start) {
             im->menu_hover = cur;
             if (im->title_se[0])
-                play_sound(im, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN,
+                play_sound(im, OGS2_AUDIO_SE, UI_SE_CHAN,
                            im->title_se, 0, 0, 0);
         }
         break;
@@ -1433,7 +1432,7 @@ static void hover(void *p, int x, int y)
     if (idx != im->menu_hover) {
         im->menu_hover = idx;
         if (idx >= 0 && im->title_se[0] && im->btns[idx].enabled)
-            play_sound(im, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN,
+            play_sound(im, OGS2_AUDIO_SE, UI_SE_CHAN,
                        im->title_se, 0, 0, 0);
     }
     im->dirty = 1;

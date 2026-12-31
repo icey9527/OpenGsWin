@@ -15,7 +15,7 @@
 ogs2_err ogs5_scw_load(const uint8_t *data, size_t size, ogs5_scw *scw)
 {
     uint32_t cflag, raw_sz, comp_sz, t1c, t2c, t3c, opc_sz, s1_sz, s2_sz;
-    size_t need;
+    uint64_t need;
     ogs2_err err;
 
     if (!data || !scw)
@@ -36,8 +36,7 @@ ogs2_err ogs5_scw_load(const uint8_t *data, size_t size, ogs5_scw *scw)
     s2_sz = ogs2_rd32(data + 0x38);
     if (t1c > 1000000u || t2c > 1000000u || t3c > 100000u)
         return OGS2_ERR_RANGE;
-    need = (size_t)t1c * 8 + (size_t)t2c * 8 + (size_t)t3c * 8 +
-           opc_sz + s1_sz + s2_sz;
+    need = ((uint64_t)t1c + t2c + t3c) * 8 + opc_sz + s1_sz + s2_sz;
     if (need != raw_sz)
         return OGS2_ERR_FORMAT;
 
@@ -74,6 +73,7 @@ ogs2_err ogs5_scw_load(const uint8_t *data, size_t size, ogs5_scw *scw)
             return OGS2_ERR_TRUNCATED;
         }
         memcpy(scw->raw, data + SCW5_HEADER, raw_sz);
+        ogs2_xor_inplace(scw->raw, raw_sz);
     }
 
     scw->raw_size = raw_sz;
@@ -110,7 +110,7 @@ const char *ogs5_scw_str(const ogs5_scw *scw, uint32_t index)
     off = ogs2_rd32(scw->str_table + (size_t)index * 8);
     len = ogs2_rd32(scw->str_table + (size_t)index * 8 + 4);
     if ((size_t)off >= scw->str1_size || len == 0 ||
-        (size_t)off + len > scw->str1_size)
+        len > scw->str1_size - off)
         return NULL;
     if (scw->str1[off + len - 1] != 0)
         return NULL; /* 长度含 NUL */
@@ -126,14 +126,15 @@ int ogs5_scw_label(const ogs5_scw *scw, const char *name)
         uint32_t so = ogs2_rd32(scw->label_table + (size_t)i * 8);
         uint32_t io = ogs2_rd32(scw->label_table + (size_t)i * 8 + 4);
         uint32_t j;
-        if ((size_t)so >= scw->str2_size)
+        if ((size_t)so >= scw->str2_size ||
+            !memchr(scw->str2 + so, 0, scw->str2_size - so))
             continue;
         if (strcmp((const char *)(scw->str2 + so), name) != 0)
             continue;
         for (j = 0; j < scw->inst_count; j++)
             if (ogs2_rd32(scw->inst_table + (size_t)j * 8) == io)
                 return (int)j;
-        return (int)scw->inst_count; /* 标签在末尾 */
+        return io == scw->opc_size ? (int)scw->inst_count : -1;
     }
     return -1;
 }
@@ -150,7 +151,7 @@ ogs2_err ogs5_scw_inst(const ogs5_scw *scw, uint32_t index, ogs5_inst *inst)
         return OGS2_ERR_RANGE;
     off = ogs2_rd32(scw->inst_table + (size_t)index * 8);
     sz = ogs2_rd32(scw->inst_table + (size_t)index * 8 + 4);
-    if (sz < 24 || (size_t)off + sz > scw->opc_size)
+    if (sz < 24 || off > scw->opc_size || sz > scw->opc_size - off)
         return OGS2_ERR_FORMAT;
     ins = scw->opc + off;
     memset(inst, 0, sizeof(*inst));

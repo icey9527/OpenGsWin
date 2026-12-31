@@ -61,8 +61,9 @@ ogs2_err ogs2_scw_load(const uint8_t *data, size_t size, ogs2_scw *scw)
     strings_size = ogs2_rd32(data + 0x38);
     label_names_size = ogs2_rd32(data + 0x3C);
 
-    if (!ogs2_mul_size((size_t)instr_count + string_count + label_count,
-                       OGS2_SCW_TABLE_ENTRY, &tables_size) ||
+    if (!ogs2_add_size(instr_count, string_count, &total) ||
+        !ogs2_add_size(total, label_count, &total) ||
+        !ogs2_mul_size(total, OGS2_SCW_TABLE_ENTRY, &tables_size) ||
         !ogs2_add_size(tables_size, code_size, &total) ||
         !ogs2_add_size(total, strings_size, &total) ||
         !ogs2_add_size(total, label_names_size, &total))
@@ -252,7 +253,7 @@ const char *ogs2_opcode_name(uint32_t opcode)
     case 89: return "PAUSE";
     case 91: return "FILL";
     case 96: return "SET";
-    case 103: return "MSG";
+    case 103: case 104: return "MSG";
     case 118: return "BG";
     case 119: return "SPRITE";
     case 120: return "MASK";

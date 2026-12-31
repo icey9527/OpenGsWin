@@ -284,6 +284,349 @@ static void expr5_test(void)
     printf("expr5: ok\n");
 }
 
+static void index5_test(void)
+{
+    uint8_t data[512];
+    ogs5_pak pak;
+    ogs5_pak_entry entry;
+    size_t length = build_pak(data, (const uint8_t *)"OK", 2);
+    put32(data + 0x38, 0x5a);
+    ogs5_save_crypt(data + 0x48, length - 0x48 - 2, 0x5a);
+    CHECK(ogs5_pak_open(data, length, &pak) == OGS2_OK);
+    CHECK(ogs5_pak_find(&pak, "entry", &entry) == OGS2_OK && entry.size == 2);
+    ogs5_pak_close(&pak);
+    for (int compact = 0; compact <= 1; compact++) {
+        size_t stride = compact ? 0x48 : 0x68;
+        length = 0x4a + 2 * stride;
+        memset(data + 0x30, 0, sizeof(data) - 0x30);
+        put32(data + 0x30, compact ? 0x40000 : 0x50001);
+        put32(data + 0x3c, 2);
+        put32(data + 0x40, 0x48);
+        put32(data + 0x44, 0x4a);
+        memcpy(data + 0x48, "OKfirst", 7);
+        put32(data + 0x4a + 0x44, 1);
+        memcpy(data + 0x4a + stride, "second", 6);
+        put32(data + 0x4a + stride + 0x40, 1);
+        put32(data + 0x4a + stride + 0x44, 1);
+        CHECK(ogs5_pak_open(data, length, &pak) == OGS2_OK);
+        CHECK(ogs5_pak_find(&pak, "SECOND", &entry) == OGS2_OK &&
+              entry.size == 1 && entry.data[0] == 'K');
+        ogs5_pak_close(&pak);
+        CHECK(ogs5_pak_open(data, length - 1, &pak) == OGS2_ERR_TRUNCATED);
+        ogs5_pak_close(&pak);
+    }
+}
+
+static void raw_scw5_test(void)
+{
+    uint8_t data[0x1c8 + 42] = "Scw5.x";
+    uint8_t *raw = data + 0x1c8;
+    ogs5_scw script;
+    ogs5_inst inst;
+    put32(data + 0x18, 42);
+    put32(data + 0x24, 1);
+    put32(data + 0x2c, 1);
+    put32(data + 0x30, 24);
+    put32(data + 0x38, 2);
+    put32(raw + 4, 24);
+    put32(raw + 16, 9 | (24u << 16));
+    raw[40] = 'L';
+    for (unsigned pos = 0; pos < 42; pos++)
+        raw[pos] ^= (uint8_t)pos;
+    CHECK(ogs5_scw_load(data, sizeof(data) - 1, &script) == OGS2_ERR_TRUNCATED);
+    CHECK(ogs5_scw_load(data, sizeof(data), &script) == OGS2_OK);
+    if (!script.raw) return;
+    CHECK(ogs5_scw_inst(&script, 0, &inst) == OGS2_OK && inst.opcode == 9);
+    CHECK(ogs5_scw_label(&script, "L") == 0);
+    put32(script.raw + 12, 24);
+    CHECK(ogs5_scw_label(&script, "L") == 1);
+    put32(script.raw + 12, 12);
+    CHECK(ogs5_scw_label(&script, "L") == -1);
+    put32(script.raw + 12, 0);
+    script.str2_size = 1;
+    CHECK(ogs5_scw_label(&script, "L") == -1);
+    ogs5_scw_free(&script);
+}
+
+static size_t build_img5(uint8_t *data, unsigned bpp, const uint8_t *pixels,
+                         size_t length, int compressed)
+{
+    memset(data, 0, 0x74);
+    put32(data + 8, (uint32_t)length);
+    put32(data + 0x0c, 0x74);
+    put32(data + 0x14, 2);
+    put32(data + 0x18, 1);
+    put32(data + 0x1c, bpp);
+    if (compressed) {
+        length = lzss_literal(pixels, length, data + 0x74);
+        put32(data + 4, (uint32_t)length);
+    } else {
+        memcpy(data + 0x74, pixels, length);
+    }
+    return 0x74 + length;
+}
+
+static void img5_test(void)
+{
+    uint8_t data[1400];
+    uint8_t indexed[1026] = {0, 0, 255, 64, 255, 0, 0, 128};
+    uint8_t bgr[] = {0, 0, 255, 255, 0, 0};
+    uint8_t bgra[] = {0, 0, 255, 0, 255, 0, 0, 128};
+    ogs2_image image;
+    indexed[1025] = 1;
+    for (int compressed = 0; compressed <= 1; compressed++) {
+        size_t length = build_img5(data, 8, indexed, sizeof(indexed), compressed);
+        CHECK(ogs5_img_is(data, length));
+        CHECK(ogs5_img_decode(data, length, &image) == OGS2_OK);
+        CHECK(image.index && image.index[1] == 1 && !image.alpha &&
+              image.colorkey == 0xf800 && image.px[1] == 0x001f);
+        ogs2_image_free(&image);
+        length = build_img5(data, 24, bgr, sizeof(bgr), compressed);
+        CHECK(ogs5_img_decode(data, length, &image) == OGS2_OK);
+        CHECK(image.px && image.px[0] == 0xf800 && image.px[1] == 0x001f && !image.alpha);
+        ogs2_image_free(&image);
+        length = build_img5(data, 32, bgra, sizeof(bgra), compressed);
+        CHECK(ogs5_img_decode(data, length, &image) == OGS2_OK);
+        CHECK(image.has_alpha && image.alpha[0] == 0 && image.alpha[1] == 128);
+        ogs2_image_free(&image);
+        CHECK(ogs5_img_decode(data, length - 1, &image) == OGS2_ERR_TRUNCATED);
+        put32(data + 8, 7);
+        CHECK(ogs5_img_decode(data, length, &image) == OGS2_ERR_FORMAT);
+    }
+}
+
+static void layer5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560], image[160], resource[512];
+    const uint8_t bgra[] = {0, 0, 255, 0, 255, 0, 0, 128};
+    size_t length = build_img5(image, 32, bgra, sizeof(bgra), 0);
+    ogs_backend *backend = ogs_backend_new(&ogs_gswin5_ops);
+    const ogs2_fb *frame;
+    sb_begin(&script, 0x017F, 0); sb_int(&script, 12); sb_strarg(&script, "entry");
+    sb_int(&script, 3); sb_end(&script);
+    sb_begin(&script, 0x013F, 0); sb_int(&script, 12); sb_int(&script, 1);
+    sb_int(&script, 1); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 0x0133, 0); sb_int(&script, 12); sb_int(&script, 4);
+    sb_int(&script, 1); sb_end(&script);
+    sb_begin(&script, 0x0178, 0); sb_int(&script, 12); sb_int(&script, 128); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 0x013F, 0); sb_int(&script, 12); sb_int(&script, 1);
+    sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    CHECK(ogs5_backend_attach(backend->impl, data, build_pak(data, scw, sb_build(&script, scw)),
+                              "entry") == OGS2_OK);
+    CHECK(ogs5_backend_add_pak(backend->impl, resource, build_pak(resource, image, length)) == OGS2_OK);
+    backend->ops->update(backend->impl, 0);
+    frame = backend->ops->frame(backend->impl);
+    CHECK(frame->px[0] == 0 && frame->px[1] == 15);
+    backend->ops->tap(backend->impl, 0, 0);
+    backend->ops->update(backend->impl, 0);
+    CHECK(frame->px[0] == 0 && frame->px[1] == 0 && frame->px[2] == 7 && frame->px[3] == 7);
+    backend->ops->tap(backend->impl, 0, 0);
+    backend->ops->update(backend->impl, 0);
+    CHECK(frame->px[2] == 0 && frame->px[3] == 0);
+    ogs_backend_free(backend);
+}
+
+static void logo5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560], image[160], resource[512];
+    const uint8_t bgr[] = {0, 0, 255, 255, 0, 0};
+    size_t length = build_img5(image, 24, bgr, sizeof(bgr), 0);
+    sb_begin(&script, 0x0184, 0); sb_strarg(&script, "entry"); sb_end(&script);
+    sb_begin(&script, 0x0168, 0); sb_int(&script, 0); sb_int(&script, 6);
+    sb_int(&script, 1500); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x0156, 0); sb_int(&script, 591); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x00DF, 0); sb_int(&script, 2000); sb_end(&script);
+    sb_begin(&script, 0x0154, 0); sb_int(&script, 591); sb_int(&script, 7);
+    sb_int(&script, 1000); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x0156, 0); sb_int(&script, 591); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    size_t pak_len = build_pak(data, scw, sb_build(&script, scw));
+    size_t res_len = build_pak(resource, image, length);
+    for (int skip = 0; skip <= 1; skip++) {
+        ogs_backend *backend = ogs_backend_new(&ogs_gswin5_ops);
+        ogs5_backend_state state;
+        CHECK(ogs5_backend_attach(backend->impl, data, pak_len, "entry") == OGS2_OK);
+        CHECK(ogs5_backend_add_pak(backend->impl, resource, res_len) == OGS2_OK);
+        backend->ops->update(backend->impl, 0);
+        const ogs2_fb *frame = backend->ops->frame(backend->impl);
+        ogs5_backend_get_state(backend->impl, &state);
+        CHECK(state.events == 3 && state.wait_kind == OGS5_WAIT_TIMER && !state.missing_res);
+        CHECK(frame->px[0] == 0);
+        backend->ops->update(backend->impl, 750);
+        CHECK(frame->px[0] > 0 && frame->px[0] < 0xf800);
+        if (skip) backend->ops->tap(backend->impl, 0, 0);
+        backend->ops->update(backend->impl, skip ? 0 : 750);
+        CHECK(frame->px[0] == 0xf800 && frame->px[1] == 0x001f);
+        backend->ops->update(backend->impl, 1999);
+        CHECK(frame->px[0] == 0xf800);
+        backend->ops->update(backend->impl, 1);
+        CHECK(frame->px[0] == 0xf800);
+        backend->ops->update(backend->impl, 500);
+        CHECK(frame->px[0] > 0 && frame->px[0] < 0xf800);
+        backend->ops->update(backend->impl, 500);
+        ogs5_backend_get_state(backend->impl, &state);
+        CHECK(frame->px[0] == 0 && state.wait_kind == OGS5_WAIT_KEY);
+        ogs_backend_free(backend);
+    }
+}
+
+static void config5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560];
+    ogs_backend *backend = ogs_backend_new(&ogs_gswin5_ops);
+    ogs5_backend_state state;
+    sb_begin(&script, 0x0224, 0); sb_int(&script, 2); sb_int(&script, 11); sb_end(&script);
+    sb_begin(&script, 0x0224, 0); sb_int(&script, 1); sb_int(&script, 22); sb_end(&script);
+    for (int selector = 0; selector < 3; selector++) {
+        sb_begin(&script, 0x0225, 0); sb_int(&script, selector); sb_int(&script, 100); sb_end(&script);
+        sb_begin(&script, 0x01BF, script.inst_count + 2);
+        sb_expr_eq(&script, 100, selector == 1 ? 22 : 11); sb_end(&script);
+        sb_begin(&script, 0x00E1, 0); sb_end(&script);
+        sb_begin(&script, 0x01C2, 0); sb_end(&script);
+    }
+    size_t length = build_pak(data, scw, sb_build(&script, scw));
+    CHECK(ogs5_backend_attach(backend->impl, data, length, "entry") == OGS2_OK);
+    for (int step = 0; step < 3; step++) {
+        backend->ops->update(backend->impl, 0);
+        ogs5_backend_get_state(backend->impl, &state);
+        CHECK(state.wait_kind == OGS5_WAIT_KEY);
+        backend->ops->tap(backend->impl, 0, 0);
+    }
+    ogs_backend_free(backend);
+}
+
+static void control_loop5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560];
+    const uint32_t kinds[] = {1, 4, 1, 0x1000};
+    const int32_t increment[] = {0, 0, 1, 53};
+    const int32_t repeat[] = {0, 0, 3000, 45};
+    ogs5_pak pak;
+    ogs5_vm vm;
+    ogs5_event event;
+    sb_label(&script, "again");
+    sb_begin(&script, 0x00C8, 0); sb_arg_toks(&script, kinds, increment, 4); sb_end(&script);
+    sb_begin(&script, 0x01BE, 0); sb_arg_toks(&script, kinds, repeat, 4);
+    sb_lblarg(&script, "again"); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    size_t length = build_pak(data, scw, sb_build(&script, scw));
+    CHECK(ogs5_pak_open(data, length, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_init(&vm, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_start(&vm, "entry") == OGS2_OK);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && !event.opcode && !vm.done);
+    CHECK(vm.steps == 4096 && vm.var4[0] == 2048);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && event.opcode == 0x00E1);
+    CHECK(vm.steps == 6001 && vm.var4[0] == 3000);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && !event.opcode && vm.done);
+    ogs5_vm_free(&vm);
+    ogs5_pak_close(&pak);
+}
+
+static void call5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560];
+    ogs5_pak pak;
+    ogs5_vm vm;
+    ogs5_event event;
+    sb_begin(&script, 0x01BF, 3); sb_int(&script, 1); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 0x01C6, 0); sb_end(&script);
+    sb_begin(&script, 0x01C2, 0); sb_end(&script);
+    sb_begin(&script, 0x00DF, 0); sb_int(&script, 10); sb_end(&script);
+    sb_begin(&script, 9, 0); sb_end(&script);
+    size_t length = build_pak(data, scw, sb_build(&script, scw));
+    CHECK(ogs5_pak_open(data, length, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_init(&vm, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_start(&vm, "entry") == OGS2_OK);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && event.opcode == 0x00E1);
+    CHECK(vm.if_depth == 1 && vm.if_stack[0] == 1);
+    CHECK(ogs5_vm_push_script(&vm, "missing") != OGS2_OK && vm.if_depth == 1);
+    CHECK(ogs5_vm_push_script(&vm, "entry") == OGS2_OK && vm.if_depth == 0);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && event.opcode == 0x00E1);
+    CHECK(vm.depth == 2 && vm.if_depth == 1);
+    CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK && event.opcode == 0x00DF);
+    CHECK(vm.depth == 1 && vm.if_depth == 0);
+    ogs5_vm_free(&vm);
+    ogs5_pak_close(&pak);
+}
+
+static void wait5_test(void)
+{
+    scw_builder script = {0};
+    uint8_t scw[2048], data[2560], sound[512], wav[52] = {0};
+    int16_t samples[16];
+    ogs5_pak pak;
+    ogs5_vm vm;
+    ogs5_event event;
+    ogs5_backend_state state;
+    ogs_backend *backend = ogs_backend_new(&ogs_gswin5_ops);
+    const uint16_t expected[] = {0x00E1, 0x00E4, 0x01D9, 0x01DF, 0x01E2,
+                                 0x00E1, 0x01DA, 0x0156, 0x00E1};
+    const int waits[] = {1, 0, 0, 0, 1, 1, 0, 1, 1};
+    CHECK(backend != NULL);
+    if (!backend) return;
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 0x00E4, 0); sb_int(&script, 0); sb_end(&script);
+    for (int sound_type = 0; sound_type < 2; sound_type++) {
+        sb_begin(&script, sound_type ? 0x01DF : 0x01D9, 0);
+        sb_int(&script, 0); sb_strarg(&script, "entry");
+        sb_int(&script, 0); sb_int(&script, 0);
+        sb_int(&script, !sound_type); sb_int(&script, 0); sb_end(&script);
+    }
+    sb_begin(&script, 0x01E2, 0); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 0x01DA, 0); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x0156, 0); sb_int(&script, 591); sb_int(&script, 0); sb_end(&script);
+    sb_begin(&script, 0x00E1, 0); sb_end(&script);
+    sb_begin(&script, 9, 0); sb_end(&script);
+    size_t length = build_pak(data, scw, sb_build(&script, scw));
+    CHECK(ogs5_pak_open(data, length, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_init(&vm, &pak) == OGS2_OK);
+    CHECK(ogs5_vm_start(&vm, "entry") == OGS2_OK);
+    for (size_t index = 0; index < sizeof(expected) / sizeof(expected[0]); index++) {
+        CHECK(ogs5_vm_step(&vm, &event) == OGS2_OK);
+        CHECK(event.opcode == expected[index]);
+        CHECK(event.wait == waits[index]);
+        CHECK(ogs5_opcode_info(expected[index])->wait == waits[index]);
+    }
+    ogs5_vm_free(&vm);
+    ogs5_pak_close(&pak);
+
+    memcpy(wav, "RIFF", 4); put32(wav + 4, sizeof(wav) - 8);
+    memcpy(wav + 8, "WAVEfmt ", 8); put32(wav + 16, 16);
+    put32(wav + 20, 0x00010001); put32(wav + 24, 44100);
+    put32(wav + 28, 88200); put32(wav + 32, 0x00100002);
+    memcpy(wav + 36, "data", 4); put32(wav + 40, 8);
+    memset(wav + 44, 16, 8);
+    CHECK(ogs5_backend_attach(backend->impl, data, length, "entry") == OGS2_OK);
+    CHECK(ogs5_backend_add_pak(backend->impl, sound, build_pak(sound, wav, sizeof(wav))) == OGS2_OK);
+    backend->ops->update(backend->impl, 16);
+    backend->ops->tap(backend->impl, 0, 0);
+    backend->ops->update(backend->impl, 16);
+    ogs5_backend_get_state(backend->impl, &state);
+    CHECK(state.wait_kind == OGS5_WAIT_SE && state.missing_res == 0);
+    ogs5_backend_audio_render(backend->impl, samples, 8);
+    CHECK(samples[0] > samples[14] && samples[14] > 0);
+    backend->ops->update(backend->impl, 16);
+    ogs5_backend_get_state(backend->impl, &state);
+    CHECK(state.wait_kind == OGS5_WAIT_KEY);
+    backend->ops->tap(backend->impl, 0, 0);
+    backend->ops->update(backend->impl, 16);
+    ogs5_backend_get_state(backend->impl, &state);
+    CHECK(state.wait_kind == OGS5_WAIT_KEY && state.events == 9);
+    ogs5_backend_audio_render(backend->impl, samples, 8);
+    CHECK(samples[0] == 0 && samples[14] == 0);
+    ogs_backend_free(backend);
+}
+
 int main(int argc, char **argv)
 {
     uint8_t scw[512], pakbuf[1024];
@@ -296,6 +639,15 @@ int main(int argc, char **argv)
     ogs_backend *be;
 
     expr5_test();
+    index5_test();
+    raw_scw5_test();
+    img5_test();
+    layer5_test();
+    logo5_test();
+    config5_test();
+    control_loop5_test();
+    call5_test();
+    wait5_test();
     CHECK(ogs5_opcode_name(0x0009) != NULL);
     CHECK(ogs5_opcode_name(0x01A8) != NULL);
     CHECK(ogs5_pak_open(pakbuf, pak_len, &pak) == OGS2_OK);
@@ -350,6 +702,20 @@ int main(int argc, char **argv)
         CHECK(ogs5_save_build(&sv2, 0xA5, &built2, &built2_len) == OGS2_OK);
         CHECK(built2_len == built_len &&
               memcmp(built2, built, built_len) == 0);
+        free(built2);
+        built2 = NULL;
+        sv2.seg_sizes[0]--;
+        CHECK(ogs5_save_build(&sv2, 0xA5, &built2, &built2_len) == OGS2_ERR_FORMAT);
+        free(built2);
+        built2 = NULL;
+        sv2.seg_sizes[1]++;
+        CHECK(ogs5_save_build(&sv2, 0xA5, &built2, &built2_len) == OGS2_OK);
+        {
+            ogs5_save changed;
+            CHECK(ogs5_save_parse(built2, built2_len, &changed) == OGS2_OK);
+            CHECK(changed.seg_sizes[0] == 4999 && changed.seg_sizes[1] == 301);
+            ogs5_save_free(&changed);
+        }
         built[built_len - 1] ^= 0xFF; /* 篡改载荷应报错或内容不同 */
         {
             ogs5_save sv3;
@@ -847,6 +1213,8 @@ int main(int argc, char **argv)
                 total_inst += s.inst_count;
                 total_str += s.str_count;
                 total_lbl += s.label_count;
+                for (j = 0; j < s.str_count; j++)
+                    CHECK(ogs5_scw_str(&s, j) != NULL);
                 for (j = 0; j < s.inst_count; j++) {
                     ogs5_inst inst;
                     CHECK(ogs5_scw_inst(&s, j, &inst) == OGS2_OK);

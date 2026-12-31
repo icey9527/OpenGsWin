@@ -116,11 +116,16 @@ def main():
         print(__doc__)
         return 2
     data = Path(sys.argv[1]).read_bytes()
-    if data[:15] != b"GswSys PACK 2.0":
+    if len(data) < 0x1C or data[:15] != b"GswSys PACK 2.0":
         print("不是原版 GswSys PACK 2.0")
         return 1
-    idx_sz, count, data_off = struct.unpack_from("<iii", data, 0x10)
-    idx = lzss(xor_bytes(data[0x1C:0x1C + idx_sz]), count * 0x28)
+    idx_sz, count, data_off = struct.unpack_from("<III", data, 0x10)
+    idx = data[0x1C:0x1C + (idx_sz or count * 0x28)]
+    if idx_sz:
+        idx = lzss(xor_bytes(idx), count * 0x28)
+    if len(idx) != count * 0x28:
+        print("索引长度不符")
+        return 1
     entries = []
     for i in range(count):
         e = idx[i * 0x28:(i + 1) * 0x28]

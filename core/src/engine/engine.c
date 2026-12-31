@@ -359,9 +359,10 @@ struct ogs2_engine {
     int64_t onkey_idle_ms;
     int last_hover_x, last_hover_y; /* ONKEY kind2 鼠标位移判定 */
     int movie_active;
-    int movie_x0, movie_y0, movie_dx, movie_dy, movie_x1, movie_y1;
+    int64_t movie_x_fp, movie_y_fp;
+    int movie_dx, movie_dy, movie_x1, movie_y1;
     int movie_click_skip;
-    int movie_t_ms;
+    int movie_accum_ms;
     struct { int x,y,w,h,sx,sy; } thumbs[64];
     int thumb_count;
     char deferred_bgm[2][64];
@@ -2253,6 +2254,39 @@ static void draw_confirm(ogs2_engine *eng)
     ogs2_fb_blit_rect(&eng->fb, &eng->confirm_img, 418, 290,
                       72, eng->confirm_hover == 1 ? 330 : 306, 70, 27, 0);
 }
+
+static void movie_finish(ogs2_engine *eng)
+{
+    eng->bg_src_x = eng->movie_x1;
+    eng->bg_src_y = eng->movie_y1;
+    eng->movie_active = 0;
+    eng->frame_dirty = 1;
+}
+
+static void movie_advance(ogs2_engine *eng, uint32_t dt_ms)
+{
+    int64_t elapsed = (int64_t)eng->movie_accum_ms + dt_ms;
+    int64_t ticks = elapsed / 20;
+    int64_t src_x, src_y;
+    eng->movie_accum_ms = (int)(elapsed % 20);
+    if (!ticks)
+        return;
+    eng->movie_x_fp += ticks * eng->movie_dx;
+    eng->movie_y_fp += ticks * eng->movie_dy;
+    src_x = eng->movie_x_fp >> 16;
+    src_y = eng->movie_y_fp >> 16;
+    if ((eng->movie_dx > 0 && src_x >= eng->movie_x1) ||
+        (eng->movie_dx < 0 && src_x <= eng->movie_x1) ||
+        (eng->movie_dy > 0 && src_y >= eng->movie_y1) ||
+        (eng->movie_dy < 0 && src_y <= eng->movie_y1)) {
+        movie_finish(eng);
+    } else if (src_x != eng->bg_src_x || src_y != eng->bg_src_y) {
+        eng->bg_src_x = (int)src_x;
+        eng->bg_src_y = (int)src_y;
+        eng->frame_dirty = 1;
+    }
+}
+
 static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
     switch (ev->opcode) {
@@ -2727,21 +2761,22 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         break;
     case 186: /* MOVIE 实为 BG 平移 x0,y0,dx,dy,x1,y1,clickSkip */
         eng->window_visible = 0;
-        eng->movie_x0 = arg_seq(ev, 0, 0);
-        eng->movie_y0 = arg_seq(ev, 1, 0);
+        if (eng->skip_mode == 2)
+            break;
         eng->movie_dx = arg_seq(ev, 2, 0);
         eng->movie_dy = arg_seq(ev, 3, 0);
         eng->movie_x1 = arg_seq(ev, 4, 0);
         eng->movie_y1 = arg_seq(ev, 5, 0);
         eng->movie_click_skip = arg_seq(ev, 6, 0);
-        eng->bg_src_x = eng->movie_x0;
-        eng->bg_src_y = eng->movie_y0;
-        if (eng->skip_mode == 2) {
-            eng->bg_src_x = eng->movie_x1;
-            eng->bg_src_y = eng->movie_y1;
+        if (eng->skip_mode || (!eng->movie_dx && !eng->movie_dy)) {
+            movie_finish(eng);
         } else {
+            eng->bg_src_x = arg_seq(ev, 0, 0);
+            eng->bg_src_y = arg_seq(ev, 1, 0);
+            eng->movie_x_fp = (int64_t)eng->bg_src_x * 65536;
+            eng->movie_y_fp = (int64_t)eng->bg_src_y * 65536;
             eng->movie_active = 1;
-            eng->movie_t_ms = 0;
+            eng->movie_accum_ms = 0;
         }
         break;
     default:
@@ -3143,28 +3178,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (eng->waiting_title || eng->confirm_kind || eng->backlog_active)
         return;
     if (eng->movie_active) {
-        int distx = eng->movie_x1 - eng->movie_x0;
-        int disty = eng->movie_y1 - eng->movie_y0;
-        int total = distx < 0 ? -distx : distx;
-        int ty = disty < 0 ? -disty : disty;
-        int speed = eng->movie_dx < 0 ? -eng->movie_dx : eng->movie_dx;
-        int sy2 = eng->movie_dy < 0 ? -eng->movie_dy : eng->movie_dy;
-        if (ty > total) total = ty;
-        if (sy2 > speed) speed = sy2;
-        if (speed <= 0) speed = 4;
-        eng->movie_t_ms += (int)dt_ms;
-        {
-            int moved = speed * eng->movie_t_ms / 25;
-            if (moved >= total) {
-                eng->bg_src_x = eng->movie_x1;
-                eng->bg_src_y = eng->movie_y1;
-                eng->movie_active = 0;
-            } else if (total > 0) {
-                eng->bg_src_x = eng->movie_x0 + distx * moved / total;
-                eng->bg_src_y = eng->movie_y0 + disty * moved / total;
-            }
-        }
-        eng->frame_dirty = 1;
+        movie_advance(eng, dt_ms);
         if (eng->movie_active)
             return;
     }
@@ -3416,7 +3430,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             continue;
         }
         if (st == OGS2_VM_EVENT) {
-            if (ev.opcode == 103) { /* MSG */
+            if (ev.opcode == 103 || ev.opcode == 104) { /* MSG */
                 ogs2_textbox_set(&eng->box, ev.text, ev.text_len,
                                  eng->settings.encoding);
                 eng->window_visible = 1;
@@ -3975,7 +3989,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
                 eng->waiting_title = 0; /* 读失败退出画面 */
             }
         } else if (in_rect(x, y, 418, 290, 70, 27)) {
-            eng->title_cursor = 102;
+            eng->title_hover = -1;
             eng->title_confirm_slot = -1; /* 否：只关框 */
             play_ui_se(eng, "SSE002");
         }
@@ -4020,6 +4034,8 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
             }
         } else if (info.exists) {
             eng->title_confirm_slot = slot;
+            eng->title_cursor = 101;
+            eng->title_hover = -1;
         }
         return;
     }
@@ -4605,11 +4621,8 @@ return;
 }
 if (eng->window_hidden) { eng->window_hidden = 0; return; }
 if (eng->movie_active) {
-if (eng->movie_click_skip) {
-eng->bg_src_x = eng->movie_x1;
-eng->bg_src_y = eng->movie_y1;
-eng->movie_active = 0;
-}
+if (eng->movie_click_skip)
+    movie_finish(eng);
 return;
 }
 if (eng->anim_active)
@@ -4748,6 +4761,7 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
     if (eng->waiting_title) {
         if (eng->title_confirm_slot >= 0) {
             eng->title_confirm_slot = -1; /* 右键只关确认框 */
+            eng->title_hover = -1;
             play_ui_se(eng, "SSE002");
             return;
         }
@@ -7055,6 +7069,10 @@ int ogs2_engine_cursor_confirm(ogs2_engine *eng)
     }
     if (eng->waiting_title) {
         int cx, cy;
+        if (eng->title_save_stay_until) {
+            ogs2_engine_tap(eng, 0, 0);
+            return 1;
+        }
         if (!title_code_center(eng, eng->title_hover, &cx, &cy))
             return 0;
         ogs2_engine_tap(eng, cx, cy);

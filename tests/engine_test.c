@@ -315,6 +315,62 @@ static int test_save_load(void *user, int slot,
     return 1;
 }
 
+static void test_movie(void)
+{
+    const char *strings[] = {"STRIP", "after"};
+    const uint32_t ops[] = {118, 82, 186, 82, 104, 2};
+    const int moves[][7] = {
+        {0, 0, 2 * 65536, 0, 6, 0, 0},
+        {4, 0, -32768, 0, 2, 0, 0},
+        {0, 0, 65536, 0, 6, 0, 1},
+        {0, 0, 65536, 0, 6, 0, 0}
+    };
+    size_t image_len;
+    uint8_t *image = make_grp_solid(7, 1, 24, 0, 0, 255, 255, &image_len);
+    image[40 + 2 * 3] = 0;
+    image[40 + 2 * 3 + 2] = 255;
+    for (int variant = 0; variant < 4; variant++) {
+        tbuf bodies[6] = {{0}};
+        size_t script_len, pak_len;
+        ogs2_engine *engine = ogs2_engine_new();
+        tb_arg_str(&bodies[0], 0);
+        tb_arg_int(&bodies[1], variant == 3);
+        for (int arg = 0; arg < 7; arg++)
+            tb_arg_int(&bodies[2], moves[variant][arg]);
+        tb_arg_int(&bodies[3], 0);
+        tb32(&bodies[4], 1);
+        tb32(&bodies[4], UINT32_MAX);
+        uint8_t *script = make_scw(ops, bodies, 6, strings, 2, &script_len);
+        pak_entry_in entries[] = {{"PAN", script, script_len}, {"STRIP", image, image_len}};
+        uint8_t *pak = make_pak(entries, 2, &pak_len);
+        CHECK(ogs2_engine_add_pak(engine, OGS2_PAK_OTHER, pak, pak_len) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(engine, "PAN") == OGS2_OK);
+        ogs2_engine_update(engine, 0);
+        if (variant < 3) {
+            CHECK(!ogs2_engine_msg_active(engine));
+            ogs2_engine_tap(engine, 400, 300);
+            if (variant < 2) {
+                ogs2_engine_update(engine, 19);
+                CHECK(px_at(ogs2_engine_frame(engine), 0, 0) == 0x001f);
+                ogs2_engine_update(engine, 1);
+                if (variant == 0)
+                    CHECK(px_at(ogs2_engine_frame(engine), 0, 0) == 0xf800);
+                ogs2_engine_update(engine, 39);
+                CHECK(!ogs2_engine_msg_active(engine));
+            }
+            ogs2_engine_update(engine, 1);
+        }
+        CHECK(ogs2_engine_msg_active(engine));
+        CHECK(ogs2_engine_backlog_count(engine) == 1);
+        CHECK(px_at(ogs2_engine_frame(engine), 0, 0) == (variant == 1 ? 0xf800 : 0x001f));
+        ogs2_engine_free(engine);
+        free(pak);
+        free(script);
+        for (int pos = 0; pos < 6; pos++) free(bodies[pos].d);
+    }
+    free(image);
+}
+
 static void test_layers(void)
 {
     /* 脚本 T1: BG 蓝 + CHARA 红(visible 省略) + END */
@@ -2876,6 +2932,11 @@ static void test_ui_state_machine(void)
         ogs2_engine_tap(e, 400, 300);                /* 点按退出停留 */
         CHECK(ogs2_engine_title_active(e) == 0);
         CHECK(ogs2_engine_msg_active(e));
+        CHECK(ogs2_engine_command(e, 1) == 1);
+        ogs2_engine_tap(e, 200, 165);
+        CHECK(test_write_count == 2);
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);
+        CHECK(ogs2_engine_title_active(e) == 0);
         /* 再进读档：确认槽方向/取消只关框/返回退出 */
         CHECK(ogs2_engine_command(e, 2) == 1);
         ogs2_engine_tap(e, 730, 140);                /* 页码保留1,切回页0 */
@@ -2883,6 +2944,15 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_cursor_move(e, -1) == 1);  /* cursor是上->否 */
         CHECK(ogs2_engine_cursor_confirm(e) == 1);   /* 否只关框 */
         CHECK(ogs2_engine_title_active(e) == 1);
+        CHECK(ogs2_engine_cursor_confirm(e) == 0);
+        ogs2_engine_tap(e, 200, 165);
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);
+        CHECK(ogs2_engine_title_active(e) == 1);
+        ogs2_engine_tap(e, 200, 165);
+        ogs2_engine_hover(e, 346, 303);
+        ogs2_engine_cancel(e, 400, 300);
+        CHECK(ogs2_engine_cursor_confirm(e) == 0);
         ogs2_engine_cancel(e, 400, 300);
         CHECK(ogs2_engine_title_active(e) == 0);
         ogs2_engine_free(e);
@@ -3873,6 +3943,7 @@ int main(int argc, char **argv)
     test_lifecycle2();
     test_logo_system_load();
     test_text();
+    test_movie();
     test_layers();
     test_window_frame();
     test_chip_alpha_mode();

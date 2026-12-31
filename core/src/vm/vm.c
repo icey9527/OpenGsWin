@@ -2113,8 +2113,8 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                     continue; /* SEL_END 本身 */
                 /* 选择肢块内只有 SEL_ITEM(148)/条件等，跨过其它
                    阻塞类指令说明不在块内，放弃回退 */
-                if (instr.opcode == 103 || instr.opcode == 78 ||
-                    instr.opcode == 88)
+                if (instr.opcode == 103 || instr.opcode == 104 ||
+                    instr.opcode == 78 || instr.opcode == 88)
                     break;
             }
         }

@@ -28,6 +28,7 @@ typedef enum ogs2_audio_kind {
 typedef struct ogs2_audio ogs2_audio;
 
 ogs2_audio *ogs2_audio_new(void);
+ogs2_audio *ogs2_audio_new_with_se_slots(int slots);
 void ogs2_audio_free(ogs2_audio *audio);
 
 /* 播放一段资源（data 复制持有，调用方随后可释放）。fade_ms>0 淡入

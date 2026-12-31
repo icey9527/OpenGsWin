@@ -365,60 +365,49 @@ ogs2_err ogs5_vm_start(ogs5_vm *vm, const char *entry_script)
     return OGS2_OK;
 }
 
-static int is_wait_op(uint16_t op)
+static void pop_script(ogs5_vm *vm)
 {
-    switch (op) {
-    case 0x00DF: /* WAIT */
-    case 0x00E1: /* KEY_WAIT */
-    case 0x00E4: /* STAFF_WAIT */
-    case 0x019B: /* BG_WAIT */
-    case 0x01A8: /* MSG */
-    case 0x01A9: /* MSG_V */
-    case 0x01CD: /* SEL_END */
-    case 0x01DA: /* SE_WAIT */
-    case 0x01E2: /* SE_WAIT_ALL */
-    case 0x0202: /* MENU_SEL */
-    case 0x0186: /* BG（淡入阻塞） */
-    case 0x0191: /* BG_FADE */
-    case 0x0168: /* FADE */
-    case 0x017D: /* SPR_SHOW */
-        return 1;
-    case 0x028B: /* SAVE_DRAW（确认对话框） */
-    case 0x028C: /* LOAD_UI */
-        return 1;
-    default:
-        return 0;
-    }
+    ogs5_frame *frame = &vm->frames[--vm->depth];
+    ogs5_scw_free(&frame->scw);
+    vm->if_depth = vm->depth ? frame->caller_if.depth : 0;
+    for (int level = 0; level < vm->if_depth; level++)
+        vm->if_stack[level] = frame->caller_if.taken[level];
+    vm->done = vm->depth == 0;
 }
 
 ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
 {
     ogs5_frame *fr;
     ogs5_inst inst;
+    const ogs5_op_info *info;
     ogs2_err err;
+    unsigned remaining = 4096;
     int a;
 
     if (!vm || !ev)
         return OGS2_ERR_INVAL;
+next_instruction:
     memset(ev, 0, sizeof(*ev));
     if (vm->done || vm->depth == 0) {
         vm->done = 1;
         return OGS2_OK;
     }
+    if (!remaining)
+        return OGS2_OK;
     fr = &vm->frames[vm->depth - 1];
     if (fr->ip >= fr->scw.inst_count) { /* 脚本跑完 = RET_SCR */
-        ogs5_scw_free(&fr->scw);
-        vm->depth--;
-        if (vm->depth == 0)
-            vm->done = 1;
-        return ogs5_vm_step(vm, ev);
+        pop_script(vm);
+        goto next_instruction;
     }
+    remaining--;
     err = ogs5_scw_inst(&fr->scw, fr->ip, &inst);
     if (err != OGS2_OK)
         return err;
     vm->steps++;
     ev->opcode = inst.opcode;
-    ev->name = ogs5_opcode_name(inst.opcode);
+    info = ogs5_opcode_info(inst.opcode);
+    ev->name = info ? info->name : NULL;
+    ev->wait = info ? info->wait : 0;
     strncpy(ev->script, fr->script, 64);
     ev->inst_index = fr->ip;
     ev->arg_count = inst.arg_count;
@@ -432,39 +421,31 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
 
     switch (inst.opcode) {
     case 0x0009: /* END */
-        ogs5_scw_free(&fr->scw);
-        vm->depth--;
-        if (vm->depth == 0)
-            vm->done = 1;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        pop_script(vm);
+        goto next_instruction;
     case 0x00C8: /* SET：赋值已在表达式求值完成 */
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01BD: /* GOTO @label */
         if (ev->args[0].s) {
             int at = ogs5_scw_label(&fr->scw, ev->args[0].s);
             if (at < 0) return OGS2_ERR_FORMAT;
             fr->ip = (uint32_t)at;
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01BE: /* GOTO_IF cond, @label */
         if (ev->arg_count >= 2 && ev->args[0].i != 0 && ev->args[1].s) {
             int at = ogs5_scw_label(&fr->scw, ev->args[1].s);
             if (at < 0) return OGS2_ERR_FORMAT;
             fr->ip = (uint32_t)at;
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01BF: /* IF：压栈记录分支是否已执行（原版 sub_41A082/41A16B） */
         if (vm->if_depth < 31) /* 原版 taken 栈上限 31 */
             vm->if_stack[vm->if_depth++] =
                 (ev->arg_count >= 1 && ev->args[0].i != 0) ? 1 : 0;
         if (ev->arg_count >= 1 && ev->args[0].i == 0 && inst.ctrl[2] > 0)
             fr->ip = (uint32_t)inst.ctrl[2]; /* 下一 ELIF/ELSE/ENDIF */
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C0: /* ELIF：已有分支执行过则整段跳过，否则判条件 */
         if (vm->if_depth > 0 && vm->if_stack[vm->if_depth - 1]) {
             if (inst.ctrl[2] > 0)
@@ -475,8 +456,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         } else if (inst.ctrl[2] > 0) {
             fr->ip = (uint32_t)inst.ctrl[2];
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C1: /* ELSE：已有分支执行过则跳 ENDIF */
         if (vm->if_depth > 0 && vm->if_stack[vm->if_depth - 1]) {
             if (inst.ctrl[2] > 0)
@@ -484,38 +464,28 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         } else if (vm->if_depth > 0) {
             vm->if_stack[vm->if_depth - 1] = 1;
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C2: /* ENDIF */
         if (vm->if_depth > 0)
             vm->if_depth--;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C4: /* GOTO_LBL "script"：压栈调用 */
         if (vm->depth >= OGS5_CALL_MAX)
             return OGS2_ERR_RANGE;
         if (!ev->args[0].s)
             return OGS2_ERR_FORMAT;
-        err = load_frame(vm, vm->depth, ev->args[0].s);
+        err = ogs5_vm_push_script(vm, ev->args[0].s);
         if (err != OGS2_OK) { /* 如 SysSceneMode02 包内缺失：容忍跳过 */
             vm->missing_scripts++;
-            memset(ev, 0, sizeof(*ev));
-            return ogs5_vm_step(vm, ev);
         }
-        vm->depth++;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C3: /* CALL_SCR "script"：不压栈替换 */
         if (!ev->args[0].s)
             return OGS2_ERR_FORMAT;
         err = load_frame(vm, vm->depth - 1, ev->args[0].s);
-        if (err != OGS2_OK) {
+        if (err != OGS2_OK)
             vm->missing_scripts++;
-            memset(ev, 0, sizeof(*ev));
-            return ogs5_vm_step(vm, ev);
-        }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x0223: /* ENTRY_SCR "script"：登记入口（dispatch 547）后替换执行 */
         if (!ev->args[0].s)
             return OGS2_ERR_FORMAT;
@@ -545,17 +515,11 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
             vm->sel_count = 0;
             vm->reset_pending = 1; /* 后端 reset_all (418c67) */
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01C6: /* RET_SCR：栈空原版报错后 Advance 继续，不停机 */
-        if (vm->depth <= 1) {
-            memset(ev, 0, sizeof(*ev));
-            return ogs5_vm_step(vm, ev);
-        }
-        ogs5_scw_free(&fr->scw);
-        vm->depth--;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        if (vm->depth > 1)
+            pop_script(vm);
+        goto next_instruction;
     case 0x01C7: /* RET_MAIN：回根帧继续（真包 Main->SysReset->RET_MAIN
                      回 Main 下一条确证；伪 C 清深度后由根上下文恢复） */
     case 0x01C8: /* RET_RESET：清栈 + 后端 reset_all (418c67) */
@@ -571,14 +535,12 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         vm->sel_count = 0;
         if (inst.opcode == 0x01C8)
             vm->reset_pending = 1;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01CC: /* SEL_START */
         vm->sel_active = 1;
         vm->sel_waiting = 0; /* 二次收集不带旧等待 */
         vm->sel_count = 0;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01CE: /* SEL_ITEM "text", @label, ~ */
         if (vm->sel_active && vm->sel_count < OGS5_SEL_MAX) {
             int i = vm->sel_count++;
@@ -587,12 +549,10 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
                     ev->arg_count > 1 && ev->args[1].s ? ev->args[1].s : "",
                     127);
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     case 0x01CD: /* SEL_END：等待选择 */
         vm->sel_active = 0;
         vm->sel_waiting = 1;
-        ev->wait = 1;
         return OGS2_OK;
     case 0x00C9: { /* FLAG_FILL kind,start,count,val（dispatch 201） */
         int kind = (ev->arg_count > 0 && ev->args[0].i != 0) ? 4 : 2;
@@ -608,8 +568,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
                  : (int)((int64_t)start + count);
         for (i = lo; i < hi; i++)
             arr[i] = val;
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     }
     case 0x00CC: { /* STR_FILL kind,start,count：清空字符串槽（dispatch 204） */
         int kind = (ev->arg_count > 0 && ev->args[0].i != 0) ? 0x40 : 0x20;
@@ -625,8 +584,7 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
             if (slot)
                 slot[0] = 0;
         }
-        memset(ev, 0, sizeof(*ev));
-        return ogs5_vm_step(vm, ev);
+        goto next_instruction;
     }
     case 0x01C9: /* SCENE "标题"：记录后仍抛事件（存档标题/鉴赏用） */
         if (ev->args[0].s) {
@@ -635,7 +593,6 @@ ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
         }
         return OGS2_OK;
     default:
-        ev->wait = is_wait_op(inst.opcode);
         vm->stub_count++;
         return OGS2_OK;
     }
@@ -660,11 +617,17 @@ ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index)
 ogs2_err ogs5_vm_push_script(ogs5_vm *vm, const char *script)
 {
     ogs2_err err;
+    ogs5_if_state *caller;
     if (!vm || !script || vm->depth >= OGS5_CALL_MAX)
         return OGS2_ERR_INVAL;
     err = load_frame(vm, vm->depth, script);
     if (err != OGS2_OK)
         return err;
+    caller = &vm->frames[vm->depth].caller_if;
+    caller->depth = (uint8_t)vm->if_depth;
+    for (int level = 0; level < vm->if_depth; level++)
+        caller->taken[level] = (uint8_t)vm->if_stack[level];
+    vm->if_depth = 0;
     vm->depth++;
     vm->done = 0;
     return OGS2_OK;

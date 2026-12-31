@@ -47,6 +47,50 @@ static int negative_tests(void)
     ogs2_scw scw;
     int fails = 0;
 
+    uint8_t raw_pak[0x1c + 0x28 + 1] = "GswSys PACK 2.0";
+    ogs2_pak_entry entry;
+    raw_pak[0x14] = 1;
+    raw_pak[0x18] = sizeof(raw_pak) - 1;
+    raw_pak[0x1c] = 'T';
+    raw_pak[0x1c + 0x24] = 1;
+    raw_pak[sizeof(raw_pak) - 1] = 42;
+    if (ogs2_pak_open(raw_pak, sizeof(raw_pak), &pak) != OGS2_OK ||
+        ogs2_pak_find(&pak, "T", &entry) != OGS2_OK ||
+        entry.size != 1 || entry.data[0] != 42)
+        fails++;
+    ogs2_pak_close(&pak);
+    raw_pak[0x18] = 0x1c;
+    if (ogs2_pak_open(raw_pak, sizeof(raw_pak) - 2, &pak) == OGS2_OK)
+        fails++;
+    ogs2_pak_close(&pak);
+    uint8_t stored[0x1c + 0x30 + 1] = "OGS2 PACK 1.0";
+    stored[0x14] = 1;
+    stored[0x18] = sizeof(stored) - 1;
+    stored[0x1c + 0x24] = 1;
+    stored[0x1c + 0x28] = 2;
+    if (ogs2_pak_open(stored, sizeof(stored), &pak) == OGS2_OK)
+        fails++;
+    ogs2_pak_close(&pak);
+
+    uint8_t mixed[0x1c + 2 * 0x30 + 2] = "OGS2 PACK 1.0";
+    uint8_t *first = mixed + 0x1c;
+    uint8_t *second = first + 0x30;
+    mixed[0x14] = 2;
+    mixed[0x18] = sizeof(mixed) - 2;
+    memcpy(first, "broken", 6);
+    first[0x24] = first[0x28] = first[0x2c] = 1;
+    memcpy(second, "abcdefghijklmnopqrstuvwxyz012345", 32);
+    second[0x20] = second[0x24] = second[0x28] = 1;
+    mixed[sizeof(mixed) - 2] = 7;
+    mixed[sizeof(mixed) - 1] = 42;
+    if (ogs2_pak_open(mixed, sizeof(mixed), &pak) != OGS2_OK ||
+        ogs2_pak_find(&pak, "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", &entry) != OGS2_OK ||
+        entry.size != 1 || entry.data[0] != 42 || pak.cache ||
+        ogs2_pak_find(&pak, "abcdefghijklmnopqrstuvwxyz0123456", &entry) != OGS2_ERR_RANGE ||
+        ogs2_pak_find(&pak, "BROKEN", &entry) != OGS2_ERR_FORMAT)
+        fails++;
+    ogs2_pak_close(&pak);
+
     if (ogs2_pak_open(bad_magic, sizeof(bad_magic), &pak) == OGS2_OK)
         fails++;
     if (ogs2_pak_open(bad_magic, 8, &pak) == OGS2_OK)
