@@ -129,10 +129,15 @@ typedef struct chip {
     char desc_buf[256]; /* 读档恢复的说明文自有副本 */
 } chip;
 
+/* [effect] 图层三分离（FUN_004065d0/00410010/00410120）：
+   surface=sprites[slot].img（SPRITE 直写面，不登记名、不绘制）；
+   名字=槽名（bg/chara/slot2/overlay/slot4/mask_name，410120 登记，
+   空槽判断看名字不看 surface）；可见层=bg/chara/overlay 副本+
+   has 与 visible（BG/CHARA/BG_FADE/ANIM 才提交显示）。 */
 typedef struct sprite {
-    ogs2_image img;
-    int has;      /* SPRITE 已加载（原版只加载不绘制） */
-    int visible;  /* ANIM 已使其显示 */
+    ogs2_image img; /* surface */
+    int has;      /* surface 已加载（SPRITE 只加载不绘制） */
+    int visible;  /* ANIM 已使其显示（可见层） */
     int alpha;    /* ANIM 全局 alpha 0..255 */
     int blur;     /* ANIM type2/3/5 水平盒模糊半径，alpha+2r=256 */
     int blur_pixel_alpha; /* type5=1 逐像素(0x10021)，type2/3=0 仅全局(0x10001) */
@@ -140,7 +145,6 @@ typedef struct sprite {
                         type5 mode0x10021 清除（逐像素 alpha） */
     int dst_x, dst_y;
     int src_x, src_y;
-    char name[64];
 } sprite;
 
 struct ogs2_engine {
@@ -152,22 +156,24 @@ struct ogs2_engine {
     ogs2_fb fb;
     ogs2_fb prev_fb;      /* EFFECT 转场前的画面快照 */
     ogs2_fb scratch_fb;   /* 矩形转场时保存矩形外像素 */
-    ogs2_image bg;        /* slot0 */
-    char bg_name[64];
+    ogs2_image bg;        /* slot0 可见层（场景面副本） */
+    char bg_name[64];     /* slot0 槽名 */
     int bg_dst_x, bg_dst_y, bg_src_x, bg_src_y;
-    int has_bg;
-    ogs2_image chara;     /* slot1 脸图，左下对齐 */
-    char chara_name[64];
+    int has_bg;           /* 可见层有图 */
+    ogs2_image chara;     /* slot1 脸图可见层，左下对齐 */
+    char chara_name[64];  /* slot1 槽名 */
     int has_chara;
     int chara_visible;
-    ogs2_image overlay;   /* slot3 BG_FADE 覆盖图 */
-    char overlay_name[64];
-    int has_overlay;
+    char slot2_name[64];  /* slot2 槽名（122 登记/BG 清，SPRITE 不写） */
+    ogs2_image overlay;   /* slot3 BG_FADE 覆盖可见层 */
+    char overlay_name[64]; /* slot3 槽名（空槽判断依据） */
+    int has_overlay;      /* 可见层有图（非空槽判断） */
     int overlay_x, overlay_y;
-    int overlay_alpha;    /* 首次覆盖（slot3 空）原版压暗 128，后续 255 */
-    ogs2_image mask;      /* slot5 掩膜，不直接绘制 */
-    int has_mask;
-    char mask_name[64];
+    int overlay_alpha;    /* 首次覆盖（slot3 名空）原版压暗 128，后续 255 */
+    char slot4_name[64];  /* slot4 槽名（133 登记/134 清，SPRITE 不写） */
+    ogs2_image mask;      /* slot5 掩膜 surface，不直接绘制 */
+    int has_mask;         /* surface 有图 */
+    char mask_name[64];   /* slot5 槽名 */
     char menu_atlas_name[64];
     sprite sprites[8];    /* SPRITE slot 0..7（原版越界照写，移植开 8） */
     ogs2_image menu_atlas;
@@ -1272,6 +1278,42 @@ static void set_image(ogs2_engine *eng, ogs2_image *dst, int *has,
     }
 }
 
+/* 图像克隆（surface 与可见层各持一份，单块 px+alpha+index 布局
+   与 ogs2_grp_decode 一致，ogs2_image_free 只释放 px）。 */
+static int image_clone(ogs2_image *dst, const ogs2_image *src)
+{
+    size_t pixels, extra = 0;
+    uint16_t *px;
+    if (!src->px || src->width <= 0 || src->height <= 0)
+        return 0;
+    pixels = (size_t)src->width * (size_t)src->height;
+    if (src->alpha) extra += pixels;
+    if (src->index) extra += pixels;
+    px = (uint16_t *)malloc(pixels * 2 + extra);
+    if (!px)
+        return 0;
+    memcpy(px, src->px, pixels * 2);
+    ogs2_image_free(dst);
+    *dst = *src;
+    dst->px = px;
+    dst->alpha = src->alpha ? (uint8_t *)(px + pixels) : NULL;
+    if (src->alpha)
+        memcpy(dst->alpha, src->alpha, pixels);
+    dst->index = src->index
+        ? (uint8_t *)(px + pixels) + (src->alpha ? pixels : 0) : NULL;
+    if (src->index)
+        memcpy(dst->index, src->index, pixels);
+    return 1;
+}
+/* 可见层图同步到 slot surface（BG/CHARA/BG_FADE/MASK 登记加载时
+   原版同一 surface；SPRITE 只改 surface 不反向同步可见层）。 */
+static void surface_sync(ogs2_engine *eng, int slot, const ogs2_image *img)
+{
+    if (slot < 0 || slot >= 8)
+        return;
+    eng->sprites[slot].has = image_clone(&eng->sprites[slot].img, img);
+}
+
 /* 上一选择肢快照：pending 在选择入口拍，选中提交为 prev。 */
 static void snap_clear(struct prev_choice_snap *sn)
 {
@@ -1334,6 +1376,9 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
                   strlen(sn->overlay_name));
     else { eng->has_overlay = 0; eng->overlay_name[0] = 0; }
     eng->overlay_alpha = sn->overlay_alpha;
+    if (eng->has_bg) surface_sync(eng, 0, &eng->bg);
+    if (eng->has_chara) surface_sync(eng, 1, &eng->chara);
+    if (eng->has_overlay) surface_sync(eng, 3, &eng->overlay);
     eng->window_visible = sn->window_visible;
     eng->backlog_count = sn->backlog_count;
     eng->backlog_next = sn->backlog_next;
@@ -1422,6 +1467,7 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     ogs2_image_free(&eng->menu_atlas);
     eng->has_bg = eng->has_chara = eng->has_overlay = eng->has_mask = 0;
     eng->bg_name[0] = eng->chara_name[0] = eng->overlay_name[0] = 0;
+    eng->slot2_name[0] = eng->slot4_name[0] = 0;
     eng->mask_name[0] = 0;
     eng->sysg400_active = 0; eng->skip_mode = 0;
     set_auto_mode(eng, 0); /* cfg13/15 镜像随 auto 关清（原版
@@ -1459,7 +1505,6 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->ptr_valid = 0;
     for (i = 0; i < 8; i++) {
         eng->sprites[i].has = eng->sprites[i].visible = 0;
-        eng->sprites[i].name[0] = 0;
         eng->sprites[i].alpha = 255; eng->sprites[i].blur = 0;
         eng->sprites[i].dst_x = eng->sprites[i].dst_y = 0;
         eng->sprites[i].src_x = eng->sprites[i].src_y = 0;
@@ -2487,10 +2532,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                只隐藏不释放：新 BG 不透明覆盖旧 sprite 视觉，
                ANIM 再显示时图还在。slot2/3 名字按原版清空。 */
             { int si; for (si = 0; si < 8; si++)
-                eng->sprites[si].visible = 0;
-              eng->sprites[2].name[0] = 0;
-              eng->sprites[3].name[0] = 0; }
-            eng->has_overlay = 0;
+                eng->sprites[si].visible = 0; }
+            eng->slot2_name[0] = 0; /* 410120(0) 递归清 slot2/3 名 */
+            eng->has_overlay = 0;   /* 可见覆盖层清，slot3 surface 保留 */
             eng->overlay_name[0] = 0;
             ogs2_image_free(&eng->overlay);
             eng->thumb_count = 0;
@@ -2507,15 +2551,26 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->bg_dst_y = arg_seq(ev, 2, 0);
             eng->bg_src_x = arg_seq(ev, 3, 0);
             eng->bg_src_y = arg_seq(ev, 4, 0);
+            /* slot0 surface 与可见 BG 同图同矩形（ANIM type3/4/5/10
+               画 surface，旧 sprite 残留会盖错图） */
+            surface_sync(eng, 0, &eng->bg);
+            eng->sprites[0].dst_x = eng->bg_dst_x;
+            eng->sprites[0].dst_y = eng->bg_dst_y;
+            eng->sprites[0].src_x = eng->bg_src_x;
+            eng->sprites[0].src_y = eng->bg_src_y;
         }
         break;
     }
-    case 119: { /* SPRITE: slot,name,dstX,dstY,srcX,srcY；只加载不绘制，
-                   ANIM(244) 才显示（原版 sub_4065d0 无绘制） */
+    case 119: { /* SPRITE: slot,name,dstX,dstY,srcX,srcY。
+                   FUN_004065d0 直写 slot surface+矩形，不经
+                   410100/410120：不登记槽名、不绘制。别名槽
+                   0/1/3 的可见层（BG/脸图/覆盖）不动，立即可见
+                   是旧移植 bug；slot5 掩膜无可见层，surface
+                   同步到 mask 供 EFFECT 掩膜混合（名字不动）。 */
         int slot = ev->args[0];
         if (slot >= 0 && slot < 8 &&
             load_image(eng, &eng->sprites[slot].img, ev->text,
-                       ev->text_len, eng->sprites[slot].name)) {
+                       ev->text_len, NULL)) {
             eng->sprites[slot].has = 1;
             eng->sprites[slot].visible = 0;
             eng->sprites[slot].alpha = 255;
@@ -2525,18 +2580,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->sprites[slot].dst_y = arg_seq(ev, 3, 0);
             eng->sprites[slot].src_x = arg_seq(ev, 4, 0);
             eng->sprites[slot].src_y = arg_seq(ev, 5, 0);
-            /* slot surface 别名：0=BG面 1=脸图面 3=覆盖面 5=掩膜面，
-               替换该层图像但不更新槽名（原版只写 surface）。 */
-            if (slot == 0 || slot == 1 || slot == 3 || slot == 5) {
-                ogs2_image img;
-                memset(&img, 0, sizeof(img));
-                if (load_image(eng, &img, ev->text, ev->text_len, NULL)) {
-                    if (slot == 0) { ogs2_image_free(&eng->bg); eng->bg = img; eng->has_bg = 1; }
-                    if (slot == 1) { ogs2_image_free(&eng->chara); eng->chara = img; eng->has_chara = 1; eng->chara_visible = 1; }
-                    if (slot == 3) { ogs2_image_free(&eng->overlay); eng->overlay = img; eng->has_overlay = 1; eng->overlay_alpha = 255; }
-                    if (slot == 5) { ogs2_image_free(&eng->mask); eng->mask = img; eng->has_mask = 1; }
-                }
-            }
+            if (slot == 5)
+                eng->has_mask =
+                    image_clone(&eng->mask, &eng->sprites[5].img);
         }
         break;
     }
@@ -2546,8 +2592,10 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         break;
     case 120: case 121: /* MASK: name，slot5 掩膜源，不绘制 */
         if (load_image(eng, &eng->mask, ev->text, ev->text_len,
-                       eng->mask_name))
+                       eng->mask_name)) {
             eng->has_mask = 1;
+            surface_sync(eng, 5, &eng->mask);
+        }
         break;
     case 126: /* EFFECT: type,flag,opt2软边,opt3速度档 */
         start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
@@ -2559,7 +2607,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                    slot2 再转场；本移植近似为单段（覆盖层 alpha255
                    压全 BG），真 SCR mode 恒省略，未确证等价。 */
         char buf[64];
-        int was_empty = !eng->has_overlay;
+        int was_empty = eng->overlay_name[0] == 0; /* 409bb0: slot3 名空 */
         int mode = arg_seq(ev, 5, 0);
         int type = arg_seq(ev, 1, 0); /* 原版 local 默认 0，非 19 */
         int flag = arg_seq(ev, 2, 0);
@@ -2567,14 +2615,21 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = 0;
-        if (!eng->has_overlay || strcmp(buf, eng->overlay_name) != 0) {
+        if (strcmp(buf, eng->overlay_name) != 0) {
+            /* 异名才重载（409bb0 同名不重载）；登记名+surface+可见层 */
             if (load_image(eng, &eng->overlay, ev->text, ev->text_len,
-                           eng->overlay_name))
+                           eng->overlay_name)) {
                 eng->has_overlay = 1;
-            else {
+                surface_sync(eng, 3, &eng->overlay);
+            } else {
                 eng->has_overlay = 0;
                 eng->overlay_name[0] = 0;
             }
+        } else if (eng->sprites[3].has) {
+            /* 同名不重载：预合成源是当前 slot3 surface（可能已被
+               SPRITE 换过），可见覆盖层在此刻才取 surface */
+            eng->has_overlay =
+                image_clone(&eng->overlay, &eng->sprites[3].img);
         }
         if (eng->has_overlay) {
             eng->overlay_x = arg_seq(ev, 3, 0);
@@ -2610,9 +2665,11 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         }
         break;
     }
-    case 129: { /* EFFECT2: slot3 空 no-op；非空清覆盖+两段转场 */
+    case 129: { /* EFFECT2: slot3 名空 no-op（40a210 查名字，
+                   SPRITE 换 surface 不算非空）；非空清名+可见
+                   覆盖，surface 保留供 ANIM 复用+两段转场 */
         int rx, ry, rw, rh;
-        if (!eng->has_overlay)
+        if (eng->overlay_name[0] == 0)
             break;
         /* 第一段只转 slot3 矩形（FUN_0040a210 7266: dst=src=
            +0x40c, 源面 slot0 BG）；第二段 87 全帧
@@ -2637,11 +2694,12 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = '\0';
-        if (eng->has_chara && strcmp(buf, eng->chara_name) == 0)
-            break; /* 原版同名直接return，不更新visible */
+        if (strcmp(buf, eng->chara_name) == 0)
+            break; /* 原版同名直接return（40a900 查槽名），不更新visible */
         if (load_image(eng, &eng->chara, ev->text, ev->text_len,
                        eng->chara_name)) {
             eng->has_chara = 1;
+            surface_sync(eng, 1, &eng->chara);
             eng->chara_visible = arg_or(ev, 1, 1) != 0;
         } else {
             eng->has_chara = 0; /* 原版异名先清 slot1 再加载 */
@@ -2650,14 +2708,14 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         }
         break;
     }
-    case 132: /* WIN_HIDE: 撤脸图+槽1，不隐藏对话框 */
-        eng->has_chara = 0;
-        eng->chara_name[0] = '\0';
-        ogs2_image_free(&eng->chara);
-        eng->sprites[1].has = 0;
-        eng->sprites[1].visible = 0;
-        eng->sprites[1].name[0] = 0;
-        ogs2_image_free(&eng->sprites[1].img);
+    case 132: /* WIN_HIDE: slot1 名非空才撤脸图+清名（原版
+                   dispatch 查 this+0x244）；名空 no-op，SPRITE
+                   surface 保留供 ANIM，不隐藏对话框 */
+        if (eng->chara_name[0]) {
+            eng->has_chara = 0;
+            eng->chara_name[0] = '\0';
+            ogs2_image_free(&eng->chara);
+        }
         break;
     case 151: /* WIN_CLR: 清文本，不显示窗口；选择呈现中 no-op */
         if (!eng->waiting_choice)
@@ -5860,6 +5918,41 @@ if (lower && eng->waiting_title == 1)
 draw_title_a(eng);
 else if (lower && eng->waiting_title == 2)
 draw_title_b(eng);
+/* 鉴赏层属场景层：入场/退出 effect18 混它，窗口层仍在其上
+   （lower=0 时窗口不画）。 */
+if (eng->sysg400_active && eng->has_sysg400) {
+int si;
+ogs2_fb_blit(&eng->fb, &eng->sysg400, 0, 0); /* 鉴赏背景不透明 */
+if (eng->has_sysg401 == 1) {
+/* 已解锁图块 alpha-test 贴；悬停/衰减中再加算贴
+   （模式 0x122，alpha=脉冲） */
+for (si = 0; si < 20; si++) {
+const int *c = sysg_chips[si];
+if (!eng->sysg_unlocked[si])
+continue;
+blit_rect_alpha_test_or_key(&eng->fb, &eng->sysg401, c[0], c[1],
+c[4], c[5], c[2], c[3]);
+if (eng->sysg_pulse[si] > 0)
+ogs2_fb_blit_rect_add(&eng->fb, &eng->sysg401, c[0], c[1],
+c[4], c[5], c[2], c[3],
+eng->sysg_pulse[si] > 255 ? 255 : eng->sysg_pulse[si]);
+}
+/* 说明条 dst(290,560) 226x30，仅全局 alpha +8 淡入（忽略像素
+   alpha 平面）；未解锁/无悬停贴默认条 src(406,626) */
+{
+int da = eng->sysg_desc_alpha > 255 ? 255 : eng->sysg_desc_alpha;
+const int *ds = (eng->sysg_hover >= 0 && eng->sysg_hover < 20 &&
+eng->sysg_unlocked[eng->sysg_hover]) ?
+sysg_desc_src[eng->sysg_hover] : (const int[]){406, 626};
+if (da > 0)
+ogs2_fb_blit_rect_global_alpha(&eng->fb, &eng->sysg401, 290, 560,
+ds[0], ds[1], 226, 30, da);
+}
+/* 退出 chip dst(686,556,100,34) src(0,580) 悬停(0,614)，不透明 */
+ogs2_fb_blit_rect(&eng->fb, &eng->sysg401, 686, 556, 0,
+eng->sysg_exit_hover ? 614 : 580, 100, 34, 0);
+}
+}
 /* EFFECT 终态保留（停黑/停白/停压暗）：只压画面层，窗口在其上。
    BG/新 EFFECT 清除（start_effect_opt/BG handler）。 */
 if (lower && eng->effect_type < 0 && eng->effect_hold &&
@@ -5888,6 +5981,81 @@ ogs2_fb_blend_color(&eng->fb, &eng->fb, 0,
 eng->effect_hold == 3 ? 255 - 160 : 255 - 128);
 effect_rect_restore_outside(eng);
 }
+}
+/* [effect] 活动特效与终态保留同层序：只混场景层，窗口/脸图/
+   文字在其上。原版 FUN_004041a0 状态 0x7e/0x82/0xf1/0xf2 每帧
+   FUN_00421600 特效后，flag=1 时 FUN_00411350 重绘窗口框+脸图+
+   文字面到显示面；flag!=1 窗口已隐藏清字。旧移植活动特效在
+   窗口后混文字、hold 在窗口前，层序不一致。 */
+if (eng->effect_type >= 0) {
+int cur = eng->effect_progress;
+int ty = eng->effect_type;
+effect_rect_save_outside(eng); /* 矩形外不转 (BG_FADE/EFFECT2 slot3) */
+if (effect_is_shake(ty)) {
+/* 震动振幅=cur（100-102:32/103-105:64/106:128），随 cur 衰减；
+   偏移波形原版 handler 未确证，水平锯齿近似。 */
+int amp = cur > 0 ? cur : 0;
+if (amp > 0) {
+int dx = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
+(uint32_t)(amp * 2 + 1)) - amp;
+ogs2_fb tmp = eng->prev_fb;
+memcpy(tmp.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+ogs2_fb_clear(&eng->fb, 0);
+{
+int yy, w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
+if (w > 0)
+for (yy = 0; yy < OGS2_LOGICAL_H; yy++)
+memcpy(eng->fb.px + yy * OGS2_LOGICAL_W + (dx > 0 ? dx : 0),
+tmp.px + yy * OGS2_LOGICAL_W + (dx < 0 ? -dx : 0),
+(size_t)w * 2);
+}
+}
+} else if (ty == 10 || ty == 12) {
+/* 黑 -> 新画面：cur 256->0 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, clamp255(cur));
+} else if (ty == 11 || ty == 13) {
+/* 旧显示(prev) -> 黑：cur 0->256 */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(cur));
+} else if (ty == 14 || ty == 16) {
+/* 白 -> 新画面 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0xFFFF, clamp255(cur));
+} else if (ty == 15 || ty == 17) {
+/* 旧显示(prev) -> 白 */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
+} else if (ty == 88 || ty == 89) {
+/* 旧显示(prev) -> 黑：cur 256->0（88慢89快） */
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(256 - cur));
+} else if (ty == 20 || ty == 21 || ty == 92) {
+/* 掩膜交叉：软边 opt2 仅 ==0 取 64（负值原样，render 钳制>=1）。
+   dst 与 b 同缓冲逐像素先读后写安全。 */
+ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
+eng->has_mask ? &eng->mask : NULL, cur < 0 ? 0 : cur > 256 ? 256 : cur,
+eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
+} else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
+/* 压暗/解除：cur 0<->160，终态亮度 160/255 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 160) / 160);
+} else if (ty == 84 || ty == 87) {
+/* 压暗/解除：cur 0<->128，终态亮度 128/255 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
+} else if (ty == 69) {
+ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
+} else {
+/* 其余交叉类（18/19/22-45/48-55/60-68/90/91/93）：按量程归一化
+   快照 -> 新画面。38-42 原版模糊、90/91/93 具体变换未确证，
+   时长/量程已按伪C，像素变换以交叉近似并标注。 */
+int span, done, t;
+if (eng->effect_step > 0) { span = eng->effect_end; done = cur; }
+else {
+span = (ty == 28 || ty == 30 || ty == 32) ? 128 :
+(ty == 33 || ty == 35 || ty == 37) ? 64 :
+ty == 90 ? 90 : ty == 93 ? 360 : 256;
+done = span - cur;
+}
+t = span > 0 ? done * 255 / span : 255;
+ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(t));
+}
+effect_rect_restore_outside(eng);
 }
 /* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底。
    WIN_CLR 后框图保留（window_visible），系统画面/菜单不画。
@@ -6013,39 +6181,6 @@ ogs2_fb_blit_rect_key(&eng->fb, &eng->cursor_img, 690, 540, /* 等待光标色�
 25 * eng->cursor_frame, 0, 25, 25);
 }
 }
-if (eng->sysg400_active && eng->has_sysg400) {
-int si;
-ogs2_fb_blit(&eng->fb, &eng->sysg400, 0, 0); /* 鉴赏背景不透明 */
-if (eng->has_sysg401 == 1) {
-/* 已解锁图块 alpha-test 贴；悬停/衰减中再加算贴
-   （模式 0x122，alpha=脉冲） */
-for (si = 0; si < 20; si++) {
-const int *c = sysg_chips[si];
-if (!eng->sysg_unlocked[si])
-continue;
-blit_rect_alpha_test_or_key(&eng->fb, &eng->sysg401, c[0], c[1],
-c[4], c[5], c[2], c[3]);
-if (eng->sysg_pulse[si] > 0)
-ogs2_fb_blit_rect_add(&eng->fb, &eng->sysg401, c[0], c[1],
-c[4], c[5], c[2], c[3],
-eng->sysg_pulse[si] > 255 ? 255 : eng->sysg_pulse[si]);
-}
-/* 说明条 dst(290,560) 226x30，仅全局 alpha +8 淡入（忽略像素
-   alpha 平面）；未解锁/无悬停贴默认条 src(406,626) */
-{
-int da = eng->sysg_desc_alpha > 255 ? 255 : eng->sysg_desc_alpha;
-const int *ds = (eng->sysg_hover >= 0 && eng->sysg_hover < 20 &&
-eng->sysg_unlocked[eng->sysg_hover]) ?
-sysg_desc_src[eng->sysg_hover] : (const int[]){406, 626};
-if (da > 0)
-ogs2_fb_blit_rect_global_alpha(&eng->fb, &eng->sysg401, 290, 560,
-ds[0], ds[1], 226, 30, da);
-}
-/* 退出 chip dst(686,556,100,34) src(0,580) 悬停(0,614)，不透明 */
-ogs2_fb_blit_rect(&eng->fb, &eng->sysg401, 686, 556, 0,
-eng->sysg_exit_hover ? 614 : 580, 100, 34, 0);
-}
-}
 if (lower && eng->waiting_choice && !eng->waiting_title && !eng->waiting_book && !eng->backlog_active) {
 uint32_t ci, count = ogs2_engine_choice_count(eng);
 if (eng->choice_bg_state == 0) {
@@ -6149,76 +6284,7 @@ ogs2_fb_blit_rect_key(&eng->fb, &eng->backlog_img, 758, ty, /* 拇指色键 */
 }
 if (eng->confirm_kind)
 draw_confirm(eng);
-if (eng->effect_type >= 0) {
-int cur = eng->effect_progress;
-int ty = eng->effect_type;
-effect_rect_save_outside(eng); /* 矩形外不转 (BG_FADE/EFFECT2 slot3) */
-if (effect_is_shake(ty)) {
-/* 震动振幅=cur（100-102:32/103-105:64/106:128），随 cur 衰减；
-   偏移波形原版 handler 未确证，水平锯齿近似。 */
-int amp = cur > 0 ? cur : 0;
-if (amp > 0) {
-int dx = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
-(uint32_t)(amp * 2 + 1)) - amp;
-ogs2_fb tmp = eng->prev_fb;
-memcpy(tmp.px, eng->fb.px,
-(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-ogs2_fb_clear(&eng->fb, 0);
-{
-int yy, w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
-if (w > 0)
-for (yy = 0; yy < OGS2_LOGICAL_H; yy++)
-memcpy(eng->fb.px + yy * OGS2_LOGICAL_W + (dx > 0 ? dx : 0),
-tmp.px + yy * OGS2_LOGICAL_W + (dx < 0 ? -dx : 0),
-(size_t)w * 2);
-}
-}
-} else if (ty == 10 || ty == 12) {
-/* 黑 -> 新画面：cur 256->0 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, clamp255(cur));
-} else if (ty == 11 || ty == 13) {
-/* 旧显示(prev) -> 黑：cur 0->256 */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(cur));
-} else if (ty == 14 || ty == 16) {
-/* 白 -> 新画面 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0xFFFF, clamp255(cur));
-} else if (ty == 15 || ty == 17) {
-/* 旧显示(prev) -> 白 */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
-} else if (ty == 88 || ty == 89) {
-/* 旧显示(prev) -> 黑：cur 256->0（88慢89快） */
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(256 - cur));
-} else if (ty == 20 || ty == 21 || ty == 92) {
-/* 掩膜交叉：软边 opt2 仅 ==0 取 64（负值原样，render 钳制>=1）。
-   dst 与 b 同缓冲逐像素先读后写安全。 */
-ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
-eng->has_mask ? &eng->mask : NULL, cur < 0 ? 0 : cur > 256 ? 256 : cur,
-eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
-} else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
-/* 压暗/解除：cur 0<->160，终态亮度 160/255 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 160) / 160);
-} else if (ty == 84 || ty == 87) {
-/* 压暗/解除：cur 0<->128，终态亮度 128/255 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
-} else if (ty == 69) {
-ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
-} else {
-/* 其余交叉类（18/19/22-45/48-55/60-68/90/91/93）：按量程归一化
-   快照 -> 新画面。38-42 原版模糊、90/91/93 具体变换未确证，
-   时长/量程已按伪C，像素变换以交叉近似并标注。 */
-int span, done, t;
-if (eng->effect_step > 0) { span = eng->effect_end; done = cur; }
-else {
-span = (ty == 28 || ty == 30 || ty == 32) ? 128 :
-(ty == 33 || ty == 35 || ty == 37) ? 64 :
-ty == 90 ? 90 : ty == 93 ? 360 : 256;
-done = span - cur;
-}
-t = span > 0 ? done * 255 / span : 255;
-ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(t));
-}
-effect_rect_restore_outside(eng);
-}
+
 return &eng->fb;
 }
 
@@ -6766,6 +6832,7 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     eng->chip_count = 0; eng->menu_flags = 0;
     eng->bgm_name[0] = eng->se_name[0] = eng->voice_name[0] = 0;
     eng->mask_name[0] = 0; eng->menu_atlas_name[0] = 0;
+    eng->slot2_name[0] = eng->slot4_name[0] = 0;
     eng->has_mask = 0; eng->has_menu_atlas = 0;
     ogs2_image_free(&eng->mask);
     ogs2_image_free(&eng->menu_atlas);
@@ -6783,7 +6850,6 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
         for (si = 0; si < 8; si++) {
             ogs2_image_free(&eng->sprites[si].img);
             eng->sprites[si].has = eng->sprites[si].visible = 0;
-            eng->sprites[si].name[0] = 0;
             eng->sprites[si].alpha = 255; eng->sprites[si].blur = 0;
             eng->sprites[si].dst_x = eng->sprites[si].dst_y = 0;
             eng->sprites[si].src_x = eng->sprites[si].src_y = 0;
@@ -6818,8 +6884,10 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
         for (k = 0; k < 8; k++) {
             sprite *sp = &eng->sprites[k];
             uint32_t f[7];
+            char surf_name[64]; /* v3 存的是 surface 图名，非槽名 */
             er_str(&r, &str, &len);
-            memcpy(sp->name, str, len); sp->name[len] = '\0';
+            if (len >= sizeof(surf_name)) len = sizeof(surf_name) - 1;
+            memcpy(surf_name, str, len); surf_name[len] = '\0';
             for (j = 0; j < 7; j++)
                 er_u32(&r, &f[j]);
             sp->has = f[0] != 0;
@@ -6830,10 +6898,12 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
             sp->dst_y = (int32_t)f[4];
             sp->src_x = (int32_t)f[5];
             sp->src_y = (int32_t)f[6];
-            if (sp->has && sp->name[0]) {
+            if (sp->has && surf_name[0]) {
                 int has = 0;
-                set_image(eng, &sp->img, &has, sp->name,
-                          (const uint8_t *)sp->name, strlen(sp->name));
+                char keep[64];
+                snprintf(keep, sizeof(keep), "%s", surf_name);
+                set_image(eng, &sp->img, &has, surf_name,
+                          (const uint8_t *)keep, strlen(keep));
                 sp->has = has;
             } else {
                 ogs2_image_free(&sp->img);
@@ -6914,6 +6984,15 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
         ogs2_image_free(&eng->overlay);
         eng->has_overlay = 0;
     }
+    /* surface 与可见层对齐（v3 sprite surface 已按档恢复的不覆盖） */
+    if (eng->has_bg && !eng->sprites[0].has)
+        surface_sync(eng, 0, &eng->bg);
+    if (eng->has_chara && !eng->sprites[1].has)
+        surface_sync(eng, 1, &eng->chara);
+    if (eng->has_overlay && !eng->sprites[3].has)
+        surface_sync(eng, 3, &eng->overlay);
+    if (eng->has_mask && !eng->sprites[5].has)
+        surface_sync(eng, 5, &eng->mask);
     if (eng->msg_copy_len > 0) {
         ogs2_textbox_set(&eng->box, eng->msg_copy, eng->msg_copy_len,
                          eng->settings.encoding);
@@ -8156,9 +8235,10 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                              : NULL,
                          &frames[i]);
     orig_wr32(st + 0x561C, frame_count - 1); /* GOSUB 深度=调用者数 */
-    /* 图层槽：0 BG / 1 CHARA / 2 sprite0 / 3 overlay / 4 sprite1 /
-       5 mask（槽序推断；模式 BG=0/CHARA=2/overlay=2 真实档，
-       sprite/mask 未知写 0；名按登记名写，图片加载失败不丢名） */
+    /* 图层槽 0..5 与 surface 槽同号：0 BG / 1 CHARA / 2 / 3 overlay /
+       4 第二脸图 / 5 mask。名写槽名（SPRITE 换 surface 不改名，
+       存档恢复按名重载 surface，sprite 图不入档，同原版）；
+       矩形/尺寸取该槽 surface（0/3 取可见层同图）。 */
     {
         const uint8_t *tm = eng->data_struct;
         orig_write_layer(st + 0x5154 + 0 * ORIG_LAYER_SIZE,
@@ -8173,12 +8253,12 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                          eng->chara_name, 2, 0, 0, 0, 0, 0, 0);
         orig_write_layer(st + 0x5154 + 2 * ORIG_LAYER_SIZE,
                          tm ? tm + 0x5154 + 2 * ORIG_LAYER_SIZE : NULL,
-                         eng->sprites[0].name,
-                         0, eng->sprites[0].src_x, eng->sprites[0].src_y,
-                         eng->sprites[0].dst_x, eng->sprites[0].dst_y,
-                         eng->sprites[0].has ? eng->sprites[0].img.width
+                         eng->slot2_name,
+                         0, eng->sprites[2].src_x, eng->sprites[2].src_y,
+                         eng->sprites[2].dst_x, eng->sprites[2].dst_y,
+                         eng->sprites[2].has ? eng->sprites[2].img.width
                                              : 0,
-                         eng->sprites[0].has ? eng->sprites[0].img.height
+                         eng->sprites[2].has ? eng->sprites[2].img.height
                                              : 0);
         orig_write_layer(st + 0x5154 + 3 * ORIG_LAYER_SIZE,
                          tm ? tm + 0x5154 + 3 * ORIG_LAYER_SIZE : NULL,
@@ -8188,12 +8268,12 @@ static ogs2_err orig_data_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                          eng->has_overlay ? eng->overlay.height : 0);
         orig_write_layer(st + 0x5154 + 4 * ORIG_LAYER_SIZE,
                          tm ? tm + 0x5154 + 4 * ORIG_LAYER_SIZE : NULL,
-                         eng->sprites[1].name,
-                         0, eng->sprites[1].src_x, eng->sprites[1].src_y,
-                         eng->sprites[1].dst_x, eng->sprites[1].dst_y,
-                         eng->sprites[1].has ? eng->sprites[1].img.width
+                         eng->slot4_name,
+                         0, eng->sprites[4].src_x, eng->sprites[4].src_y,
+                         eng->sprites[4].dst_x, eng->sprites[4].dst_y,
+                         eng->sprites[4].has ? eng->sprites[4].img.width
                                              : 0,
-                         eng->sprites[1].has ? eng->sprites[1].img.height
+                         eng->sprites[4].has ? eng->sprites[4].img.height
                                              : 0);
         orig_write_layer(st + 0x5154 + 5 * ORIG_LAYER_SIZE,
                          tm ? tm + 0x5154 + 5 * ORIG_LAYER_SIZE : NULL,
@@ -8541,26 +8621,27 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             ogs2_image_free(&eng->sprites[si].img);
             eng->sprites[si].has = 0;
             eng->sprites[si].visible = 0;
-            eng->sprites[si].name[0] = 0;
             eng->sprites[si].alpha = 255;
             eng->sprites[si].blur = 0;
             eng->sprites[si].dst_x = eng->sprites[si].dst_y = 0;
             eng->sprites[si].src_x = eng->sprites[si].src_y = 0;
         }
     }
+    eng->slot2_name[0] = 0;
     if (layer_name[2][0]) {
-        set_image(eng, &eng->sprites[0].img, &eng->sprites[0].has,
-                  eng->sprites[0].name, (const uint8_t *)layer_name[2],
+        /* FUN_0040f650 slot2 只加载 surface 不绘制 */
+        set_image(eng, &eng->sprites[2].img, &eng->sprites[2].has,
+                  eng->slot2_name, (const uint8_t *)layer_name[2],
                   strlen(layer_name[2]));
-        if (!eng->sprites[0].has)
-            snprintf(eng->sprites[0].name,
-                     sizeof(eng->sprites[0].name), "%s", layer_name[2]);
-        eng->sprites[0].visible = eng->sprites[0].has;
-        eng->sprites[0].alpha = 255; eng->sprites[0].blur = 0;
-        eng->sprites[0].src_x = layer_rect[2][0];
-        eng->sprites[0].src_y = layer_rect[2][1];
-        eng->sprites[0].dst_x = layer_rect[2][2];
-        eng->sprites[0].dst_y = layer_rect[2][3];
+        if (!eng->sprites[2].has)
+            snprintf(eng->slot2_name, sizeof(eng->slot2_name),
+                     "%s", layer_name[2]);
+        eng->sprites[2].visible = 0;
+        eng->sprites[2].alpha = 255; eng->sprites[2].blur = 0;
+        eng->sprites[2].src_x = layer_rect[2][0];
+        eng->sprites[2].src_y = layer_rect[2][1];
+        eng->sprites[2].dst_x = layer_rect[2][2];
+        eng->sprites[2].dst_y = layer_rect[2][3];
     }
     if (layer_name[3][0]) {
         set_image(eng, &eng->overlay, &eng->has_overlay, eng->overlay_name,
@@ -8576,19 +8657,21 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         eng->overlay_name[0] = 0;
         eng->overlay_x = eng->overlay_y = 0;
     }
+    eng->slot4_name[0] = 0;
     if (layer_name[4][0]) {
-        set_image(eng, &eng->sprites[1].img, &eng->sprites[1].has,
-                  eng->sprites[1].name, (const uint8_t *)layer_name[4],
+        /* slot4 第二脸图：加载+显示（40f650 FUN_004154b0） */
+        set_image(eng, &eng->sprites[4].img, &eng->sprites[4].has,
+                  eng->slot4_name, (const uint8_t *)layer_name[4],
                   strlen(layer_name[4]));
-        if (!eng->sprites[1].has)
-            snprintf(eng->sprites[1].name,
-                     sizeof(eng->sprites[1].name), "%s", layer_name[4]);
-        eng->sprites[1].visible = eng->sprites[1].has;
-        eng->sprites[1].alpha = 255; eng->sprites[1].blur = 0;
-        eng->sprites[1].src_x = layer_rect[4][0];
-        eng->sprites[1].src_y = layer_rect[4][1];
-        eng->sprites[1].dst_x = layer_rect[4][2];
-        eng->sprites[1].dst_y = layer_rect[4][3];
+        if (!eng->sprites[4].has)
+            snprintf(eng->slot4_name, sizeof(eng->slot4_name),
+                     "%s", layer_name[4]);
+        eng->sprites[4].visible = eng->sprites[4].has;
+        eng->sprites[4].alpha = 255; eng->sprites[4].blur = 0;
+        eng->sprites[4].src_x = layer_rect[4][0];
+        eng->sprites[4].src_y = layer_rect[4][1];
+        eng->sprites[4].dst_x = layer_rect[4][2];
+        eng->sprites[4].dst_y = layer_rect[4][3];
     }
     if (layer_name[5][0]) {
         set_image(eng, &eng->mask, &eng->has_mask, eng->mask_name,
@@ -8601,6 +8684,20 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
         eng->has_mask = 0;
         eng->mask_name[0] = 0;
     }
+    if (eng->has_bg) {
+        surface_sync(eng, 0, &eng->bg);
+        eng->sprites[0].dst_x = eng->bg_dst_x;
+        eng->sprites[0].dst_y = eng->bg_dst_y;
+        eng->sprites[0].src_x = eng->bg_src_x;
+        eng->sprites[0].src_y = eng->bg_src_y;
+    }
+    if (eng->has_chara) surface_sync(eng, 1, &eng->chara);
+    if (eng->has_overlay) {
+        surface_sync(eng, 3, &eng->overlay);
+        eng->sprites[3].dst_x = eng->overlay_x;
+        eng->sprites[3].dst_y = eng->overlay_y;
+    }
+    if (eng->has_mask) surface_sync(eng, 5, &eng->mask);
     eng->has_menu_atlas = 0;
     eng->menu_atlas_name[0] = 0;
     ogs2_image_free(&eng->menu_atlas);

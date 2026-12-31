@@ -78,9 +78,14 @@
   现只隐藏全部 sprite、清 slot2/3 名字、保留图与脸图/掩膜，
   并清 ANIM 黑填掩码（旧场景黑填不残留到新 BG）。
 - SPRITE `FUN_004065d0`：只加载不绘制，dst/src 矩形为
-  dst+图尺寸；slot 0/1/3/5 surface 别名替换 BG/脸图/覆盖/
-  掩膜面。现实现一致（slot 限 0..7，原版无范围检查照写
-  越界，不照抄）。
+  dst+图尺寸；直写 slot surface，不经 `FUN_00410010/410120`
+  登记槽名。**已修**三分离：别名槽 0/1/3 只换 surface，
+  BG/脸图/覆盖可见层不动（旧实现立即可见）；slot5 掩膜
+  surface 生效。空槽判断看槽名：BG_FADE 两段式/EFFECT2
+  no-op（`FUN_00409bb0/40a210` 查 slot3 名）、WIN_HIDE 名空
+  no-op、CHARA 同名 return。存档图层 2/4 对位 slot2/4 槽名+
+  surface（旧实现错位 sprite0/1 名）。slot 限 0..7（原版
+  无范围检查照写越界，不照抄）。
 - CHARA `FUN_0040a900`：同名直接 return 不更新 visible；
   异名先清后载；左下贴底不缩放。现实现一致。
 - BG_FADE `FUN_00409bb0`：mode0 且 slot3 空且 BG 非 BLACK
