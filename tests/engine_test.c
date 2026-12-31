@@ -1778,7 +1778,7 @@ static void test_anim_effect(void)
     OP_BG(0); OP_EFFECT(84, 1); OP_PAUSE(); OP_EFFECT(87, 1);
     OP_PAUSE(); OP_BG(1); OP_END();
     scw[11] = make_scw(ops, bodies, n, strs, 4, &ls[11]); RESET();
-    /* A12 bypass 88 不停黑: BG蓝 PAUSE BG绿 EFFECT88 PAUSE */
+    /* A12 bypass 88 保留旧显示面: BG蓝 PAUSE BG绿 EFFECT88 PAUSE */
     OP_BG(0); OP_PAUSE(); OP_BG(1); OP_EFFECT(88, 1); OP_PAUSE();
     OP_END();
     scw[12] = make_scw(ops, bodies, n, strs, 4, &ls[12]); RESET();
@@ -2005,17 +2005,23 @@ static void test_anim_effect(void)
         CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 255, 0));
         ogs2_engine_free(e);
     }
-    {   /* A12: Ctrl-skip bypass 88 落新画面不停黑 */
+    {   /* A12: Ctrl-skip bypass 88 不贴新绿/不填黑, 保留旧蓝面
+           (FUN_00420690 LAB_00421375 直接 return) */
         ogs2_engine *e = ogs2_engine_new();
         const ogs2_fb *fb;
         CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
         CHECK(ogs2_engine_start_script(e, "A12") == OGS2_OK);
         ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e); /* 旧蓝面已上屏 */
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_set_ctrl_skip(e, 1);
         ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿+EFFECT88 bypass */
         ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
-        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_update(e, 25); /* 保留持续, 不自行落新画面 */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_free(e);
     }
     for (i = 0; i < 13; i++) free(scw[i]);
@@ -2102,11 +2108,11 @@ static void test_selfcheck_fx(void)
     uint32_t ops[32];
     tbuf bodies[32];
     int n, i, k;
-    uint8_t *scw[11];
-    size_t ls[11];
+    uint8_t *scw[17];
+    size_t ls[17];
     uint8_t *bg, *bg2, *over, *sprt, *atlas, *pak;
     size_t lbg, lbg2, lover, lsprt, latlas, lpak;
-    pak_entry_in entries[18];
+    pak_entry_in entries[24];
 
     memset(bodies, 0, sizeof(bodies));
 #define FX_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
@@ -2206,6 +2212,33 @@ static void test_selfcheck_fx(void)
     tb_arg_omit(&bodies[n]); n++;
     ops[n] = 2; n++;
     scw[10] = make_scw(ops, bodies, n, strs, 9, &ls[10]); FX_RESET();
+#define FX_BGFADE(ty) do { ops[n] = 128; tb_arg_str(&bodies[n], 2); \
+    tb_arg_int(&bodies[n], ty); tb_arg_int(&bodies[n], 1); \
+    tb_arg_int(&bodies[n], 25); tb_arg_int(&bodies[n], 20); \
+    tb_arg_omit(&bodies[n]); n++; } while (0)
+    /* F12 BG_FADE type19 矩形转场 / F13 EFFECT2 type11 矩形填黑 */
+    FX_BG(0); FX_BGFADE(19); ops[n] = 2; n++;
+    scw[11] = make_scw(ops, bodies, n, strs, 9, &ls[11]); FX_RESET();
+    FX_BG(0); FX_BGFADE(0); ops[n] = 89; n++;
+    ops[n] = 129; tb_arg_int(&bodies[n], 11);
+    tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    scw[12] = make_scw(ops, bodies, n, strs, 9, &ls[12]); FX_RESET();
+    /* F14 BG_FADE type11 bypass 只填 slot3 矩形黑 */
+    FX_BG(0); FX_BGFADE(0); ops[n] = 89; n++; FX_BGFADE(11);
+    ops[n] = 2; n++;
+    scw[13] = make_scw(ops, bodies, n, strs, 9, &ls[13]); FX_RESET();
+    /* F15 bypass 100 震动 / F16 bypass 89 保留旧显示面 */
+    FX_BG(0); ops[n] = 89; n++; FX_BG(1); FX_EFFECT(100);
+    ops[n] = 89; n++; ops[n] = 2; n++;
+    scw[14] = make_scw(ops, bodies, n, strs, 9, &ls[14]); FX_RESET();
+    FX_BG(0); ops[n] = 89; n++; FX_BG(1); FX_EFFECT(89);
+    ops[n] = 89; n++; ops[n] = 2; n++;
+    scw[15] = make_scw(ops, bodies, n, strs, 9, &ls[15]); FX_RESET();
+    /* F17 BG_FADE type88 bypass: 84 压暗后保留, 不落 overlay255 */
+    FX_BG(0); FX_BGFADE(88); ops[n] = 2; n++;
+    scw[16] = make_scw(ops, bodies, n, strs, 9, &ls[16]); FX_RESET();
+#undef FX_BGFADE
 
     bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
     bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
@@ -2236,7 +2269,13 @@ static void test_selfcheck_fx(void)
     entries[15] = (pak_entry_in){"SYSG300", bg, lbg};
     entries[16] = (pak_entry_in){"SYSG301", atlas, latlas};
     entries[17] = (pak_entry_in){"F11", scw[10], ls[10]};
-    pak = make_pak(entries, 18, &lpak);
+    entries[18] = (pak_entry_in){"F12", scw[11], ls[11]};
+    entries[19] = (pak_entry_in){"F13", scw[12], ls[12]};
+    entries[20] = (pak_entry_in){"F14", scw[13], ls[13]};
+    entries[21] = (pak_entry_in){"F15", scw[14], ls[14]};
+    entries[22] = (pak_entry_in){"F16", scw[15], ls[15]};
+    entries[23] = (pak_entry_in){"F17", scw[16], ls[16]};
+    pak = make_pak(entries, 24, &lpak);
 
     for (k = 0; k < 2; k++) { /* F1/F2: 44/45 共64帧，50帧未完70帧已完 */
         ogs2_engine *e = ogs2_engine_new();
@@ -2285,6 +2324,84 @@ static void test_selfcheck_fx(void)
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
         CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F12: BG_FADE 第二段只转 slot3 矩形(25,20,200,200):
+           矩形内混合中, 矩形外纯蓝不参与转场 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F12") == OGS2_OK);
+        for (i = 0; i < 21; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) != ogs2_rgb565(255, 255, 0));
+        CHECK(px_at(fb, 30, 30) != ogs2_rgb565(0, 0, 255));
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
+        CHECK(px_at(fb, 10, 10) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F13: EFFECT2 第一段 type11 只在 slot3 矩形内向黑过渡 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F13") == OGS2_OK);
+        for (i = 0; i < 30; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> EFFECT2 11 */
+        for (i = 0; i < 20; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK((px_at(fb, 30, 30) >> 11) > 0 &&
+              (px_at(fb, 30, 30) >> 11) < 31); /* 黄->黑混合中 */
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    {   /* F14: BG_FADE type11 bypass 填黑只限 slot3 矩形 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F14") == OGS2_OK);
+        for (i = 0; i < 30; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == ogs2_rgb565(255, 255, 0));
+        ogs2_engine_set_ctrl_skip(e, 1);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG_FADE 11 bypass */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 30, 30) == 0);
+        CHECK(px_at(fb, 400, 300) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    for (k = 0; k < 2; k++) { /* F15 bypass100 / F16 bypass89 保留旧蓝面 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, k ? "F16" : "F15") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_set_ctrl_skip(e, 1);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿+EFFECT bypass */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 255, 0));
+        ogs2_engine_free(e);
+    }
+    {   /* F17: BG_FADE 88 bypass 两段: 84 压暗终态被保留,
+           overlay 不升 255, 矩形外蓝压暗约半 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int b;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "F17") == OGS2_OK);
+        ogs2_engine_set_ctrl_skip(e, 1);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        b = px_at(fb, 400, 300) & 31;
+        CHECK(b >= 13 && b <= 17); /* 蓝压暗 128/255 */
+        CHECK(px_at(fb, 30, 30) != ogs2_rgb565(255, 255, 0));
+        CHECK((px_at(fb, 30, 30) >> 11) > 0);
         ogs2_engine_free(e);
     }
     for (k = 0; k < 2; k++) { /* F4 type3 全局alpha终态不透明 /
@@ -2357,7 +2474,7 @@ static void test_selfcheck_fx(void)
         CHECK(ogs2_engine_msg_shown2(e) == 2);
         ogs2_engine_free(e);
     }
-    for (i = 0; i < 11; i++) free(scw[i]);
+    for (i = 0; i < 17; i++) free(scw[i]);
     free(bg); free(bg2); free(over); free(sprt); free(atlas); free(pak);
 #undef FX_RESET
 #undef FX_BG
