@@ -2740,12 +2740,10 @@ static void draw_confirm(ogs2_engine *eng)
 {
     if (!eng->confirm_kind || !eng->has_confirm_img)
         return;
-    /* 打开确认框原版先 EFFECT 83 压暗到 160/256（FUN_0041a240
-       调 FUN_00420690 type 0x53），正文/背景整体灰显保留；
-       旧实现不压暗（2026-12-31 原版对比图确证）。 */
-    /* 黑色 alpha=160，保留 96/256（对比图正文峰值 85≈240*0.35；
-       旧写 255-160 保留 160/256 方向反了） */
-    ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 160);
+    /* 压暗在 ogs2_engine_frame 场景层后、窗口层前完成：
+       原版对比图 SYSG001 金框/按钮/等待光标保持亮色，只有
+       背景与正文灰显；整帧压暗会把金框峰值压到约 90（原版
+       约 235）。 */
     /* SYSG500 面板/文字条 mode 0x20 与 chip 0x21 同走 alpha
        worker FUN_00429620（FUN_00428360 分发），是逐像素 alpha
        混合不是 alpha-test：alpha-test 把文字阴影副本也贴成
@@ -6471,6 +6469,10 @@ effect_rect_restore_outside(eng);
    effect_snapshot_display。 */
 memcpy(eng->scene_fb.px, eng->fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+if (eng->confirm_kind && eng->has_confirm_img)
+/* EFFECT 83：黑色 alpha=160，场景保留 96/256。窗口框/按钮/
+   脸图/等待光标随后重绘不压暗；正文由下方颜色乘 96/256。 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 160);
 /* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底。
    WIN_CLR 后框图保留（window_visible），系统画面/菜单不画。
    backlog 保留窗口层：框图/脸图/按钮/文本照画，条目压其上。 */
@@ -6536,7 +6538,9 @@ OGS2_LOGICAL_H - eng->chara.height, 255);
 if (lower && eng->box.visible && eng->box.text && !eng->window_hidden && !eng->waiting_menu && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 int x0 = ogs2_engine_msg_text_x(eng);
 uint32_t argb = ogs2_engine_msg_color(eng);
-uint16_t color = ogs2_rgb565((argb >> 16) & 255, (argb >> 8) & 255, argb & 255);
+int dim = eng->confirm_kind ? 96 : 256;
+uint16_t color = ogs2_rgb565(((argb >> 16) & 255) * dim / 256,
+((argb >> 8) & 255) * dim / 256, (argb & 255) * dim / 256);
 int lines = 0;
 if (eng->box.name) { /* 名字行瞬显：【名字】 */
 uint8_t buf[128];
@@ -6572,8 +6576,8 @@ ogs2_engine_msg_shown1(eng), x0,
 TEXT_Y + (lines? 26: 0), color);
 if (t2) { /* #B 第二流 y=508，独立颜色 */
 uint32_t argb2 = ogs2_engine_msg_color2(eng);
-uint16_t color2 = ogs2_rgb565((argb2 >> 16) & 255,
-(argb2 >> 8) & 255, argb2 & 255);
+uint16_t color2 = ogs2_rgb565(((argb2 >> 16) & 255) * dim / 256,
+((argb2 >> 8) & 255) * dim / 256, (argb2 & 255) * dim / 256);
 draw_text_run(eng, t2, len2, 0, ogs2_engine_msg_shown2(eng), x0,
 TEXT_Y2, color2);
 }
