@@ -5,7 +5,7 @@
 ## 用法
 
 1. 解压 zip。
-2. 把游戏 pak 放进 `game/`：一游戏一文件夹 `game/<游戏名>/`（含 `game.ini` + pak），或旧平铺直接放 `game/`。汉化 `chs.pak` 同目录覆盖优先。
+2. 把游戏 pak 直接放 exe 同目录（原版游戏文件夹形态），或放 `game/`：一游戏一文件夹 `game/<游戏名>/`（含 `game.ini` + pak），或平铺 `game/`。两处都认，同名 pak 以 exe 同目录优先。汉化 `chs.pak` 同目录覆盖优先。
 3. 双击 `OpenGsWin.exe`。多游戏先出启动列表，单游戏直接进。
 
 存档在 exe 同目录 `saves/`，原版格式，与 PC 原版互通。

@@ -1,7 +1,8 @@
 /* OpenGsWin Linux / PortMaster 壳：SDL2 软件渲染。
    输入：手柄/键盘为主（A 确认、B 取消、方向键选择、Start 菜单），
    鼠标/触摸点按保留。资源根（低->高优先）：
-   ~/.local/share/opengswin/game/、exe 同目录 game/、--game-dir。
+   ~/.local/share/opengswin/game/、exe 同目录 game/、exe 同目录与
+   当前目录平铺 pak、--game-dir。
    每根下子文件夹为一个游戏（game.ini 指定名/封面/引擎/入口/编码，
    见 docs/launcher.md）；旧平铺 pak 探测为一项。只有一个游戏时
    直接启动，多游戏显示启动列表。chs.pak 覆盖由核心保证。 */
@@ -456,6 +457,24 @@ static void scan_root(shell *sh, const char *root)
     ogs_launcher_scan(sh->games, &fs, root, NULL);
 }
 
+/* exe 同目录 / 当前目录平铺 pak：只探本层不扫子目录，
+   免得把 game/ 本身重复认成一个游戏。与 game/ 平铺同为
+   legacy 项自动合并 roots（后加者优先）。 */
+static void scan_flat(shell *sh, const char *root)
+{
+    fs_root r;
+    ogs_launcher_fs fs;
+    ogs_version v;
+    snprintf(r.root, sizeof(r.root), "%s", root);
+    fs.user = &r;
+    fs.list_dir = fs_list;
+    fs.read_file = fs_read;
+    fs.read_head = fs_head;
+    v = ogs_launcher_probe_engine(&fs, "", NULL);
+    if (v != OGS_VERSION_UNKNOWN)
+        ogs_launcher_add_legacy(sh->games, root, v, NULL);
+}
+
 /* 重建引擎并加载选中游戏的全部资源根（低->高优先，旧合并顺序）。 */
 static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
@@ -865,8 +884,9 @@ int main(int argc, char **argv)
     snprintf(sh.base_save_dir, sizeof(sh.base_save_dir), "%s/saves", dir);
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", sh.base_save_dir);
 
-    /* 资源根低->高优先：XDG/home、exe 同目录 game/、--game-dir。
-       扫描 game/<name>/game.ini + 旧平铺探测（docs/launcher.md）。 */
+    /* 资源根低->高优先：XDG/home、exe 同目录 game/、exe 同目录与
+       当前目录平铺 pak、--game-dir。game/ 扫描子文件夹 ini +
+       平铺探测；同目录只探平铺（docs/launcher.md）。 */
     {
         const char *home = getenv("HOME");
         const char *xdg = getenv("XDG_DATA_HOME");
@@ -893,8 +913,18 @@ int main(int argc, char **argv)
     if (!sh.games)
         return 1;
     ogs_launcher_list_init(sh.games);
-    for (i = 0; i < nroots; i++)
+    for (i = 0; i < nroots - (game_dir_arg ? 1 : 0); i++)
         scan_root(&sh, roots[i]);
+    /* exe 同目录平铺 pak（原版游戏文件夹形态），game/ 兼容保留；
+       优先级高于 game/，低于显式 --game-dir */
+    scan_flat(&sh, dir);
+    {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) && strcmp(cwd, dir) != 0)
+            scan_flat(&sh, cwd);
+    }
+    if (game_dir_arg)
+        scan_root(&sh, roots[nroots - 1]);
     ogs_launcher_finalize(sh.games);
     if (sh.games->error_count)
         fprintf(stderr, "launcher: %d bad game.ini skipped, last: %s\n",
@@ -945,8 +975,8 @@ int main(int argc, char **argv)
                  "Copy each game into its own folder:\n\n"
                  "  OpenGsWin/game/<game-name>/\n"
                  "    game.ini + pak files\n\n"
-                 "or copy pak files directly into\n"
-                 "  OpenGsWin/game/  (legacy)\n\n"
+                 "or copy pak files directly next to\n"
+                 "the executable, or into OpenGsWin/game/\n\n"
                  "then restart.\n\n"
                  "Start: menu    B: quit");
         if (sh.launcher_status[0])
