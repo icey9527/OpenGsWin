@@ -95,6 +95,12 @@
   原版 idx2（旧用默认 idx1）。EFFECT2 第二段 type87 同样
   idx2。速度表 `DAT_00460704` .rdata 实读 [1,2,4,8]
   （2027-01-01 汇编确证），opt3 仅 2/3 改 idx。
+  idx2。**第三轮已修**：第一段 overlay
+  未上屏（旧 alpha128 在目标场景里 ghost）；第二段前按
+  `FUN_0040a840` 预合成——slot3 逐像素 alpha 合到压暗
+  场景矩形上写回 surface，第二段目标为不透明预合成图
+  （半透明像素底是压暗场景而非全亮 BG）。mode!=0 与
+  同名再次预合成的 alpha 保留仍未确证。
 - MASK 120→8bpp、121→32bpp（`FUN_004071b0`）；本包只用
   120。掩膜跨 BG 保留。
 - 资源加载 `FUN_00410010`：type0 默认 32bpp、type1 8bpp、
@@ -133,12 +139,16 @@
   slot[p3] 一个矩形（dst=src=该矩形），其余 slot 在旧显示面
   上累积贴 sprite；现工作缓冲同此（首 slot 单帧 alpha、
   其余累积）。终态回保留式合成，矩形外旧内容不保留为边界。
-- **已修**：逐帧推进不补步——原版每帧 update 只推一步、
-  限帧器 sleep 到周期、滞后不补（`FUN_004297a0`）；滞后
+- **已修（第三轮更正）**：逐帧推进与滞后追赶——原版每帧
+  update 只推一步，但限帧器 `FUN_004297a0` 维护绝对
+  schedule：晚到时下一帧不 sleep 逐帧追赶，excess 超
+  ~250ms 才 forgiven（旧结论“滞后不补”不完整）。滞后
   >3 周期 lag 标志下 type4/10 只推 t 不绘制
   （`FUN_004298d0`/`FUN_0040be70`），其余 type 清标志照常
-  绘制。现 EFFECT/ANIM/后台闪烁 dt 大跳只推一步（丢弃多余
-  累积保留相位余数），type4/10 dt>60ms 跳绘制一帧。
+  绘制。现 EFFECT/ANIM/闪烁每 update 只推一步并呈现，
+  债务保留（cap ~270ms）到后续 display frame 追赶，不
+  丢弃也不一帧连跳；type4/10 dt>60ms 跳绘制一帧（lag
+  以 dt 近似，未按债务精确模拟）。
 - **已修**：type2/3 sprite 贴图 mode 0x10001 只乘全局
   alpha（黑填上淡入，终态整矩形不透明）、type5 mode
   0x10021 逐像素 alpha（BG 上保形）；旧实现一律逐像素
@@ -219,6 +229,40 @@
   选择肢/消息窗几何占位、动画 type 归类推断、140 个未用
   opcode。无图音包与原版实测，不冒充确证。
 
+## 第三轮合成模型审计（2027-01-01）
+
+- 帧率确证：主循环 50fps、EFFECT 启动切 40fps
+  （`FUN_004296d0(...,0x28)`）、结束恢复 50；ANIM 在
+  50fps 推进。移植 25/20ms 步进本身正确。
+- present 节拍**已修**：EFFECT/SYSG400 转场无步进的
+  update 不再脏标记（60/120Hz 壳下同 progress 全屏重
+  合成+present 挤占帧预算、掉帧后债务又被丢弃，是
+  真机渐变慢/顿挫的系统性主因）；后台闪烁只在表值
+  变化时脏标记；iOS dt 小数毫秒进位（60Hz 截断 16ms
+  系统性慢 ~4%）。Linux/Windows dt 为时间戳差平均
+  正确，已有 gen 跳过静止帧，未改。
+- alpha 曲线：原版查表线性生成（`FUN_00435e60`），
+  移植 RGB565 线性混合误差 ≤1 LSB，非主因。EFFECT
+  handler 表不在伪 C（约 0x421700–0x423110 缺失段），
+  每帧恢复快照非累积 vs 累积贴图未确证，不凭猜测改；
+  ANIM type1/4 累积已确证并实现。
+- 快照时机**已修**：EFFECT 终帧（自然/点按/bypass）
+  先合成落 scene_fb 再解阻塞，紧接 BG+EFFECT/第二段
+  快照取终态而非上一呈现帧；ANIM hold6 终态同步
+  scene_fb；冷启动无显示帧快照取黑（旧先合成新目标
+  作旧面，首个 crossfade 变新到新）。
+- 层序**已修**：活动 EFFECT 在窗口/文字之前、flag=1
+  窗口重绘确证；flag!=1 时脸图（窗口层）不再浮在
+  渐变上。menu chip 参与渐变是否与原版一致未确证。
+- ANIM 重载 displayed copy **已修**：SPRITE 重载显示
+  中 slot 只换 surface，显示保留旧图副本至下次
+  ANIM/BG 重绘（旧实现立即消失）。
+- 未确证/未做：ANIM10/EFFECT38–42 径向（距离缩放
+  丢失，38–42 本包不用）、EFFECT69/震动/掩膜逐像素
+  公式、速度表绝对值与 opt3 缩放、BG_FADE mode!=0、
+  EFFECT lag 跳绘制、ANIM type1 淡出转闪烁后紧接
+  BG+EFFECT 的 scene 快照（依赖壳 present 更新）。
+
 ## 回归断言（本轮新增）
 
 - render_test：极端坐标全贴图入口、源矩形缩放、模糊渗入
@@ -233,3 +277,7 @@
 - engine_test test_effect_grad：EFFECT 10–21/26/30/31/69/88/89
   四分点采样、dt 大跳只推一步、ANIM4/1 累积 alpha 与滞后
   跳绘制、闪烁 slot0 矩形、ANIM5 首矩形累积差异。
+- engine_test test_effect3c：无步进 update gen 不变、大 dt
+  债务逐帧追赶、BG_FADE 第一段无 ghost+预合成底压暗、
+  flag0 脸图不浮渐变、SPRITE 重载保留 displayed copy、
+  ANIM/EFFECT 终态后下一转场快照取终态。

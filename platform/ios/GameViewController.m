@@ -66,6 +66,8 @@
     int _lastEncoding;
     CADisplayLink *_link;
     CFTimeInterval _lastTime;
+    double _dtCarryMs; /* dt 小数毫秒进位: 60Hz 16.667ms 截断成
+                          16 会让全部动画系统性慢 ~4% */
     uint32_t *_rgba;
     uint32_t _lastGen;   /* 帧代次未变跳过整帧转换与贴屏 */
     CGSize _lastBounds;
@@ -1981,11 +1983,17 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)frame:(CADisplayLink *)link
 {
     CFTimeInterval now = CACurrentMediaTime();
-    uint32_t dt = (uint32_t)((now - _lastTime) * 1000.0);
+    double elapsedMs = (now - _lastTime) * 1000.0 + _dtCarryMs;
+    uint32_t dt;
     (void)link;
     _lastTime = now;
-    if (dt > 100)
+    if (elapsedMs > 100.0) {
         dt = 100;
+        _dtCarryMs = 0; /* 后台恢复不额外追赶 */
+    } else {
+        dt = (uint32_t)elapsedMs;
+        _dtCarryMs = elapsedMs - dt;
+    }
     if (_launcherActive) {
         if (!CGRectEqualToRect([_launcherView frame],
                                [[self view] bounds])) {
