@@ -808,8 +808,8 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
         return;
     if (progress < 0)
         progress = 0;
-    if (progress > 255)
-        progress = 255;
+    if (progress > 256)
+        progress = 256;
     if (softness < 1)
         softness = 1;
     if (softness > 511)
@@ -832,14 +832,17 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
                 int bl = (px & 31) << 3;
                 m = (r + g + bl) / 3;
             }
-            /* m<progress-1 全过渡，软边内线性，之后未过渡（软边公式
-               出处为转场 update，伪C 缺失段，未逐指令确证）。 */
-            if (m < progress - 1)
-                t = 255;
-            else if (m >= progress - 1 + softness)
+            /* 掩膜 worker FUN_00433c90：alpha 查表索引=掩膜字节+偏移，
+               即 t 随 (progress-m) 线性、软边 softness 内爬升。
+               终态 progress=256 时 m=255 处 t≈255/softness（softness=64
+               时约 4），角部仍近旧画面——TRMASK33 椭圆暗角在转场
+               结束后保留（2026-12-31 原版对比图确证），不是全亮。
+               旧公式 m<progress-1 全过渡使终态整幅全亮，读错。 */
+            t = (progress - m) * 255 / softness;
+            if (t < 0)
                 t = 0;
-            else
-                t = 255 - (m - (progress - 1)) * 255 / softness;
+            else if (t > 255)
+                t = 255;
             dst->px[i] = t == 0 ? a->px[i]
                          : t == 255 ? b->px[i]
                                     : blend565(a->px[i], b->px[i], t);

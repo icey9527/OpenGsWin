@@ -367,6 +367,16 @@ static void test_extreme_and_mask(void)
     ogs2_fb_clear(&b, 0x001F);
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(fb.px[0] == 0x001F);
+    /* 终态 progress=256、掩膜 255（TRMASK 角部）：t 约 4/255，
+       仍近旧画面 a，椭圆暗角保留，不得全亮成 b */
+    for (i = 0; i < 16; i++) mask.index[i] = 255;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 256, 64);
+    CHECK(fb.px[0] != 0x001F);
+    CHECK(((fb.px[0] >> 11) & 31) >= 28); /* 红分量近 a 的 31 */
+    /* 掩膜 192 处终态全过渡 */
+    for (i = 0; i < 16; i++) mask.index[i] = 192;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 256, 64);
+    CHECK(fb.px[0] == 0x001F);
     ogs2_image_free(&mask);
     ogs2_fb_free(&a);
     ogs2_fb_free(&b);

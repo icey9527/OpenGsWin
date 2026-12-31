@@ -1432,18 +1432,6 @@ int main(int argc, char **argv)
                           ogs2_rgb565(255, 255, 0), 3);
                 draw_text(sh.fb_copy, 60, 130, sh.status,
                           ogs2_rgb565(255, 255, 255), 2);
-            } else if (ogs2_engine_menu_count(sh.eng) > 0 && !sh.menu_open &&
-                       ogs2_engine_menu_hover(sh.eng) >= 0) {
-                int x, y, w, h;
-                ogs2_engine_menu_rect(sh.eng,
-                    (uint32_t)ogs2_engine_menu_hover(sh.eng),
-                    &x, &y, &w, &h);
-                fill_rect(sh.fb_copy, x, y, w, 3, ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x, y + h - 3, w, 3,
-                          ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x, y, 3, h, ogs2_rgb565(255, 255, 0));
-                fill_rect(sh.fb_copy, x + w - 3, y, 3, h,
-                          ogs2_rgb565(255, 255, 0));
             }
             /* 选择肢高亮由核心 SYSG003 光晕绘制，壳层不叠自创框 */
             (void)nchoices;

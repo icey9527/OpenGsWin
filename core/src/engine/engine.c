@@ -248,7 +248,7 @@ struct ogs2_engine {
     int effect_progress;      /* 原版 cur：量程随 type（0..256/160/90/360…） */
     int effect_end;           /* 原版 end */
     int effect_step;          /* 原版 step（带符号） */
-    int effect_hold;          /* 终态保留：0无 1停黑 2停白 3停压暗160 4停压暗128 */
+    int effect_hold;          /* 终态保留：0无 1停黑 2停白 3停压暗160 4停压暗128 5掩膜终态 */
     int effect_accum_ms;
     /* ANIM(244) 状态（handler sub_407770 / update sub_40be70） */
     int anim_active;        /* 阻塞 VM 的动画进行中 */
@@ -396,6 +396,7 @@ struct ogs2_engine {
     int win_state;            /* 0 未查 1 有图 2 无图 */
     ogs2_image cursor_img;    /* SYSG013 等待光标图集 */
     int cursor_state;         /* 0 未查 1 有图 2 无图 */
+    int cursor_frame;         /* 等待光标当前帧 0..3（变化才脏） */
     ogs2_image win_mask;      /* SYSG001M 窗口按钮像素编号命中图 */
     int win_mask_state;       /* 0 未查 1 有图 2 无图 */
     int slider_drag;          /* TITLE_B 滑杆拖动中行号，-1 无 */
@@ -1699,6 +1700,7 @@ static int effect_hold_for(int type)
     if (type == 15 || type == 17) return 2;
     if (type == 82 || type == 83) return 3;
     if (type == 84) return 4;
+    if (type == 20 || type == 21 || type == 92) return 5;
     return 0;
 }
 
@@ -1725,7 +1727,10 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
                 eng->overlay_alpha = eng->pending_overlay_alpha;
             eng->pending_overlay_alpha = 0;
         }
-        eng->effect_hold = (type == 88 || type == 89)
+        /* bypass（特效关/skip）原版 LAB_00421375 对掩膜类直接
+           不透明贴新画面，无暗角终态；自然播完/点按跳终帧才保留。 */
+        eng->effect_hold = (type == 88 || type == 89 ||
+                            type == 20 || type == 21 || type == 92)
                                ? 0
                                : effect_hold_for(type);
         if (flag == 1)
@@ -2237,22 +2242,27 @@ static void draw_confirm(ogs2_engine *eng)
 {
     if (!eng->confirm_kind || !eng->has_confirm_img)
         return;
-    /* SYSG500 面板/文字条/是/否按钮：alpha-test（alpha==0 跳过，
-       其余不透明不混合；无 alpha 平面时色键，见文件头说明） */
-    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 216, 160,
-                                 0, 0, 368, 196);
+    /* 打开确认框原版先 EFFECT 83 压暗到 160/256（FUN_0041a240
+       调 FUN_00420690 type 0x53），正文/背景整体灰显保留；
+       旧实现不压暗（2026-12-31 原版对比图确证）。 */
+    ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 255 - 160);
+    /* SYSG500 面板/文字条 mode 0x20 与 chip 0x21 同走 alpha
+       worker FUN_00429620（FUN_00428360 分发），是逐像素 alpha
+       混合不是 alpha-test：alpha-test 把文字阴影副本也贴成
+       纯白造成重影、按钮不透明贴成黑底白方块（对比图确证）。
+       无 alpha 平面时色键分流（见文件头说明）。 */
+    blit_rect_alpha_or_key(&eng->fb, &eng->confirm_img, 216, 160,
+                           0, 0, 368, 196);
     if (eng->confirm_kind == 1)
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 289, 214,
-                                     0, 250, 228, 27);
+        blit_rect_alpha_or_key(&eng->fb, &eng->confirm_img, 289, 214,
+                               0, 250, 228, 27);
     else
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 281, 214,
-                                     0, 277, 248, 26);
-    /* 是/否按钮是 chip（flags 0x21100001，矩形位优先）不透明
-       mode0，非 alpha-test（FUN_0041a010/415b20） */
-    ogs2_fb_blit_rect(&eng->fb, &eng->confirm_img, 316, 290,
-                      0, eng->confirm_hover == 0 ? 330 : 306, 60, 27, 0);
-    ogs2_fb_blit_rect(&eng->fb, &eng->confirm_img, 418, 290,
-                      72, eng->confirm_hover == 1 ? 330 : 306, 70, 27, 0);
+        blit_rect_alpha_or_key(&eng->fb, &eng->confirm_img, 281, 214,
+                               0, 277, 248, 26);
+    blit_rect_alpha_or_key(&eng->fb, &eng->confirm_img, 316, 290,
+                           0, eng->confirm_hover == 0 ? 330 : 306, 60, 27);
+    blit_rect_alpha_or_key(&eng->fb, &eng->confirm_img, 418, 290,
+                           72, eng->confirm_hover == 1 ? 330 : 306, 70, 27);
 }
 
 static void movie_finish(ogs2_engine *eng)
@@ -3084,6 +3094,19 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (!eng)
         return;
     eng->elapsed_ms += dt_ms;
+    { /* 等待光标动画：原版 FUN_00411fa0 每 6 tick（50fps 下
+         120ms）换一帧共 4 帧。只在帧号变化时脏标记；旧实现
+         合成时无条件 frame_dirty=1，静止等待也每帧全屏重合成
+         +壳层重绘，是闪屏/费电根因之一。 */
+        int f = (int)((eng->elapsed_ms / 120) % 4);
+        if (f != eng->cursor_frame) {
+            eng->cursor_frame = f;
+            if (eng->waiting_msg && !eng->window_hidden &&
+                !eng->backlog_active &&
+                eng->box.shown_chars >= msg_page_target(eng))
+                eng->frame_dirty = 1;
+        }
+    }
     { /* G70/G100 新置位才立即落盘 System.sav（G100 防杀进程后
          重走首运行 OP；G70 落盘值下次启动读入后会被清零重播
          logo，见 system_load_clear_logo_flags）。清位（重播 logo
@@ -5284,20 +5307,19 @@ static void draw_title_a(ogs2_engine *eng)
                 eng->fb.px[yy * OGS2_LOGICAL_W + xx] =
                     (uint16_t)((r << 11) | (g << 5) | b);
             }
-        /* 确认面板/文字条/按钮同 SYSG500：alpha-test */
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 216, 160,
-                                     600, 0, 368, 196);
+        /* 确认面板/文字条/按钮同 SYSG500：逐像素 alpha 混合 */
+        blit_rect_alpha_or_key(&eng->fb, &eng->title_atlas, 216, 160,
+                               600, 0, 368, 196);
         /* 确认文字条：存档源y219，读档源y222 */
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 316, 214,
-                                     600, eng->title_save_mode ? 196 : 222,
-                                     185, 23);
-        /* 确认按钮 chip flags 0x21100001 不透明（同 SYSG500） */
-        ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 316, 290,
-                          600, eng->title_hover == 101 ? 330 : 306,
-                          60, 27, 0);
-        ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 418, 290,
-                          672, eng->title_hover == 102 ? 330 : 306,
-                          70, 27, 0);
+        blit_rect_alpha_or_key(&eng->fb, &eng->title_atlas, 316, 214,
+                               600, eng->title_save_mode ? 196 : 222,
+                               185, 23);
+        blit_rect_alpha_or_key(&eng->fb, &eng->title_atlas, 316, 290,
+                               600, eng->title_hover == 101 ? 330 : 306,
+                               60, 27);
+        blit_rect_alpha_or_key(&eng->fb, &eng->title_atlas, 418, 290,
+                               672, eng->title_hover == 102 ? 330 : 306,
+                               70, 27);
     }
 }
 
@@ -5564,6 +5586,12 @@ if (lower && eng->effect_type < 0 && eng->effect_hold &&
 !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 if (eng->effect_hold == 1) ogs2_fb_clear(&eng->fb, 0);
 else if (eng->effect_hold == 2) ogs2_fb_clear(&eng->fb, 0xFFFF);
+else if (eng->effect_hold == 5)
+/* 掩膜转场终态：progress=256 对 prev 快照再混合，椭圆暗角保留
+   （窗口/文字在其上不受影响）。BG/新 EFFECT 清除。 */
+ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
+eng->has_mask ? &eng->mask : NULL, 256,
+eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
 else ogs2_fb_blend_color(&eng->fb, &eng->fb, 0,
 eng->effect_hold == 3 ? 255 - 160 : 255 - 128);
 }
@@ -5673,7 +5701,12 @@ TEXT_Y2, color2);
 }
 }
 if (lower && eng->waiting_msg && !eng->window_hidden && !eng->backlog_active && eng->box.shown_chars >= msg_page_target(eng)) {
-/* 等待光标 SYSG013：(690,540) 25x25，4 帧每 6 tick（120ms）一帧 */
+/* 等待光标（复逆确证）：图 SYSG013（FUN_004110e0 加载到
+this+0x110），FUN_00411fa0 汇编 dst=(0x2b2,0x21c)=(690,540)
+右下角、src=(帧*25,0) 25x25、模式 0x10000000 色键、每 6 tick
+换帧共 4 帧、窗口可见门控 this+0x6c4；update FUN_004041a0
+case 0x67/0x68/0x6b 逐字完成且无确认输入时调用 animate，
+确认推进时 param=0 复位。坐标不是左下，690,540 无误。 */
 if (eng->cursor_state == 0) {
 ogs2_pak_entry entry;
 eng->cursor_state = 2;
@@ -5682,10 +5715,8 @@ ogs2_grp_decode(entry.data, entry.size, &eng->cursor_img) == OGS2_OK)
 eng->cursor_state = 1;
 }
 if (eng->cursor_state == 1) {
-int f = (int)((eng->elapsed_ms / 120) % 4);
 ogs2_fb_blit_rect_key(&eng->fb, &eng->cursor_img, 690, 540, /* 等待光标色键 */
-25 * f, 0, 25, 25);
-eng->frame_dirty = 1; /* 光标动画需持续重绘 */
+25 * eng->cursor_frame, 0, 25, 25);
 }
 }
 if (eng->sysg400_active && eng->has_sysg400) {
@@ -5866,7 +5897,7 @@ ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(256 - cur));
 /* 掩膜交叉：软边 opt2 仅 ==0 取 64（负值原样，render 钳制>=1）。
    dst 与 b 同缓冲逐像素先读后写安全。 */
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
-eng->has_mask ? &eng->mask : NULL, clamp255(cur),
+eng->has_mask ? &eng->mask : NULL, cur < 0 ? 0 : cur > 256 ? 256 : cur,
 eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
 } else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
 /* 压暗/解除：cur 0<->160，终态亮度 160/255 */

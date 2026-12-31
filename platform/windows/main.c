@@ -7,7 +7,13 @@
    名/封面/引擎/入口/编码，见 docs/launcher.md）；旧平铺 pak 探测
    为一项。只有一个游戏时直接启动，多游戏显示启动列表。
    chs.pak 覆盖由核心保证。路径用 ANSI 版 API 与核心 char 路径
-   一致（中文路径在系统 ANSI 代码页下可用）。 */
+   一致（中文路径在系统 ANSI 代码页下可用）。
+   文字：无 font.atlas 时核心不画字形（缺字不画），壳层在 GDI
+   贴屏后用系统黑体（SimHei 优先）逐字叠加，与 iOS UILabel
+   叠加同几何；有图集时核心已画，不双写。
+   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/阴影，
+   鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
+   “设置”或 F3（TITLE_B），两者互不替代。 */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
@@ -29,6 +35,16 @@
 
 #define MAX_PAKS 64
 
+/* Tab 设置面板几何（逻辑坐标，绘制与鼠标命中共用） */
+#define PANEL_X 210
+#define PANEL_Y 126
+#define PANEL_W 380
+#define PANEL_TITLE_H 46
+#define PANEL_ROW_H 34
+#define PANEL_FOOT_H 34
+#define MENU_ITEMS 8
+#define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
+
 typedef struct {
     uint8_t *data;
     size_t size;
@@ -40,6 +56,7 @@ typedef struct {
     blob paks[MAX_PAKS];
     int pak_count;
     int have_scr;
+    int has_chs; /* 有 chs.pak 时编码默认 CP936（手动改后持久化优先） */
     char status[256];
     int menu_open;
     int menu_sel;
@@ -62,12 +79,17 @@ typedef struct {
     int launcher_active;
     char launcher_status[256];
     int fullscreen;
+    int saved_fullscreen;       /* opengswin.ini 持久化的全屏偏好 */
+    int saved_fullscreen_valid;
+    int encoding_manual;        /* 用户手动改过编码（持久化优先） */
 } shell;
 
 /* waveOut 双缓冲（见文件后部）：launch 换引擎时暂停并持锁，
    防音频回调读到已释放的引擎/pak。 */
 static void audio_pause(shell *sh);
 static void audio_resume(shell *sh);
+static void shell_toggle_fullscreen(shell *sh);
+static void apply_saved_fullscreen(shell *sh);
 
 static ogs2_pak_kind kind_for_name(const char *name)
 {
@@ -336,6 +358,8 @@ static void load_dir(shell *sh, const char *dir)
         sh->pak_count++;
         if (kind == OGS2_PAK_SCR || kind == OGS2_PAK_CHS)
             sh->have_scr = 1;
+        if (kind == OGS2_PAK_CHS)
+            sh->has_chs = 1;
         fprintf(stderr, "pak %s kind=%d size=%lu\n", path, (int)kind,
                 (unsigned long)size);
     } while (FindNextFileA(h, &fd));
@@ -447,7 +471,64 @@ static void scan_flat(shell *sh, const char *root)
         ogs_launcher_add_legacy(sh->games, root, v, NULL);
 }
 
+/* 移植壳设置持久化：编码/缩放/全屏不在原版 System.sav 格式内
+   （原版 config 未定位这三项，硬塞会破坏 PC 互通），放存档目录
+   旁 opengswin.ini；音量/文字速度/阴影走 System.sav 原版字段。
+   返回 bit0=有手动编码记录（优先于 chs 默认 CP936 与 ini 编码）。 */
+static int shell_settings_load(shell *sh)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    char line[128];
+    int have_encoding = 0;
+    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    sh->saved_fullscreen_valid = 0;
+    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        int v;
+        if (sscanf(line, "encoding=%d", &v) == 1 && v >= 0 && v <= 2) {
+            st->encoding = (ogs2_text_encoding)v;
+            have_encoding = 1;
+            sh->encoding_manual = 1;
+        } else if (sscanf(line, "scale=%d", &v) == 1 &&
+                   (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)) {
+            st->scale = v;
+        } else if (sscanf(line, "fullscreen=%d", &v) == 1) {
+            sh->saved_fullscreen = v != 0;
+            sh->saved_fullscreen_valid = 1;
+        }
+    }
+    fclose(f);
+    return have_encoding;
+}
+
+static void shell_settings_save(shell *sh)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    ogs2_settings *st;
+    if (!sh->started)
+        return; /* 未启动时编码还是默认值，写盘会污染手动记录 */
+    ensure_save_dir(sh);
+    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
+    f = fopen(path, "w");
+    if (!f)
+        return;
+    st = ogs2_engine_settings(sh->eng);
+    if (sh->encoding_manual)
+        fprintf(f, "encoding=%d\n", (int)st->encoding);
+    fprintf(f, "scale=%d\nfullscreen=%d\n",
+            (int)st->scale, sh->fullscreen ? 1 : 0);
+    fclose(f);
+}
+
 /* 重建引擎并加载选中游戏的全部资源根（低->高优先，旧合并顺序）。 */
+static HWND g_hwnd;
+static WCHAR g_pending_title[256];
+
 static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
     shell *sh = (shell *)user;
@@ -457,6 +538,8 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
         free(sh->paks[i].data);
     sh->pak_count = 0;
     sh->have_scr = 0;
+    sh->has_chs = 0;
+    sh->encoding_manual = 0;
     ogs2_atlas_free(&sh->atlas);
     memset(&sh->atlas, 0, sizeof(sh->atlas));
     ogs2_engine_free(sh->eng);
@@ -483,6 +566,11 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     system_load(sh);
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(sh->eng)->encoding = entry->encoding;
+    /* 编码优先级：用户手动改过（opengswin.ini）> 有 chs.pak
+       自动 CP936（汉化包字节是 GBK，CP932 解会乱码）> ini 编码
+       > 默认 CP932。截图真机即 chs 在场却 CP932 的情况。 */
+    if (!shell_settings_load(sh) && sh->has_chs)
+        ogs2_engine_settings(sh->eng)->encoding = OGS2_ENCODING_CP936;
     if (entry->entry_script[0])
         sh->started =
             ogs2_engine_start_script(sh->eng, entry->entry_script) ==
@@ -501,9 +589,24 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
         return 0;
     }
     sh->launcher_active = 0;
+    /* 窗口标题走 ini 游戏名（原版标题是游戏名，如「暗与帽子与
+       书之旅人」），不是 OpenGsWin；ini 名 UTF-8 优先、失败
+       按 CP936 解。标题栏蓝/白是窗口激活状态，系统决定。 */
+    if (entry->name[0]) {
+        /* 自动启动在建窗前：先存 pending，建窗后补设（GPT 检查） */
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                    entry->name, -1,
+                                    g_pending_title, 256);
+        if (n <= 0)
+            n = MultiByteToWideChar(936, 0, entry->name, -1,
+                                    g_pending_title, 256);
+        if (n > 0 && g_hwnd)
+            SetWindowTextW(g_hwnd, g_pending_title);
+    }
     sh->menu_open = 0;
     sh->choice_sel = 0;
     sh->force_draw = 1;
+    apply_saved_fullscreen(sh);
     fprintf(stderr, "launched %s (%s)\n", entry->name, entry->id);
     return 1;
 }
@@ -651,64 +754,43 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
     }
 }
 
-static const char *enc_name(ogs2_text_encoding enc)
-{
-    return enc == OGS2_ENCODING_CP936 ? "CP936"
-           : enc == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932";
-}
-
-#define MENU_ITEMS 5
-static void draw_menu(shell *sh, uint16_t *fb)
-{
-    ogs2_settings *st = ogs2_engine_settings(sh->eng);
-    char line[96];
-    int i, x = 240, y = 170, w = 320, h = 240;
-    fill_rect(fb, x, y, w, h, ogs2_rgb565(16, 16, 48));
-    fill_rect(fb, x, y, w, 2, ogs2_rgb565(255, 255, 255));
-    fill_rect(fb, x, y + h - 2, w, 2, ogs2_rgb565(255, 255, 255));
-    draw_text(fb, x + 16, y + 12, "OpenGsWin MENU", ogs2_rgb565(255, 255, 0), 2);
-    for (i = 0; i < MENU_ITEMS; i++) {
-        int ly = y + 52 + i * 34;
-        uint16_t col = i == sh->menu_sel ? ogs2_rgb565(255, 255, 0)
-                                         : ogs2_rgb565(255, 255, 255);
-        switch (i) {
-        case 0: snprintf(line, sizeof(line), "Encoding: %s", enc_name(st->encoding)); break;
-        case 1: snprintf(line, sizeof(line), "Text speed: %d ms", st->text_speed_level * 20); break;
-        case 2: snprintf(line, sizeof(line), "Scale: %s",
-                         st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer"); break;
-        case 3: snprintf(line, sizeof(line), "Volume: %d", st->volume); break;
-        default: snprintf(line, sizeof(line), "Quit"); break;
-        }
-        if (i == sh->menu_sel)
-            draw_text(fb, x + 16, ly, ">", col, 2);
-        draw_text(fb, x + 40, ly, line, col, 2);
-    }
-    draw_text(fb, x + 16, y + h - 26, "Up/Down select  Left/Right change",
-              ogs2_rgb565(180, 180, 180), 1);
-}
-
-/* 菜单调整：dir=-1/+1；返回 1 表示退出游戏 */
+/* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
+   编码/缩放/全屏持久化 opengswin.ini，速度/音量/阴影写
+   System.sav 原版字段，改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
     switch (sh->menu_sel) {
     case 0:
         st->encoding = (ogs2_text_encoding)((st->encoding + dir + 3) % 3);
+        sh->encoding_manual = 1;
         break;
-    case 1: /* 文字速度档位 0/20/40/60ms，与组B tick 表一致 */
+    case 1: /* 文字速度档位 0..3，与原版 tick 表一致 */
         st->text_speed_level += dir;
         if (st->text_speed_level < 0) st->text_speed_level = 0;
         if (st->text_speed_level > 3) st->text_speed_level = 3;
+        st->text_speed = st->text_speed_level * 20;
         break;
     case 2:
         st->scale = st->scale == OGS2_SCALE_FIT ? OGS2_SCALE_INTEGER
                                                 : OGS2_SCALE_FIT;
         break;
     case 3:
+        shell_toggle_fullscreen(sh);
+        break;
+    case 4:
         st->volume += dir * 10;
         if (st->volume < 0) st->volume = 0;
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
+        break;
+    case 5:
+        st->text_shadow = !st->text_shadow;
+        break;
+    case 6: /* 原版游戏设置（TITLE_B）：打开成功才关面板，
+               被原版谓词挡下（转场/选择中等）保持面板不误关 */
+        if (ogs2_engine_command(sh->eng, 3))
+            sh->menu_open = 0;
         break;
     default:
         if (dir != 0)
@@ -716,6 +798,9 @@ static int menu_adjust(shell *sh, int dir)
         break;
     }
     sh->force_draw = 1;
+    shell_settings_save(sh);
+    if (sh->started)
+        system_save(sh);
     return 0;
 }
 
@@ -790,23 +875,9 @@ static void draw_launcher(shell *sh)
                          sh->atlas.data != NULL, cover_for, sh);
     memcpy(sh->fb_copy, sh->launcher_fb.px,
            OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    if (!sh->atlas.data) {
-        draw_text(sh->fb_copy, 24, 18, "OpenGsWin",
-                  ogs2_rgb565(255, 220, 80), 2);
-        for (i = 0; i < sh->ui.count; i++) {
-            int x, y, w, h;
-            const ogs_launcher_entry *e;
-            if (!ogs_launcher_ui_card_rect(&sh->ui, i, &x, &y, &w, &h))
-                continue;
-            e = &sh->games->entries[sh->ui.visible[i]];
-            draw_text(sh->fb_copy, x + 8, y + h - 48, e->name,
-                      ogs2_rgb565(255, 255, 255), 1);
-            draw_text(sh->fb_copy, x + 8, y + h - 28,
-                      e->engine == OGS_VERSION_GSWIN5 ? "GsWin5" :
-                      e->engine == OGS_VERSION_GSWIN2 ? "GsWin2" : "?",
-                      ogs2_rgb565(170, 170, 190), 1);
-        }
-    }
+    /* 标题/游戏名无图集时 paint 里 GDI 黑体叠加（中文名不乱码），
+       帧缓冲只留底部英文状态行 */
+    (void)i;
     if (sh->launcher_status[0])
         draw_text(sh->fb_copy, 24, OGS2_LOGICAL_H - 24,
                   sh->launcher_status, ogs2_rgb565(255, 160, 80), 1);
@@ -824,7 +895,6 @@ static int16_t g_wave_buf[AUDIO_BUFS][AUDIO_FRAMES * 2];
 static CRITICAL_SECTION g_audio_cs;
 static int g_audio_stop;
 static shell *g_sh;
-static HWND g_hwnd;
 static int g_running = 1;
 
 static void audio_fill(shell *sh, int16_t *out, size_t frames)
@@ -948,20 +1018,554 @@ static void compute_dst(HWND hwnd, RECT *dst, int *cw, int *ch)
     dst->bottom = dst->top + dh;
 }
 
+/* ---- 系统黑体文字叠加（无 font.atlas 时） ----
+   根因：核心 draw_text_run 靠字形图集画字，缺图集时
+   ogs2_text_draw_glyph 直接不画（防占位框双写）；iOS 壳有
+   UILabel 原生叠加，Windows 壳此前没有，于是正文/名字/选择肢/
+   backlog/菜单说明全无字。现按 iOS 同几何用 GDI 系统字体逐字
+   叠加：SimHei（黑体）优先，缺失回退微软雅黑/MS Gothic/宋体。
+   逐字固定步进（全角24/半角12、行高26、21全角/行、禁则挂行末）
+   与核心 draw_text_run_alpha 一致，不靠比例字体自然换行。 */
+static WCHAR g_face[64];
+static int g_face_ready;
+static HFONT g_fonts[6];
+static int g_font_px[6];
+
+static int CALLBACK face_enum_cb(const LOGFONTW *lf,
+                                 const TEXTMETRICW *tm, DWORD type,
+                                 LPARAM lp)
+{
+    (void)lf; (void)tm; (void)type;
+    *(int *)lp = 1;
+    return 0;
+}
+
+static const WCHAR *pick_face(void)
+{
+    static const WCHAR *names[] = {
+        L"SimHei", L"Microsoft YaHei", L"MS Gothic", L"SimSun", NULL
+    };
+    int i;
+    if (g_face_ready)
+        return g_face;
+    g_face_ready = 1;
+    wcscpy(g_face, L"SimHei");
+    for (i = 0; names[i]; i++) {
+        LOGFONTW lf;
+        HDC dc = GetDC(NULL);
+        int found = 0;
+        memset(&lf, 0, sizeof(lf));
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcsncpy(lf.lfFaceName, names[i], 31);
+        if (dc) {
+            EnumFontFamiliesExW(dc, &lf, face_enum_cb,
+                                (LPARAM)&found, 0);
+            ReleaseDC(NULL, dc);
+        }
+        if (found) {
+            wcsncpy(g_face, names[i], 63);
+            break;
+        }
+    }
+    fprintf(stderr, "text font: %ls\n", g_face);
+    return g_face;
+}
+
+static HFONT get_font(HDC hdc, int px)
+{
+    int i, slot = 0;
+    if (px < 8)
+        px = 8;
+    for (i = 0; i < 6; i++) {
+        if (g_fonts[i] && g_font_px[i] == px)
+            return g_fonts[i];
+        if (!g_fonts[i]) {
+            slot = i;
+            break;
+        }
+        slot = i;
+    }
+    if (g_fonts[slot]) {
+        /* 淘汰前先解除选择：删仍选中的 GDI 对象是未定义行为
+           （GPT GDI 检查高优先级项） */
+        SelectObject(hdc, GetStockObject(SYSTEM_FONT));
+        DeleteObject(g_fonts[slot]);
+    }
+    g_fonts[slot] = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS,
+                                ANTIALIASED_QUALITY,
+                                DEFAULT_PITCH | FF_DONTCARE,
+                                pick_face());
+    g_font_px[slot] = px;
+    return g_fonts[slot];
+}
+
+/* 原始字节 -> Unicode 并剥控制码（与 iOS decodeText+cleanText
+   一致）：CP932=932/CP936=936/UTF-8；CP936 时 ∮(U+222E) 还原
+   ♪(U+266A)（yami 封包占位符，原版靠 TextOutW hook 还原）。
+   返回宽字符数，out 由调用方 free。 */
+static WCHAR *decode_wide(ogs2_text_encoding enc, const uint8_t *bytes,
+                          size_t len, int *out_len)
+{
+    UINT cp = enc == OGS2_ENCODING_CP936 ? 936
+              : enc == OGS2_ENCODING_UTF8 ? CP_UTF8 : 932;
+    int n, i, m;
+    WCHAR *buf;
+    *out_len = 0;
+    if (!bytes || len == 0)
+        return NULL;
+    n = MultiByteToWideChar(cp, 0, (LPCSTR)bytes, (int)len, NULL, 0);
+    if (n <= 0)
+        return NULL;
+    buf = (WCHAR *)malloc((size_t)(n + 1) * sizeof(WCHAR));
+    if (!buf)
+        return NULL;
+    n = MultiByteToWideChar(cp, 0, (LPCSTR)bytes, (int)len, buf, n);
+    if (n <= 0) {
+        free(buf);
+        return NULL;
+    }
+    m = 0;
+    for (i = 0; i < n; i++) {
+        if (buf[i] == L'#' && i + 1 < n &&
+            wcschr(L"FBN DSMW", buf[i + 1]) && buf[i + 1] != L' ') {
+            i++; /* #F/#B/#N/#D/#S/#M/#W 零宽，不占逐字进度 */
+            continue;
+        }
+        if (enc == OGS2_ENCODING_CP936 && buf[i] == 0x222E)
+            buf[i] = 0x266A; /* ∮ -> ♪ */
+        buf[m++] = buf[i];
+    }
+    buf[m] = 0;
+    *out_len = m;
+    return buf;
+}
+
+static int wide_step(WCHAR c)
+{
+    if (c < 0x80 || (c >= 0xFF61 && c <= 0xFF9F))
+        return 12; /* ASCII/半角片假名 */
+    return 24;
+}
+
+static int wide_kinsoku(WCHAR c)
+{
+    return wcschr(L"、。・！？」』】）］｝，．：；…‥ー"
+                  L"ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ",
+                  c) != NULL;
+}
+
+/* 画一段文本，几何镜像核心 draw_text_run_alpha：start/shown 只计
+   显示字符（控制码已剥），每页 4 行截断。dst 为贴屏矩形，
+   scale=dst宽/800。 */
+static void draw_run_gdi(HDC hdc, const RECT *dst, double scale,
+                         const uint8_t *text, size_t len,
+                         size_t start, size_t shown,
+                         int x0, int y0, COLORREF color, int shadow)
+{
+    int n = 0, i, cx = 0, cy = 0;
+    size_t count = 0;
+    WCHAR *s = decode_wide(ogs2_engine_settings(g_sh->eng)->encoding,
+                           text, len, &n);
+    HFONT font;
+    if (!s)
+        return;
+    font = get_font(hdc, (int)(OGS2_MSG_FONT_PX * scale + 0.5));
+    SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    for (i = 0; i < n && count < shown; i++) {
+        WCHAR c = s[i];
+        int units = 1, step;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n)
+            units = 2; /* 代理对算一个显示字符 */
+        count++;
+        if (count <= start) {
+            i += units - 1;
+            continue;
+        }
+        if (c == L'\n') {
+            cx = 0;
+            cy++;
+            continue;
+        }
+        if (c == L'\r')
+            continue;
+        step = wide_step(c);
+        if (cx + step > OGS2_MSG_COLS * OGS2_MSG_STEP_FULL &&
+            !wide_kinsoku(c)) {
+            cx = 0;
+            cy++;
+        }
+        if (cy >= 4)
+            break;
+        {
+            int px = dst->left + (int)((x0 + cx) * scale);
+            int py = dst->top + (int)((y0 + cy * OGS2_MSG_LINE_H) * scale);
+            if (shadow) {
+                int off = (int)(2 * scale + 0.5);
+                if (off < 1)
+                    off = 1;
+                SetTextColor(hdc, RGB(32, 32, 32));
+                TextOutW(hdc, px + off, py + off, s + i, units);
+            }
+            SetTextColor(hdc, color);
+            TextOutW(hdc, px, py, s + i, units);
+        }
+        cx += step;
+        i += units - 1;
+    }
+    free(s);
+}
+
+/* 确认框打开时核心已把帧压暗到 160/256，壳层叠加正文同步
+   灰显（原版正文保留灰显，2026-12-31 对比图）。 */
+static COLORREF argb_color_dim(uint32_t argb, int dim)
+{
+    int r = (argb >> 16) & 255, g = (argb >> 8) & 255, b = argb & 255;
+    if (dim) {
+        r = r * 160 / 256; g = g * 160 / 256; b = b * 160 / 256;
+    }
+    return RGB(r, g, b);
+}
+
+/* 游戏文字叠加：MSG 名字/正文/#B 第二流、菜单说明、选择肢、
+   backlog，与 iOS presentFrame/refreshChoices 同门控同几何。
+   有 font.atlas 时核心已画字，调用方不进这里防双写。 */
+static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
+{
+    shell *sh = g_sh;
+    ogs2_engine *eng = sh->eng;
+    int shadow = ogs2_engine_settings(eng)->text_shadow;
+    if (ogs2_engine_msg_visible(eng)) {
+        size_t len, len2, name_len;
+        const uint8_t *text = ogs2_engine_msg_text(eng, &len);
+        const uint8_t *text2 = ogs2_engine_msg_text2(eng, &len2);
+        const uint8_t *name = ogs2_engine_msg_name(eng, &name_len);
+        int x0 = ogs2_engine_msg_text_x(eng);
+        COLORREF color = argb_color_dim(ogs2_engine_msg_color(eng),
+                                        ogs2_engine_confirm_active(eng));
+        int body_y = OGS2_MSG_TEXT_Y;
+        if (name) {
+            /* 【名字】瞬显，名字行 y=456，正文下移一行 */
+            uint8_t buf[160];
+            size_t n = 0;
+            ogs2_text_encoding enc =
+                ogs2_engine_settings(eng)->encoding;
+            if (name_len + 8 < sizeof(buf)) {
+                if (enc == OGS2_ENCODING_UTF8) {
+                    memcpy(buf, "\xE3\x80\x90", 3); n = 3;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    memcpy(buf + n, "\xE3\x80\x91", 3); n += 3;
+                } else if (enc == OGS2_ENCODING_CP936) {
+                    buf[n++] = 0xA1; buf[n++] = 0xBE;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    buf[n++] = 0xA1; buf[n++] = 0xBF;
+                } else {
+                    buf[n++] = 0x81; buf[n++] = 0x79;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    buf[n++] = 0x81; buf[n++] = 0x7A;
+                }
+                draw_run_gdi(hdc, dst, scale, buf, n, 0, (size_t)-1,
+                             x0, OGS2_MSG_TEXT_Y, color, shadow);
+            }
+            body_y += OGS2_MSG_LINE_H;
+        }
+        draw_run_gdi(hdc, dst, scale, text, len,
+                     ogs2_engine_msg_page_start(eng),
+                     ogs2_engine_msg_shown1(eng),
+                     x0, body_y, color, shadow);
+        if (text2)
+            draw_run_gdi(hdc, dst, scale, text2, len2, 0,
+                         ogs2_engine_msg_shown2(eng),
+                         x0, 508, argb_color_dim(ogs2_engine_msg_color2(eng),
+                                                ogs2_engine_confirm_active(eng)),
+                         shadow);
+    }
+    {
+        size_t desc_len = 0;
+        const uint8_t *desc = ogs2_engine_menu_desc(eng, &desc_len);
+        if (desc) {
+            int dx = 235, dy = 500;
+            ogs2_engine_menu_desc_pos(eng, &dx, &dy);
+            draw_run_gdi(hdc, dst, scale, desc, desc_len, 0, (size_t)-1,
+                         dx, dy, RGB(250, 250, 250), shadow);
+        }
+    }
+    if (!ogs2_engine_backlog_active(eng) &&
+        ogs2_engine_title_active(eng) == 0 &&
+        !ogs2_engine_book_active(eng)) {
+        uint32_t i, count = ogs2_engine_choice_count(eng);
+        for (i = 0; i < count; i++) {
+            int rx, ry, rw, rh, factor, alpha;
+            const uint8_t *text;
+            size_t len;
+            int n = 0, j, cx;
+            WCHAR *s;
+            int dw, dh, tx, ty, cell_px;
+            COLORREF color;
+            if (ogs2_engine_choice_text(eng, i, &text, &len) != OGS2_OK)
+                continue;
+            ogs2_engine_choice_rect(eng, i, &rx, &ry, &rw, &rh);
+            factor = ogs2_engine_choice_factor(eng, i);
+            if (factor <= 0)
+                continue;
+            alpha = factor > 255 ? 255 : factor;
+            /* 居中公式与核心 draw_choice_text 一致（字节长）；
+               文字随底图同 factor 缩放，alpha 以压暗近似 */
+            dw = rw * factor / 256; if (dw < 1) dw = 1;
+            dh = rh * factor / 256; if (dh < 1) dh = 1;
+            tx = (rw - 24 * (int)len / 2) / 2;
+            ty = (rh - 24) / 2;
+            cx = rx + (rw - dw) / 2 + tx * factor / 256;
+            cell_px = (int)(24 * factor / 256 * scale + 0.5);
+            SelectObject(hdc, get_font(hdc, cell_px));
+            SetBkMode(hdc, TRANSPARENT);
+            color = RGB(242 * alpha / 255, 242 * alpha / 255,
+                        242 * alpha / 255);
+            s = decode_wide(ogs2_engine_settings(eng)->encoding,
+                            text, len, &n);
+            if (!s)
+                continue;
+            for (j = 0; j < n; j++) {
+                int step = wide_step(s[j]) * factor / 256;
+                int px = dst->left + (int)(cx * scale);
+                int py = dst->top +
+                    (int)((ry + (rh - dh) / 2 + ty * factor / 256) * scale);
+                if (step < 1)
+                    step = 1;
+                if (shadow && alpha >= 200) {
+                    int off = (int)(2 * scale + 0.5);
+                    if (off < 1) off = 1;
+                    SetTextColor(hdc, RGB(32, 32, 32));
+                    TextOutW(hdc, px + off, py + off, s + j, 1);
+                }
+                SetTextColor(hdc, color);
+                TextOutW(hdc, px, py, s + j, 1);
+                cx += step;
+            }
+            free(s);
+        }
+    }
+    if (ogs2_engine_backlog_active(eng)) {
+        int i;
+        for (i = 0; i < 3; i++) {
+            const uint8_t *text;
+            size_t len;
+            int bx, by, bw, bh;
+            if (!ogs2_engine_backlog_entry(eng, i, &text, &len))
+                continue;
+            ogs2_engine_backlog_rect(eng, i, &bx, &by, &bw, &bh);
+            draw_run_gdi(hdc, dst, scale, text, len, 0, (size_t)-1,
+                         bx, by,
+                         i == ogs2_engine_backlog_hover(eng)
+                             ? RGB(255, 98, 98) : RGB(255, 255, 255),
+                         shadow);
+        }
+    }
+}
+
+/* 启动列表游戏名（ini 名字多为 UTF-8，失败回退 CP936） */
+static void draw_launcher_text_gdi(HDC hdc, const RECT *dst, double scale)
+{
+    shell *sh = g_sh;
+    int i;
+    SelectObject(hdc, get_font(hdc, (int)(22 * scale + 0.5)));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(232, 220, 190));
+    TextOutW(hdc, dst->left + (int)(24 * scale),
+             dst->top + (int)(14 * scale), L"OpenGsWin", 9);
+    for (i = 0; i < sh->ui.count; i++) {
+        int x, y, w, h, n;
+        const ogs_launcher_entry *e;
+        WCHAR buf[128];
+        if (!ogs_launcher_ui_card_rect(&sh->ui, i, &x, &y, &w, &h))
+            continue;
+        e = &sh->games->entries[sh->ui.visible[i]];
+        n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, e->name,
+                                -1, buf, 127);
+        if (n <= 0)
+            n = MultiByteToWideChar(936, 0, e->name, -1, buf, 127);
+        if (n <= 0)
+            continue;
+        SelectObject(hdc, get_font(hdc, (int)(17 * scale + 0.5)));
+        SetTextColor(hdc, RGB(245, 242, 235));
+        TextOutW(hdc, dst->left + (int)((x + 8) * scale),
+                 dst->top + (int)((y + h - 50) * scale), buf, n - 1);
+        SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
+        SetTextColor(hdc, RGB(170, 170, 190));
+        {
+            const WCHAR *eng_name =
+                e->engine == OGS_VERSION_GSWIN5 ? L"GsWin5" :
+                e->engine == OGS_VERSION_GSWIN2 ? L"GsWin2" : L"?";
+            TextOutW(hdc, dst->left + (int)((x + 8) * scale),
+                     dst->top + (int)((y + h - 28) * scale), eng_name,
+                     (int)wcslen(eng_name));
+        }
+    }
+}
+
+/* ---- Tab 移植设置面板（保留原菜单功能，视觉重做） ----
+   深色半透明圆角面板、细金边、选中行柔和高亮、标签左值右、
+   底部小字提示；系统黑体中文标签。逻辑坐标几何与鼠标命中共用。 */
+
+static int panel_row_at(int lx, int ly)
+{
+    int row;
+    if (lx < PANEL_X || lx >= PANEL_X + PANEL_W ||
+        ly < PANEL_Y + PANEL_TITLE_H ||
+        ly >= PANEL_Y + PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H)
+        return -1;
+    row = (ly - PANEL_Y - PANEL_TITLE_H) / PANEL_ROW_H;
+    return row < MENU_ITEMS ? row : -1;
+}
+
+static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
+{
+    shell *sh = g_sh;
+    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    static const WCHAR *labels[MENU_ITEMS] = {
+        L"文字编码", L"文字速度", L"画面缩放", L"全屏",
+        L"主音量", L"文字阴影", L"原版游戏设置", L"退出游戏"
+    };
+    WCHAR values[MENU_ITEMS][32];
+    RECT pr;
+    HBRUSH brush;
+    HPEN pen;
+    int i;
+    pr.left = dst->left + (int)(PANEL_X * scale);
+    pr.top = dst->top + (int)(PANEL_Y * scale);
+    pr.right = dst->left + (int)((PANEL_X + PANEL_W) * scale);
+    pr.bottom = dst->top + (int)((PANEL_Y + PANEL_H) * scale);
+    /* 半透明深色底：AlphaBlend 需 msimg32，改用深色实底+细边
+       保持零额外依赖；圆角小半径不做胶囊 */
+    brush = CreateSolidBrush(RGB(18, 18, 28));
+    pen = CreatePen(PS_SOLID, 1, RGB(150, 128, 84));
+    SelectObject(hdc, brush);
+    SelectObject(hdc, pen);
+    RoundRect(hdc, pr.left, pr.top, pr.right, pr.bottom,
+              (int)(10 * scale) + 2, (int)(10 * scale) + 2);
+    SelectObject(hdc, GetStockObject(BLACK_BRUSH));
+    SelectObject(hdc, GetStockObject(BLACK_PEN));
+    DeleteObject(brush);
+    DeleteObject(pen);
+    SetBkMode(hdc, TRANSPARENT);
+    SelectObject(hdc, get_font(hdc, (int)(20 * scale + 0.5)));
+    SetTextColor(hdc, RGB(232, 220, 190));
+    TextOutW(hdc, pr.left + (int)(22 * scale),
+             pr.top + (int)(12 * scale), L"设置", 2);
+    SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
+    SetTextColor(hdc, RGB(150, 148, 140));
+    TextOutW(hdc, pr.left + (int)(76 * scale),
+             pr.top + (int)(18 * scale), L"Tab 关闭 · F3 原版设置", 16);
+    swprintf(values[0], 32, L"%ls",
+             st->encoding == OGS2_ENCODING_CP936 ? L"CP936（中文）" :
+             st->encoding == OGS2_ENCODING_UTF8 ? L"UTF-8" : L"CP932（日文）");
+    swprintf(values[1], 32, L"%d", st->text_speed_level);
+    swprintf(values[2], 32, L"%ls",
+             st->scale == OGS2_SCALE_FIT ? L"等比例填充" : L"整数倍");
+    swprintf(values[3], 32, L"%ls", sh->fullscreen ? L"开" : L"关");
+    swprintf(values[4], 32, L"%d", st->volume);
+    swprintf(values[5], 32, L"%ls", st->text_shadow ? L"开" : L"关");
+    swprintf(values[6], 32, L"F3");
+    swprintf(values[7], 32, L"");
+    for (i = 0; i < MENU_ITEMS; i++) {
+        int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
+        RECT rr;
+        SIZE sz;
+        rr.left = dst->left + (int)((PANEL_X + 10) * scale);
+        rr.right = dst->left + (int)((PANEL_X + PANEL_W - 10) * scale);
+        rr.top = dst->top + (int)(ry * scale);
+        rr.bottom = dst->top + (int)((ry + PANEL_ROW_H) * scale);
+        if (i == sh->menu_sel) {
+            HBRUSH hb = CreateSolidBrush(RGB(52, 48, 40));
+            HPEN hp = CreatePen(PS_SOLID, 1, RGB(120, 104, 70));
+            SelectObject(hdc, hb);
+            SelectObject(hdc, hp);
+            RoundRect(hdc, rr.left, rr.top + 2, rr.right, rr.bottom - 2,
+                      (int)(6 * scale) + 2, (int)(6 * scale) + 2);
+            SelectObject(hdc, GetStockObject(BLACK_BRUSH));
+            SelectObject(hdc, GetStockObject(BLACK_PEN));
+            DeleteObject(hb);
+            DeleteObject(hp);
+        }
+        SelectObject(hdc, get_font(hdc, (int)(18 * scale + 0.5)));
+        SetTextColor(hdc, i == sh->menu_sel ? RGB(250, 244, 224)
+                                            : RGB(216, 212, 202));
+        TextOutW(hdc, dst->left + (int)((PANEL_X + 24) * scale),
+                 dst->top + (int)((ry + 7) * scale), labels[i],
+                 (int)wcslen(labels[i]));
+        if (values[i][0]) {
+            /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
+            WCHAR vbuf[40];
+            if (i < 6)
+                swprintf(vbuf, 40, L"◀ %ls ▶", values[i]);
+            else
+                swprintf(vbuf, 40, L"%ls", values[i]);
+            GetTextExtentPoint32W(hdc, vbuf, (int)wcslen(vbuf), &sz);
+            SetTextColor(hdc, i == sh->menu_sel ? RGB(240, 222, 170)
+                                                : RGB(190, 186, 174));
+            TextOutW(hdc, rr.right - (int)(14 * scale) - sz.cx,
+                     dst->top + (int)((ry + 7) * scale), vbuf,
+                     (int)wcslen(vbuf));
+        }
+    }
+    SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
+    SetTextColor(hdc, RGB(150, 148, 140));
+    TextOutW(hdc, pr.left + (int)(22 * scale),
+             pr.bottom - (int)(26 * scale),
+             L"↑↓ 选择 · ←→ 调整 · 鼠标点击 · Esc/Tab 关闭", 33);
+}
+
+/* 双缓冲贴屏（治闪屏）：整帧先在内存 DC 合成（黑边+帧缓冲
+   StretchDIBits+黑体文字+Tab 面板），再一次 BitBlt 上屏；
+   WM_ERASEBKGND 已拦截不擦背景，InvalidateRect 只在脏帧发。
+   旧版直接往屏幕 DC 先 FillRect 全黑再贴图再叠字，每步都
+   可见，逐字/光标动画高频重绘即闪。 */
+static HDC g_mem_dc;
+static HBITMAP g_mem_bmp;
+static HBITMAP g_mem_old_bmp;
+static int g_mem_w, g_mem_h;
+
 static void paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
     RECT rc, dst;
     int cw, ch;
+    HDC mem;
     GetClientRect(hwnd, &rc);
-    FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    cw = rc.right - rc.left;
+    ch = rc.bottom - rc.top;
+    if (cw <= 0 || ch <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    if (!g_mem_dc)
+        g_mem_dc = CreateCompatibleDC(hdc);
+    mem = g_mem_dc;
+    if (!g_mem_bmp || g_mem_w != cw || g_mem_h != ch) {
+        if (g_mem_bmp) {
+            SelectObject(mem, g_mem_old_bmp); /* 选中时删不掉 */
+            DeleteObject(g_mem_bmp);
+        }
+        g_mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        g_mem_w = cw;
+        g_mem_h = ch;
+        g_mem_old_bmp = (HBITMAP)SelectObject(mem, g_mem_bmp);
+    }
+    FillRect(mem, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
     if (g_sh && g_sh->fb_copy) {
         struct {
             BITMAPINFOHEADER hdr;
             DWORD masks[3];
         } bmi;
+        int dw, dh;
+        double scale;
         compute_dst(hwnd, &dst, &cw, &ch);
+        dw = dst.right - dst.left;
+        dh = dst.bottom - dst.top;
+        scale = dw > 0 ? (double)dw / OGS2_LOGICAL_W : 1.0;
         memset(&bmi, 0, sizeof(bmi));
         bmi.hdr.biSize = sizeof(bmi.hdr);
         bmi.hdr.biWidth = OGS2_LOGICAL_W;
@@ -972,13 +1576,35 @@ static void paint(HWND hwnd)
         bmi.masks[0] = 0xF800;
         bmi.masks[1] = 0x07E0;
         bmi.masks[2] = 0x001F;
-        SetStretchBltMode(hdc, COLORONCOLOR);
-        StretchDIBits(hdc, dst.left, dst.top,
-                      dst.right - dst.left, dst.bottom - dst.top,
+        /* 放大用最近邻保像素锐度，缩小用 HALFTONE 防丢行 */
+        if (dw < OGS2_LOGICAL_W || dh < OGS2_LOGICAL_H) {
+            SetStretchBltMode(mem, HALFTONE);
+            SetBrushOrgEx(mem, 0, 0, NULL);
+        } else {
+            SetStretchBltMode(mem, COLORONCOLOR);
+        }
+        StretchDIBits(mem, dst.left, dst.top, dw, dh,
                       0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H,
                       g_sh->fb_copy, (BITMAPINFO *)&bmi, DIB_RGB_COLORS,
                       SRCCOPY);
+        /* 文字/面板叠加裁剪到画面矩形，不溢进黑边 */
+        IntersectClipRect(mem, dst.left, dst.top, dst.right, dst.bottom);
+        if (g_sh->launcher_active) {
+            if (!g_sh->atlas.data)
+                draw_launcher_text_gdi(mem, &dst, scale);
+        } else if (g_sh->started && !g_sh->atlas.data) {
+            draw_game_text_gdi(mem, &dst, scale);
+        }
+        if (g_sh->menu_open && g_sh->started)
+            draw_panel_gdi(mem, &dst, scale);
+        SelectClipRgn(mem, NULL);
+        /* 还原 stock 对象，字体缓存淘汰时不删选中字体 */
+        SelectObject(mem, GetStockObject(DEFAULT_GUI_FONT));
+        SelectObject(mem, GetStockObject(BLACK_BRUSH));
+        SelectObject(mem, GetStockObject(BLACK_PEN));
     }
+    BitBlt(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+           mem, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
 }
 
@@ -1024,13 +1650,29 @@ static void toggle_fullscreen(HWND hwnd)
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+static void shell_toggle_fullscreen(shell *sh)
+{
+    if (!g_hwnd)
+        return;
+    toggle_fullscreen(g_hwnd);
+    shell_settings_save(sh);
+}
+
+static void apply_saved_fullscreen(shell *sh)
+{
+    if (g_hwnd && sh->saved_fullscreen_valid && sh->saved_fullscreen &&
+        !sh->fullscreen)
+        toggle_fullscreen(g_hwnd);
+}
+
 /* 返回 1 表示退出 */
 static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
                       int alt, int ctrl)
 {
+    (void)hwnd;
     if (vk == VK_F5 || (vk == VK_RETURN && alt)) {
         if (!repeat)
-            toggle_fullscreen(hwnd);
+            shell_toggle_fullscreen(sh);
         return 0;
     }
     if (sh->launcher_active) {
@@ -1052,6 +1694,31 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
         default: break;
         }
         sh->force_draw = 1;
+        return 0;
+    }
+    if (sh->menu_open) {
+        /* Tab 面板打开时暂停推进（主循环不 update），按键只进面板 */
+        if (repeat && vk != VK_UP && vk != VK_DOWN &&
+            vk != VK_LEFT && vk != VK_RIGHT)
+            return 0;
+        switch (vk) {
+        case VK_TAB: case VK_ESCAPE: case 'M':
+            sh->menu_open = 0;
+            sh->force_draw = 1;
+            break;
+        case VK_UP:
+            sh->menu_sel = (sh->menu_sel + MENU_ITEMS - 1) % MENU_ITEMS;
+            sh->force_draw = 1;
+            break;
+        case VK_DOWN:
+            sh->menu_sel = (sh->menu_sel + 1) % MENU_ITEMS;
+            sh->force_draw = 1;
+            break;
+        case VK_LEFT: return menu_adjust(sh, -1);
+        case VK_RIGHT: return menu_adjust(sh, 1);
+        case VK_RETURN: case VK_SPACE: return menu_adjust(sh, 1);
+        default: break;
+        }
         return 0;
     }
     /* 按住重复：原版方向边沿只触发一次，仅 backlog 持 Up/Down
@@ -1155,7 +1822,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ogs2_engine_set_ctrl_skip(sh->eng, 0);
         return 0;
     case WM_MOUSEMOVE:
-        if (sh && !sh->launcher_active && !sh->menu_open) {
+        if (sh && sh->menu_open) {
+            int row;
+            to_logical(hwnd, (short)LOWORD(lp), (short)HIWORD(lp),
+                       &lx, &ly);
+            row = panel_row_at(lx, ly);
+            if (row >= 0 && row != sh->menu_sel) {
+                sh->menu_sel = row;
+                sh->force_draw = 1;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        } else if (sh && !sh->launcher_active && !sh->menu_open) {
             to_logical(hwnd, (short)LOWORD(lp), (short)HIWORD(lp),
                        &lx, &ly);
             ogs2_engine_hover(sh->eng, lx, ly); /* 菜单悬停态/说明文 */
@@ -1172,6 +1849,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (idx >= 0)
                 launch_entry(sh, &sh->games->entries[idx]);
             sh->force_draw = 1;
+        } else if (sh->menu_open) {
+            int row = panel_row_at(lx, ly);
+            if (msg == WM_RBUTTONDOWN || row < 0) {
+                sh->menu_open = 0; /* 右键/点面板外关闭，不进引擎 */
+                sh->force_draw = 1;
+            } else if (row != sh->menu_sel) {
+                sh->menu_sel = row;
+                sh->force_draw = 1;
+            } else if (menu_adjust(sh,
+                                   lx < PANEL_X + PANEL_W / 2 ? -1 : 1)) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
         } else if (!sh->menu_open && lx >= 0 && lx < OGS2_LOGICAL_W &&
                    ly >= 0 && ly < OGS2_LOGICAL_H) {
             if (msg == WM_RBUTTONDOWN)
@@ -1232,6 +1923,18 @@ int main(int argc, char **argv)
 
     memset(&sh, 0, sizeof(sh));
     g_sh = &sh;
+    /* DPI 感知：不声明时高 DPI 下系统拉伸窗口位图，画面糊且
+       缩放重绘更易闪。动态取 Per-Monitor V2（Win10 1703+），
+       老系统回退 SetProcessDPIAware，均失败也不影响运行。 */
+    {
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        typedef BOOL (WINAPI *set_ctx_fn)(HANDLE);
+        set_ctx_fn set_ctx = user32 ? (set_ctx_fn)(void *)
+            GetProcAddress(user32, "SetProcessDpiAwarenessContext")
+            : NULL;
+        if (!set_ctx || !set_ctx((HANDLE)-4)) /* PER_MONITOR_AWARE_V2 */
+            SetProcessDPIAware();
+    }
     InitializeCriticalSection(&g_audio_cs);
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc)
@@ -1350,7 +2053,7 @@ int main(int argc, char **argv)
                  "or copy pak files directly next to\n"
                  "the executable, or into OpenGsWin/game/\n\n"
                  "then restart.\n\n"
-                 "M/Tab: menu    Q: quit");
+                 "Tab: settings    Q: quit");
         if (sh.launcher_status[0])
             snprintf(sh.status, sizeof(sh.status), "%s",
                      sh.launcher_status);
@@ -1369,13 +2072,33 @@ int main(int argc, char **argv)
         fprintf(stderr, "RegisterClass failed\n");
         return 1;
     }
+    /* 顶部只有系统标准标题栏，无菜单栏（Tab 覆盖层替代；原版
+       有菜单栏资源 102/103 + 固定边框 0xCA0000，咱们保留可拖拽
+       缩放的 WS_THICKFRAME）。客户区精确 800x600：DPI 感知后用
+       AdjustWindowRectExForDpi 按当前 DPI 算边框/标题栏高，
+       不被系统虚拟化放大。窗口居中同原版。 */
     wr.left = wr.top = 0;
     wr.right = OGS2_LOGICAL_W;
     wr.bottom = OGS2_LOGICAL_H;
-    AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
-    g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin",
-                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                             CW_USEDEFAULT, wr.right - wr.left,
+    {
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        typedef BOOL (WINAPI *adj_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        typedef UINT (WINAPI *get_dpi_fn)(void);
+        adj_dpi_fn adj_dpi = user32 ? (adj_dpi_fn)(void *)
+            GetProcAddress(user32, "AdjustWindowRectExForDpi") : NULL;
+        get_dpi_fn get_dpi = user32 ? (get_dpi_fn)(void *)
+            GetProcAddress(user32, "GetDpiForSystem") : NULL;
+        if (!adj_dpi || !adj_dpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0,
+                                 get_dpi ? get_dpi() : 96))
+            AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    }
+    g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin - Tab \xE8\xAE\xBE\xE7\xBD\xAE",
+                             WS_OVERLAPPEDWINDOW,
+                             (GetSystemMetrics(SM_CXSCREEN) -
+                              (wr.right - wr.left)) / 2,
+                             (GetSystemMetrics(SM_CYSCREEN) -
+                              (wr.bottom - wr.top)) / 2,
+                             wr.right - wr.left,
                              wr.bottom - wr.top, NULL, NULL,
                              wc.hInstance, NULL);
     if (!g_hwnd) {
@@ -1390,6 +2113,16 @@ int main(int argc, char **argv)
     memset(sh.fb_copy, 0, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
     memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
     sh.force_draw = 1;
+    if (g_pending_title[0])
+        SetWindowTextW(g_hwnd, g_pending_title);
+    /* 首帧先备好再显示，避免首显黑底/先叠字（GPT 检查） */
+    if (sh.launcher_active)
+        draw_launcher(&sh);
+    else if (sh.started) {
+        const ogs2_fb *fb0 = ogs2_engine_frame(sh.eng);
+        memcpy(sh.fb_copy, fb0->px,
+               OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+    }
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     audio_init(&sh);
@@ -1446,27 +2179,15 @@ int main(int argc, char **argv)
                               ogs2_rgb565(255, 255, 0), 3);
                     draw_text(sh.fb_copy, 60, 130, sh.status,
                               ogs2_rgb565(255, 255, 255), 2);
-                } else if (ogs2_engine_menu_count(sh.eng) > 0 &&
-                           !sh.menu_open &&
-                           ogs2_engine_menu_hover(sh.eng) >= 0) {
-                    int x, y, w, h;
-                    ogs2_engine_menu_rect(
-                        sh.eng, (uint32_t)ogs2_engine_menu_hover(sh.eng),
-                        &x, &y, &w, &h);
-                    fill_rect(sh.fb_copy, x, y, w, 3,
-                              ogs2_rgb565(255, 255, 0));
-                    fill_rect(sh.fb_copy, x, y + h - 3, w, 3,
-                              ogs2_rgb565(255, 255, 0));
-                    fill_rect(sh.fb_copy, x, y, 3, h,
-                              ogs2_rgb565(255, 255, 0));
-                    fill_rect(sh.fb_copy, x + w - 3, y, 3, h,
-                              ogs2_rgb565(255, 255, 0));
                 }
-                /* 选择肢高亮由核心 SYSG003 光晕绘制，壳层不叠自创框 */
-                if (sh.menu_open)
-                    draw_menu(&sh, sh.fb_copy);
+                /* 选择肢高亮由核心 SYSG003 光晕绘制，壳层不叠自创框；
+                   Tab 面板在 paint 里 GDI 叠加，不进帧缓冲 */
                 /* 只在画面变化时重绘贴屏 */
-                if (sh.force_draw ||
+                /* 无字形图集时正文在 paint 里 GDI 叠加、不进帧
+                   缓冲，纯文字变化（逐字显示）底图不变，memcmp
+                   会误滤漏刷（GPT 检查高优先级）；此时 gen 变
+                   化即重绘。有图集时文字在帧内，memcmp 有效。 */
+                if (sh.force_draw || !sh.atlas.data ||
                     memcmp(sh.fb_copy, sh.fb_prev,
                            OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2) != 0) {
                     memcpy(sh.fb_prev, sh.fb_copy,
