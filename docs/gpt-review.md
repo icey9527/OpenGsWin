@@ -216,8 +216,11 @@ make -s CC=gcc bench PAK="$pak2"
       EFFECT21 终态全亮（LUT 公式）无误；椭圆来自 BG_FADE
       覆盖层 LBG*（752x400 8bpp 无 alpha）的四边渐隐
       alpha，移植漏生成故呈矩形全亮，已按原版逐像素量测
-      补 ogs2_image_add_edge_alpha（左右 75px/上下 55px
-      smoothstep）。底部半透明=该渐隐+S​YSG001 alpha 渐变。
+      补 ogs2_image_add_edge_alpha（复测更正：左右 170px/
+      上下 110px smoothstep 相乘后再 smoothstep 压角，并排
+      对照图用户确认满意）。底部半透明=该渐隐+SYSG001
+      alpha 渐变。确认框压暗只压场景层，SYSG001 金框/按钮/
+      等待光标保持亮色（原版金框峰值约 235，整帧压暗约 90）。
 - [x] 确认框：EFFECT 83 黑 alpha160 压暗（保留 96/256，
       2027-01-01 更正方向）、正文灰显、SYSG500
       mode 0x20/0x21 逐像素 alpha 混合（非 alpha-test/不透明，
