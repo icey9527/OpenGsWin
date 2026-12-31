@@ -258,7 +258,7 @@ struct ogs2_engine {
     int effect_progress;      /* 原版 cur：量程随 type（0..256/160/90/360…） */
     int effect_end;           /* 原版 end */
     int effect_step;          /* 原版 step（带符号） */
-    int effect_hold;          /* 终态保留：0无 1停黑 2停白 3停压暗160 4停压暗128 5掩膜终态 6保留旧显示面(prev_fb) */
+    int effect_hold;          /* 终态保留：0无 1停黑 2停白 3停压暗160 4停压暗128 5掩膜终态 6保留旧显示面(prev_fb) 7即时4/5只贴BG面 */
     int effect_rect_x, effect_rect_y; /* 转场 dst 矩形（FUN_00420610 this+0x58） */
     int effect_rect_w, effect_rect_h; /* <=0 = 全帧（EFFECT/84/87 段） */
     int effect_accum_ms;
@@ -1322,6 +1322,16 @@ static void surface_sync(ogs2_engine *eng, int slot, const ogs2_image *img)
     eng->sprites[slot].has = image_clone(&eng->sprites[slot].img, img);
 }
 
+/* 槽名镜像到 S 变量（FUN_00410120 登记时 FUN_004019e0
+   strncpy(S[slot], name, 0x80)，slot0..5；加载失败不登记、
+   镜像不改，清除登记镜像空串）。脚本可读 S0..S5。 */
+static void mirror_slot_name(ogs2_engine *eng, int slot, const char *name)
+{
+    if (eng->vm && slot >= 0 && slot <= 5 && name)
+        ogs2_vm_set_str_var(eng->vm, slot, (const uint8_t *)name,
+                            strlen(name));
+}
+
 /* 上一选择肢快照：pending 在选择入口拍，选中提交为 prev。 */
 static void snap_clear(struct prev_choice_snap *sn)
 {
@@ -1658,11 +1668,12 @@ static void replay_deferred(ogs2_engine *eng)
 }
 
 /* EFFECT 量程/步长表（原版 FUN_00420690，40fps）：cur/end/step。
-   base=速度表 DAT_00460704[idx]，idx=1（opt3 非 2/3）时由慢/快
-   档 4/8 反推 base=2；opt3=2/3 的表值不在伪C，现 x2/x4 猜测
-   保留（仅作用于 base 派生步长；固定步长 type 不缩放，22/23
-   改 end 50/40/34 与原版一致）。返回 0=即时/未知（原版 return
-   0/4 不启动动画）。 */
+   base=速度表 DAT_00460704[idx]，.rdata 实读 [1,2,4,8]
+   （idx0..3，FUN_004205d0 钳 0..3、负数取 idx0）；脚本 opt3
+   仅 ==2/3 时改 idx（FUN_00420690 param3），其余 idx=1
+   base=2，内部 84/87 段 idx2 base=4、确认框 83 idx3 base=8。
+   固定步长 type 不缩放，22/23 改 end 50/40/34。返回 0=即时/
+   未知（原版 return 0/4 不启动动画）。 */
 static int effect_range_for(int type, int opt3, int *cur, int *end,
                             int *step)
 {
@@ -1740,12 +1751,14 @@ static int effect_range_for(int type, int opt3, int *cur, int *end,
         *step = 2; return 1;
     case 93:                     /* 360->0 步长-9，40帧 */
         *cur = 360; *end = 0; *step = -9; return 1;
-    case 100: case 101: case 102: /* 震动振幅32（cur=振幅，步长未确证） */
+    case 100: case 101: case 102: /* 震动振幅32：update handler
+        0x421ba0 每帧 cur--（启动函数不设 step），共32帧 */
         *cur = 32; *end = 0; *step = -1; return 1;
-    case 103: case 104: case 105: /* 震动振幅64 */
-        *cur = 64; *end = 0; *step = -2; return 1;
-    case 106:                    /* 震动振幅128 */
-        *cur = 128; *end = 0; *step = -4; return 1;
+    case 103: case 104: case 105: /* 震动振幅64，同 handler cur--，64帧 */
+        *cur = 64; *end = 0; *step = -1; return 1;
+    case 106:                    /* 震动振幅128：handler 0x423040
+                                     每帧 cur--，128帧（波纹近似） */
+        *cur = 128; *end = 0; *step = -1; return 1;
     default:
         return 0; /* 0-9/46-47/56-59/70-81/94-99/未知：即时
                        （原版 default return 4 报错，移植安全即时） */
@@ -1875,6 +1888,15 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
     eng->effect_rect_w = rw; eng->effect_rect_h = rh;
     if (!effect_enabled(eng) || eng->skip_mode || eng->ctrl_skip ||
         !effect_range_for(type, opt3, &cur, &end, &step)) {
+        /* 即时 type2-7（FUN_00420690 case0-7）：非 bypass 时
+           2/3 no-op 不贴新画面、4/5 只贴 slot0 BG 面（4 不透明/
+           5 逐像素 alpha，dst 全帧，hold7 只合成 BG 不画
+           sprite/overlay）；bypass（skip/特效关）时 2-6 统一
+           贴新画面（LAB_00421375 通用分支），与即时语义不同。
+           6 贴场景面与保留式合成等价，7 贴 slot8 面未模拟。 */
+        int instant_preserve = effect_enabled(eng) && !eng->skip_mode &&
+                               !eng->ctrl_skip &&
+                               (type == 2 || type == 3);
         /* 字节5关/skip/Ctrl/即时 type：入口瞬时 bypass，落终态 */
         eng->effect_type = -1;
         if (eng->pending_effect_type >= 0) {
@@ -1889,7 +1911,7 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
             eng->pending_effect_opt3 = -1;
             /* 先把第一段 bypass 终态合成一帧（如 BG_FADE 84 压暗），
                第二段快照取其场景层 scene_fb，矩形外保留压暗 */
-            if (effect_bypass_preserves(type)) {
+            if (effect_bypass_preserves(type) || instant_preserve) {
                 effect_snapshot_display(eng, was_hold6);
                 eng->effect_hold = 6;
             } else {
@@ -1909,9 +1931,10 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
         /* bypass 终态的矩形外/掩膜混合都以旧场景 prev_fb 为源，
            先快照（hold6 保留面已是旧场景则不覆盖） */
         effect_snapshot_display(eng, was_hold6);
-        if (effect_bypass_preserves(type)) {
-            /* [effect] bypass 88/89/>=100: 不贴新画面, 快照旧显示面
-               保留合成 (hold6), 直至 BG/新 EFFECT/ANIM 清除。 */
+        if (effect_bypass_preserves(type) || instant_preserve) {
+            /* [effect] bypass 88/89/>=100 与即时2/3: 不贴新画面,
+               快照旧显示面保留合成 (hold6), 直至 BG/新
+               EFFECT/ANIM 清除。 */
             eng->effect_hold = 6;
         } else {
             /* bypass 掩膜类直接不透明贴新画面，无暗角终态；
@@ -1926,8 +1949,13 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
             eng->window_visible = 0;
             ogs2_textbox_clear(&eng->box);
         }
-        if (!effect_bypass_preserves(type))
-            effect_finish_partial_preserve(eng, type, 0);
+        if (!effect_bypass_preserves(type) && !instant_preserve) {
+            if (effect_enabled(eng) && !eng->skip_mode &&
+                !eng->ctrl_skip && (type == 4 || type == 5))
+                eng->effect_hold = 7; /* 只贴 BG 面 */
+            else
+                effect_finish_partial_preserve(eng, type, 0);
+        }
         eng->frame_dirty = 1;
         return;
     }
@@ -2688,6 +2716,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             ogs2_image_free(&eng->bg);
             eng->bg = img;
             snprintf(eng->bg_name, sizeof(eng->bg_name), "%s", name);
+            mirror_slot_name(eng, 0, eng->bg_name);
+            mirror_slot_name(eng, 2, "");
+            mirror_slot_name(eng, 3, "");
             eng->has_bg = 1;
             eng->bg_dst_x = arg_seq(ev, 1, 0);
             eng->bg_dst_y = arg_seq(ev, 2, 0);
@@ -2735,19 +2766,28 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 120: case 121: /* MASK: name，slot5 掩膜源，不绘制 */
         if (load_image(eng, &eng->mask, ev->text, ev->text_len,
                        eng->mask_name)) {
+            mirror_slot_name(eng, 5, eng->mask_name);
             eng->has_mask = 1;
             surface_sync(eng, 5, &eng->mask);
         }
         break;
-    case 126: /* EFFECT: type,flag,opt2软边,opt3速度档 */
+    case 126: /* EFFECT: type,flag,opt2软边,opt3速度档。高速
+                   skip 位 0x10 时 handler FUN_004075e0 直接 return，
+                   不启动转场也不改窗口（与普通 skip bypass 落终态
+                   不同）；移植 skip_mode2 入口未接（原版置位调用点
+                   伪C/汇编均未找到），守卫先行对齐。 */
+        if (eng->skip_mode == 2)
+            break;
         start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
                          arg_seq(ev, 2, 0),
                          (ev->arg_present & 8) ? ev->args[3] : -1);
         break;
     case 128: { /* BG_FADE: name,type,flag,x,y,mode。mode!=0 原版
-                   恒重载 slot3+BG alpha128 预合成+覆盖层不透明贴
-                   slot2 再转场；本移植近似为单段（覆盖层 alpha255
-                   压全 BG），真 SCR mode 恒省略，未确证等价。 */
+                   恒重载 slot3（同名也重载）、场景面 alpha128 贴
+                   BG、slot2 预合成（场景不透明+覆盖层不透明贴
+                   x,y）再以 slot0 BG dst 矩形转场；本移植单段
+                   覆盖层 alpha255 压 BG，矩形已对齐 BG 矩形，
+                   预合成源差异（旧场景透出）未模拟。 */
         char buf[64];
         int was_empty = eng->overlay_name[0] == 0; /* 409bb0: slot3 名空 */
         int mode = arg_seq(ev, 5, 0);
@@ -2757,15 +2797,21 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = 0;
-        if (strcmp(buf, eng->overlay_name) != 0) {
-            /* 异名才重载（409bb0 同名不重载）；登记名+surface+可见层 */
+        if (mode != 0 || strcmp(buf, eng->overlay_name) != 0) {
+            /* mode0 异名才重载（409bb0 同名不重载），mode!=0 恒
+               重载；登记名+surface+可见层。加载失败原版清 slot3
+               结构后 return 0 不转场（S3 镜像不改），旧实现仍
+               全帧转场。 */
             if (load_image(eng, &eng->overlay, ev->text, ev->text_len,
                            eng->overlay_name)) {
+                mirror_slot_name(eng, 3, eng->overlay_name);
                 eng->has_overlay = 1;
                 surface_sync(eng, 3, &eng->overlay);
             } else {
                 eng->has_overlay = 0;
                 eng->overlay_name[0] = 0;
+                ogs2_image_free(&eng->overlay);
+                break;
             }
         } else if (eng->sprites[3].has) {
             /* 同名不重载：预合成源是当前 slot3 surface（可能已被
@@ -2785,16 +2831,20 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->sprites[3].src_x = 0;
             eng->sprites[3].src_y = 0;
         }
-        /* 脚本段只转 slot3 矩形（FUN_00409bb0 7122: dst=+0x40c
-           x/y/w/h, src=+0x3fc）；84 段全帧（7037 传 BG 全矩形）。
-           mode!=0 原版 dst 为 slot2 矩形 +0x1a8（7193），其尺寸
-           由预合成 FUN_0040a840 定为 slot3 尺寸，未确证，暂同
-           slot3 矩形。无 overlay（加载失败近似路径）退全帧。 */
+        /* mode0 脚本段只转 slot3 矩形（FUN_00409bb0 7122:
+           dst=+0x40c x/y/w/h, src=+0x3fc）；84 段全帧。mode!=0
+           dst=+0x1a8 slot0 BG dst 矩形、src=+0x198（7193），
+           BG 矩形尺寸恒 800x600（FUN_004064a0 写死），矩形外
+           覆盖层区外也转到 BG+覆盖预合成面。 */
         {
-            int rx = eng->has_overlay ? eng->overlay_x : 0;
-            int ry = eng->has_overlay ? eng->overlay_y : 0;
-            int rw = eng->has_overlay ? eng->overlay.width : 0;
-            int rh = eng->has_overlay ? eng->overlay.height : 0;
+            int rx = mode != 0 ? eng->bg_dst_x
+                     : eng->has_overlay ? eng->overlay_x : 0;
+            int ry = mode != 0 ? eng->bg_dst_y
+                     : eng->has_overlay ? eng->overlay_y : 0;
+            int rw = mode != 0 ? OGS2_LOGICAL_W
+                     : eng->has_overlay ? eng->overlay.width : 0;
+            int rh = mode != 0 ? OGS2_LOGICAL_H
+                     : eng->has_overlay ? eng->overlay.height : 0;
             if (mode == 0 && was_empty &&
                 strcmp(eng->bg_name, "BLACK") != 0) {
                 /* 两段式：先 type84 压暗，再脚本 type 转场 */
@@ -2836,6 +2886,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         }
         eng->has_overlay = 0;
         eng->overlay_name[0] = 0;
+        mirror_slot_name(eng, 3, "");
         ogs2_image_free(&eng->overlay);
         eng->pending_effect_type = 87;
         eng->pending_effect_flag = 1;
@@ -2856,6 +2907,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break; /* 原版同名直接return（40a900 查槽名），不更新visible */
         if (load_image(eng, &eng->chara, ev->text, ev->text_len,
                        eng->chara_name)) {
+            mirror_slot_name(eng, 1, eng->chara_name);
             eng->has_chara = 1;
             surface_sync(eng, 1, &eng->chara);
             eng->chara_visible = arg_or(ev, 1, 1) != 0;
@@ -2872,6 +2924,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         if (eng->chara_name[0]) {
             eng->has_chara = 0;
             eng->chara_name[0] = '\0';
+            mirror_slot_name(eng, 1, "");
             ogs2_image_free(&eng->chara);
         }
         break;
@@ -5297,6 +5350,13 @@ int ogs2_engine_msg_visible(const ogs2_engine *eng){
 }
 int ogs2_engine_auto_mode(const ogs2_engine *eng){ return eng ? eng->auto_mode : 0; }
 int ogs2_engine_skip_mode(const ogs2_engine *eng){ return eng ? eng->skip_mode : 0; }
+ogs2_err ogs2_engine_get_str_var(const ogs2_engine *eng, int32_t index,
+                                 const uint8_t **ptr, size_t *len)
+{
+    if (!eng || !eng->vm)
+        return OGS2_ERR_INVAL;
+    return ogs2_vm_get_str_var(eng->vm, index, ptr, len);
+}
 
 /* 命令门控：logo/转场/选择/书本/系统画面/done 按原版谓词挡。 */
 static int command_blocked(ogs2_engine *eng)
@@ -5959,7 +6019,7 @@ s->img.width, s->img.height, 0);
    半透明/加色 sprite 的合成结果，再画即重复叠加 */
 for (i = 0; i < 8; i++) {
 sprite *s = &eng->sprites[i];
-if (lower && !preserve && s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
+if (lower && !preserve && eng->effect_hold != 7 && s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 if (i == 7 && eng->flicker_mode != 0) {
 /* ANIM type1 闪烁：slot7 仅全局加算（原版 mode2，忽略像素
    alpha），dst=slot0 dst 矩形、src=(0,0,slot0面宽,面高)
@@ -5993,7 +6053,7 @@ s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha);
 }
 }
-if (lower && !preserve && eng->has_overlay && !eng->waiting_title && !eng->waiting_book && !eng->book_retained)
+if (lower && !preserve && eng->effect_hold != 7 && eng->has_overlay && !eng->waiting_title && !eng->waiting_book && !eng->book_retained)
 ogs2_fb_blit_alpha(&eng->fb, &eng->overlay,
 eng->overlay_x, eng->overlay_y, eng->overlay_alpha);
 if (lower && eng->has_menu_atlas && eng->menu_visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->backlog_active) {
@@ -6129,7 +6189,7 @@ eng->sysg_exit_hover ? 614 : 580, 100, 34, 0);
 /* EFFECT 终态保留（停黑/停白/停压暗）：只压画面层，窗口在其上。
    BG/新 EFFECT 清除（start_effect_opt/BG handler）。 */
 if (lower && eng->effect_type < 0 && eng->effect_hold &&
-eng->effect_hold != 6 &&
+eng->effect_hold != 6 && eng->effect_hold != 7 &&
 !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 int hx0, hy0, hx1, hy1;
 int hpartial = effect_rect_partial(eng, &hx0, &hy0, &hx1, &hy1);
@@ -6144,7 +6204,7 @@ else
 ogs2_fb_clear(&eng->fb, eng->effect_hold == 1 ? 0 : 0xFFFF);
 effect_rect_restore_outside(eng);
 } else if (eng->effect_hold == 5) {
-/* 掩膜转场终态：progress=256 对 prev 快照再混合，椭圆暗角保留
+/* 掩膜转场终态：progress=256 不透明贴新画面（0x430c50 委托）
    （窗口/文字在其上不受影响）。BG/新 EFFECT 清除。 */
 effect_rect_save_outside(eng);
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
@@ -6168,22 +6228,34 @@ int cur = eng->effect_progress;
 int ty = eng->effect_type;
 effect_rect_save_outside(eng); /* 矩形外不转 (BG_FADE/EFFECT2 slot3) */
 if (effect_is_shake(ty)) {
-/* 震动振幅=cur（100-102:32/103-105:64/106:128），随 cur 衰减；
-   偏移波形原版 handler 未确证，水平锯齿近似。 */
+/* 震动 handler 0x421ba0：每帧 cur-- 后偏移=rand()%cur，cur 偶数
+   取负；100/103 横、101/104 纵、102/105 横（跳表 0x421c90
+   [be9,c09,c29] 重复）。106 handler 0x423040 逐行正弦波纹，
+   此处仍整帧横移近似。rand 序列以确定性伪随机替代 CRT rand。 */
 int amp = cur > 0 ? cur : 0;
 if (amp > 0) {
-int dx = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
-(uint32_t)(amp * 2 + 1)) - amp;
+int off = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
+(uint32_t)amp);
+int dx = 0, dy = 0;
+if ((amp & 1) == 0)
+off = -off;
+if (ty == 101 || ty == 104)
+dy = off;
+else
+dx = off;
 ogs2_fb tmp = eng->scene_fb; /* 不覆写 prev_fb 快照（矩形外恢复源） */
 memcpy(tmp.px, eng->fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
 ogs2_fb_clear(&eng->fb, 0);
 {
 int yy, w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
-if (w > 0)
-for (yy = 0; yy < OGS2_LOGICAL_H; yy++)
-memcpy(eng->fb.px + yy * OGS2_LOGICAL_W + (dx > 0 ? dx : 0),
-tmp.px + yy * OGS2_LOGICAL_W + (dx < 0 ? -dx : 0),
+int h = OGS2_LOGICAL_H - (dy >= 0 ? dy : -dy);
+if (w > 0 && h > 0)
+for (yy = 0; yy < h; yy++)
+memcpy(eng->fb.px + (yy + (dy > 0 ? dy : 0)) * OGS2_LOGICAL_W +
+(dx > 0 ? dx : 0),
+tmp.px + (yy + (dy < 0 ? -dy : 0)) * OGS2_LOGICAL_W +
+(dx < 0 ? -dx : 0),
 (size_t)w * 2);
 }
 }

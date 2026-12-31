@@ -832,17 +832,27 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
                 int bl = (px & 31) << 3;
                 m = (r + g + bl) / 3;
             }
-            /* 掩膜 worker FUN_00433c90：alpha 查表索引=掩膜字节+偏移，
-               即 t 随 (progress-m) 线性、软边 softness 内爬升。
-               终态 progress=256 时 m=255 处 t≈255/softness（softness=64
-               时约 4），角部仍近旧画面——TRMASK33 椭圆暗角在转场
-               结束后保留（2026-12-31 原版对比图确证），不是全亮。
-               旧公式 m<progress-1 全过渡使终态整幅全亮，读错。 */
-            t = (progress - m) * 255 / softness;
-            if (t < 0)
+            /* 掩膜 LUT（mode 0x80001 虚表+0x20 实现 0x430c50 建表、
+               worker 0x433c90 查表）：progress=cur(1..255) 时
+               m<cur 全新画面；m=cur-1+k（k>=1）alpha 索引
+               255-ceil(255k/softness)，k>=softness 为旧画面。
+               即爬升区在 m∈[cur,cur+softness)，旧公式
+               (progress-m)*255/softness 把爬升区错放在
+               [cur-softness,cur)。cur=256 原版委托不透明贴新
+               画面，终态全亮；cur=0 不绘制。 */
+            if (progress <= 0)
                 t = 0;
-            else if (t > 255)
+            else if (progress >= 256)
                 t = 255;
+            else {
+                int k = m - (progress - 1);
+                if (k <= 0)
+                    t = 255;
+                else if (k >= softness)
+                    t = 0;
+                else
+                    t = 255 - (255 * k + softness - 1) / softness;
+            }
             dst->px[i] = t == 0 ? a->px[i]
                          : t == 255 ? b->px[i]
                                     : blend565(a->px[i], b->px[i], t);

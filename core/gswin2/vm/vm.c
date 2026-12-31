@@ -1709,6 +1709,14 @@ ogs2_err ogs2_vm_get_str_var(const ogs2_vm *vm, int32_t index,
     return OGS2_OK;
 }
 
+ogs2_err ogs2_vm_set_str_var(ogs2_vm *vm, int32_t index,
+                             const uint8_t *ptr, size_t len)
+{
+    if (!vm || !ptr)
+        return OGS2_ERR_INVAL;
+    return str_var_set(vm, index, ptr, len);
+}
+
 uint32_t ogs2_vm_exec_count(const ogs2_vm *vm, uint32_t opcode)
 {
     if (!vm || opcode >= OGS2_VM_OPCODE_SLOTS)

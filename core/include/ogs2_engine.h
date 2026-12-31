@@ -148,6 +148,9 @@ int ogs2_engine_window_hidden(const ogs2_engine *eng);
 int ogs2_engine_msg_visible(const ogs2_engine *eng);
 int ogs2_engine_auto_mode(const ogs2_engine *eng);
 int ogs2_engine_skip_mode(const ogs2_engine *eng);
+/* S 字符串变量只读访问（槽名镜像 S0..S5 等，脚本同源）。 */
+ogs2_err ogs2_engine_get_str_var(const ogs2_engine *eng, int32_t index,
+                                 const uint8_t **ptr, size_t *len);
 /* 返回 1=已切换，0=被门控挡下。auto/skip 互斥。 */
 int ogs2_engine_toggle_auto(ogs2_engine *eng);
 int ogs2_engine_toggle_skip(ogs2_engine *eng);

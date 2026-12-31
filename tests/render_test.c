@@ -367,12 +367,24 @@ static void test_extreme_and_mask(void)
     ogs2_fb_clear(&b, 0x001F);
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(fb.px[0] == 0x001F);
-    /* 终态 progress=256、掩膜 255（TRMASK 角部）：t 约 4/255，
-       仍近旧画面 a，椭圆暗角保留，不得全亮成 b */
+    /* 中间帧 LUT（0x430c50）：progress=128,soft=64 时 m=127 全新、
+       m=160（k=33）t=123 近半、m=192（k=65>=64）全旧；
+       旧公式在 m=128 即全旧，爬升区错位一个 softness */
+    for (i = 0; i < 16; i++) mask.index[i] = 127;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
+    CHECK(fb.px[0] == 0x001F);
+    for (i = 0; i < 16; i++) mask.index[i] = 160;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
+    CHECK(((fb.px[0] >> 11) & 31) >= 14 &&
+          ((fb.px[0] >> 11) & 31) <= 18); /* 红 31*(1-123/255)~16 */
+    CHECK((fb.px[0] & 31) >= 13 && (fb.px[0] & 31) <= 17);
+    for (i = 0; i < 16; i++) mask.index[i] = 192;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
+    CHECK(fb.px[0] == 0xF800);
+    /* 终态 progress=256 原版委托不透明贴，掩膜 255 也全亮成 b */
     for (i = 0; i < 16; i++) mask.index[i] = 255;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 256, 64);
-    CHECK(fb.px[0] != 0x001F);
-    CHECK(((fb.px[0] >> 11) & 31) >= 28); /* 红分量近 a 的 31 */
+    CHECK(fb.px[0] == 0x001F);
     /* 掩膜 192 处终态全过渡 */
     for (i = 0; i < 16; i++) mask.index[i] = 192;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 256, 64);

@@ -92,6 +92,9 @@ ogs2_err ogs2_vm_get_var(const ogs2_vm *vm, int kind, int32_t index,
 ogs2_err ogs2_vm_set_var(ogs2_vm *vm, int kind, int32_t index, int32_t value);
 ogs2_err ogs2_vm_get_str_var(const ogs2_vm *vm, int32_t index,
                              const uint8_t **ptr, size_t *len);
+/* 引擎槽名镜像写 S[slot]（原版 FUN_00410120->004019e0）。 */
+ogs2_err ogs2_vm_set_str_var(ogs2_vm *vm, int32_t index,
+                             const uint8_t *ptr, size_t len);
 
 /* 执行/打桩计数（opcode >= 1024 返回 0）。 */
 uint32_t ogs2_vm_exec_count(const ogs2_vm *vm, uint32_t opcode);
