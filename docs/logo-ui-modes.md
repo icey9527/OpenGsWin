@@ -34,10 +34,10 @@ alpha-test `ogs2_fb_blit_rect_alpha_test`（alpha==0 跳过、其余
 |---|---|
 | 窗口框 SYSG001 | 逐像素 alpha；无 alpha 平面时色键（见下更正） |
 | 窗口按钮 / 等待光标 SYSG013 | 色键 |
-| chip / THUMB | 矩形模式(0x10000000)不透明，其余色键（alpha 命中模式绘制仍色键） |
+| chip / THUMB | 三态：矩形(0x10000000)不透明、alpha(0x20000000)逐像素 0x21、其余色键（2026-12-31 自查更正，见 selfcheck-trans.md） |
 | TITLE_A 面板 / 页签 / 章节条 / 返回 | 不透明 |
 | TITLE_A 数字 / 日期分隔符 | 色键 |
-| TITLE_A 确认框（同 SYSG500 美术） | alpha-test；无 alpha 平面时色键 |
+| TITLE_A 确认框（同 SYSG500 美术） | 面板/文字条 alpha-test（无平面色键）；是/否按钮 chip 不透明 |
 | TITLE_B 全部（滑块/开关/单选/返回） | 不透明 |
 | 背景（TITLE/BOOK 系统背景、SYSG400 底图） | 不透明 |
 | BG | 不透明，ANIM 淡变仅全局 alpha |
@@ -48,7 +48,7 @@ alpha-test `ogs2_fb_blit_rect_alpha_test`（alpha==0 跳过、其余
 | backlog 面板 SYSG012 | alpha；无 alpha 平面时色键 |
 | backlog 箭头 | 逐像素 alpha；无 alpha 平面时色键 |
 | backlog 拇指 | 色键 |
-| SYSG500 面板/文字条/是/否按钮 | alpha-test；无 alpha 平面时色键 |
+| SYSG500 面板/文字条 | alpha-test；无 alpha 平面时色键（是/否按钮 chip 不透明） |
 
 层序修正：选择肢 glow（SYSG003 加算）移到文字之上
 （底图→文字→glow）；SYSG400 激活门控全部下层（BG/sprite/

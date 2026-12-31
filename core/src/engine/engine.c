@@ -38,7 +38,7 @@
 #define TEXT_Y2 508
 
 /* 原版贴图模式逐调用点写死（伪C FUN_00428360 分发）：窗口按钮/
-   等待光标色键、chip/THUMB 矩形模式不透明其余色键、TITLE_A
+   等待光标色键、chip/THUMB 三态（矩形不透明/alpha逐像素/色键）、TITLE_A
    面板/页签不透明而数字色键、TITLE_B 全不透明、背景不透明、
    BOOK 说明条仅全局加算、SYSG400 说明条仅全局 alpha/退出 chip
    不透明。模式表见 docs/logo-ui-modes.md。
@@ -80,6 +80,31 @@ static void blit_rect_alpha_test_or_key(ogs2_fb *fb,
     else
         ogs2_fb_blit_rect_key(fb, img, dx, dy, sx, sy, w, h);
 }
+/* 逐像素 alpha×全局（0x121，如 BOOK chip 交叉淡化）：无 alpha
+   平面时色键区透出、其余按全局混合，不得整矩形盖黑边。 */
+static void blit_rect_alpha_global_or_key(ogs2_fb *fb,
+                                          const ogs2_image *img,
+                                          int dx, int dy, int sx, int sy,
+                                          int w, int h, int global_alpha)
+{
+    ogs2_fb_blit_rect_alpha_key(fb, img, dx, dy, sx, sy, w, h,
+                                global_alpha);
+}
+/* MENU chip/THUMB 三态（伪C FUN_00415b20/416480）：flags
+   0x10000000 矩形不透明(0)、0x20000000 逐像素 alpha(0x21)、
+   其余色键(0x10000000)。旧实现把 alpha 模式误作色键，半透明
+   像素被不透明拷贝。alpha 模式无平面时色键分流（同上）。 */
+static void blit_rect_menu_mode(ogs2_fb *fb, const ogs2_image *img,
+                                int dx, int dy, int sx, int sy,
+                                int w, int h, int menu_flags)
+{
+    if (menu_flags & 0x10000000)
+        ogs2_fb_blit_rect(fb, img, dx, dy, sx, sy, w, h, 0);
+    else if (menu_flags & 0x20000000)
+        blit_rect_alpha_or_key(fb, img, dx, dy, sx, sy, w, h);
+    else
+        ogs2_fb_blit_rect_key(fb, img, dx, dy, sx, sy, w, h);
+}
 
 typedef struct pak_slot {
     ogs2_pak_kind kind;
@@ -110,6 +135,7 @@ typedef struct sprite {
     int visible;  /* ANIM 已使其显示 */
     int alpha;    /* ANIM 全局 alpha 0..255 */
     int blur;     /* ANIM type2/3/5 水平盒模糊半径，alpha+2r=256 */
+    int blur_pixel_alpha; /* type5=1 逐像素(0x10021)，type2/3=0 仅全局(0x10001) */
     int dst_x, dst_y;
     int src_x, src_y;
     char name[64];
@@ -1660,6 +1686,7 @@ static void anim_apply(ogs2_engine *eng)
             eng->sprites[1 + i].visible = 1;
             eng->sprites[1 + i].alpha = clamp255(a);
             eng->sprites[1 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
+            eng->sprites[1 + i].blur_pixel_alpha = 0; /* type2 0x10001 */
         }
         for (i = 0; i < eng->anim_p4 && 4 + i < 8; i++) {
             int a_in = 256 - (t + 48 * i);
@@ -1674,6 +1701,7 @@ static void anim_apply(ogs2_engine *eng)
             eng->sprites[4 + i].visible = 1;
             eng->sprites[4 + i].alpha = clamp255(a);
             eng->sprites[4 + i].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
+            eng->sprites[4 + i].blur_pixel_alpha = 0;
         }
         break;
     }
@@ -1699,6 +1727,8 @@ static void anim_apply(ogs2_engine *eng)
             eng->sprites[slot].visible = 1;
             eng->sprites[slot].alpha = clamp255(a);
             eng->sprites[slot].blur = (256 - a) / 2 > 0 ? (256 - a) / 2 : 0;
+            eng->sprites[slot].blur_pixel_alpha =
+                eng->anim_type == 5; /* type3 0x10001 / type5 0x10021 */
         }
         break;
     default:
@@ -2050,12 +2080,12 @@ static void draw_confirm(ogs2_engine *eng)
     else
         blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 281, 214,
                                      0, 277, 248, 26);
-    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 316, 290,
-                                 0, eng->confirm_hover == 0 ? 330 : 306,
-                                 60, 27);
-    blit_rect_alpha_test_or_key(&eng->fb, &eng->confirm_img, 418, 290,
-                                 72, eng->confirm_hover == 1 ? 330 : 306,
-                                 70, 27);
+    /* 是/否按钮是 chip（flags 0x21100001，矩形位优先）不透明
+       mode0，非 alpha-test（FUN_0041a010/415b20） */
+    ogs2_fb_blit_rect(&eng->fb, &eng->confirm_img, 316, 290,
+                      0, eng->confirm_hover == 0 ? 330 : 306, 60, 27, 0);
+    ogs2_fb_blit_rect(&eng->fb, &eng->confirm_img, 418, 290,
+                      72, eng->confirm_hover == 1 ? 330 : 306, 70, 27, 0);
 }
 static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
@@ -4878,10 +4908,12 @@ static void draw_title_a(ogs2_engine *eng)
             !eng->save_info_cb(eng->save_user, slot, &info) || !info.exists)
             continue;
         if (eng->has_title_strip && info.chapter >= 0 && info.chapter < 28)
-            ogs2_fb_blit_rect(&eng->fb, &eng->title_strip,
-                              col ? 456 : 143, 158 + 34 * row,
-                              chapter_xy[info.chapter][0],
-                              chapter_xy[info.chapter][1], 116, 26, 0);
+            /* 章节条 SYSG103 色键（FUN_00418c40 mode 0x10000000），
+               旧实现不透明，条外背景色整块盖面板 */
+            ogs2_fb_blit_rect_key(&eng->fb, &eng->title_strip,
+                                  col ? 456 : 143, 158 + 34 * row,
+                                  chapter_xy[info.chapter][0],
+                                  chapter_xy[info.chapter][1], 116, 26);
         {
             int bx = col ? 580 : 264, by = 160 + 34 * row;
             int fields[5];
@@ -4937,12 +4969,13 @@ static void draw_title_a(ogs2_engine *eng)
         blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 316, 214,
                                      600, eng->title_save_mode ? 196 : 222,
                                      185, 23);
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 316, 290,
-                                     600, eng->title_hover == 101 ? 330 : 306,
-                                     60, 27);
-        blit_rect_alpha_test_or_key(&eng->fb, &eng->title_atlas, 418, 290,
-                                     672, eng->title_hover == 102 ? 330 : 306,
-                                     70, 27);
+        /* 确认按钮 chip flags 0x21100001 不透明（同 SYSG500） */
+        ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 316, 290,
+                          600, eng->title_hover == 101 ? 330 : 306,
+                          60, 27, 0);
+        ogs2_fb_blit_rect(&eng->fb, &eng->title_atlas, 418, 290,
+                          672, eng->title_hover == 102 ? 330 : 306,
+                          70, 27, 0);
     }
 }
 
@@ -5082,12 +5115,18 @@ for (i = 0; i < 8; i++) {
 sprite *s = &eng->sprites[i];
 if (lower && s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 if (i == 7 && eng->flicker_mode != 0)
-/* ANIM type1 闪烁：slot7 加色（原版 mode2） */
-ogs2_fb_blit_rect_add(&eng->fb, &s->img, s->dst_x, s->dst_y,
+/* ANIM type1 闪烁：slot7 仅全局加算（原版 mode2，忽略像素
+   alpha；旧实现逐像素加算，a0 区 RGB 被误跳过） */
+ogs2_fb_blit_rect_global_add(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha);
-else if (s->blur > 0)
+else if (s->blur > 0 && s->blur_pixel_alpha)
 ogs2_fb_blit_rect_blur_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
+s->src_x, s->src_y,
+s->img.width, s->img.height, s->alpha, s->blur);
+else if (s->blur > 0)
+/* ANIM type2/3 模糊仅全局 alpha（0x10001），不乘像素 alpha */
+ogs2_fb_blit_rect_blur_global_alpha(&eng->fb, &s->img, s->dst_x, s->dst_y,
 s->src_x, s->src_y,
 s->img.width, s->img.height, s->alpha, s->blur);
 else
@@ -5106,14 +5145,10 @@ int state;
 if (!c->drawn || c->dead)
 continue; /* 抑制位只画 hover 过的；死 chip 不画 */
 state = (i == eng->hover_chip && c->states > 1)? 1: 0;
-/* chip：矩形模式(0x10000000)不透明，其余（含 alpha 命中模式
-   0x20000000，命中判 alpha、绘制仍色键）色键 */
-if (eng->menu_flags & 0x10000000)
-ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, c->x, c->y,
-c->src_x[state], c->src_y[state], c->w, c->h, 0);
-else
-ogs2_fb_blit_rect_key(&eng->fb, &eng->menu_atlas, c->x, c->y,
-c->src_x[state], c->src_y[state], c->w, c->h);
+/* chip 三态：矩形不透明 / alpha 逐像素 / 色键（见 helper） */
+blit_rect_menu_mode(&eng->fb, &eng->menu_atlas, c->x, c->y,
+c->src_x[state], c->src_y[state], c->w, c->h,
+eng->menu_flags);
 }
 }
 if (lower && eng->menu_visible && !eng->waiting_title && !eng->waiting_book &&
@@ -5136,15 +5171,10 @@ ogs2_rgb565(250, 250, 250));
 }
 if (lower && eng->has_menu_atlas && eng->thumb_count > 0 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 for (i = 0; i < eng->thumb_count; i++)
-/* THUMB 同 chip：矩形模式不透明，其余色键 */
-if (eng->menu_flags & 0x10000000)
-ogs2_fb_blit_rect(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
+/* THUMB 同 chip 三态（FUN_00416480） */
+blit_rect_menu_mode(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
 eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
-eng->thumbs[i].w, eng->thumbs[i].h, 0);
-else
-ogs2_fb_blit_rect_key(&eng->fb, &eng->menu_atlas, eng->thumbs[i].x,
-eng->thumbs[i].y, eng->thumbs[i].sx, eng->thumbs[i].sy,
-eng->thumbs[i].w, eng->thumbs[i].h);
+eng->thumbs[i].w, eng->thumbs[i].h, eng->menu_flags);
 }
 if (lower && (eng->waiting_book || eng->book_retained) && eng->has_book_atlas) {
 for (i = 0; i < eng->book_chips; i++) {
@@ -5153,10 +5183,10 @@ int a = eng->book_alpha[i];
 if (a > 255)
 a = 255;
 /* 状态0普通图 + 状态1悬停图交叉淡化（源坐标见 book_src） */
-ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, r[0], r[1],
+blit_rect_alpha_global_or_key(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1], r[2], r[3], 255 - a);
 if (a > 0)
-ogs2_fb_blit_rect_alpha(&eng->fb, &eng->book_atlas, r[0], r[1],
+blit_rect_alpha_global_or_key(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1] - r[3], r[2], r[3], a);
 }
 if (eng->has_book_glow == 1) {
@@ -5243,11 +5273,8 @@ eng->fb.px[yy * OGS2_LOGICAL_W + xx] =
 }
 }
 }
-if (lower && eng->has_chara && eng->chara_visible && !eng->window_hidden &&
-!eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu)
-ogs2_fb_blit_alpha(&eng->fb, &eng->chara, 0,
-OGS2_LOGICAL_H - eng->chara.height, 255);
-/* 窗口按钮画在文本之下 */
+/* 窗口按钮在框图面内（FUN_00411ea0 贴入 SYSG001 面），
+   故在脸图/文本之下；旧实现画在脸图之上 */
 if (lower && eng->window_visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->window_hidden && !eng->waiting_menu) {
 if (eng->cursor_state == 0) {
 ogs2_pak_entry entry;
@@ -5270,6 +5297,10 @@ win_btn_dst[bi][2], win_btn_dst[bi][3]);
 }
 }
 }
+if (lower && eng->has_chara && eng->chara_visible && !eng->window_hidden &&
+!eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu)
+ogs2_fb_blit_alpha(&eng->fb, &eng->chara, 0,
+OGS2_LOGICAL_H - eng->chara.height, 255);
 if (lower && eng->box.visible && eng->box.text && !eng->window_hidden && !eng->waiting_menu && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 int x0 = ogs2_engine_msg_text_x(eng);
 uint32_t argb = ogs2_engine_msg_color(eng);
@@ -5396,7 +5427,8 @@ dx = rx + (rw - dw) / 2;
 dy = ry + (rh - dh) / 2;
 alpha = factor > 255 ? 255 : factor;
 if (eng->choice_bg_state == 1)
-ogs2_fb_blit_scaled_alpha(&eng->fb, &eng->choice_bg, dx, dy, dw, dh,
+/* SYSG002 0x121：有平面逐像素×全局，无平面色键透出 */
+ogs2_fb_blit_scaled_alpha_key(&eng->fb, &eng->choice_bg, dx, dy, dw, dh,
 alpha);
 else {
 uint32_t col = ogs2_vm_choice_color(eng->vm, ci);

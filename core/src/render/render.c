@@ -358,7 +358,8 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
    (sum*(65536/win)+0x8000)>>16；通道 565 位复制展开到 8bit。
    alpha 无平面时恒 255。原版 alpha+2r=256，r 最大 128。 */
 static void blur_sample(const ogs2_image *img, int syy, long long cx,
-                        long *sr, long *sg, long *sb, long *sa, int sign)
+                        long *sr, long *sg, long *sb, long *sa, int sign,
+                        int pixel_alpha)
 {
     int x = cx < 0 ? 0 : cx >= img->width ? img->width - 1 : (int)cx;
     size_t si = (size_t)syy * (size_t)img->width + (size_t)x;
@@ -367,13 +368,16 @@ static void blur_sample(const ogs2_image *img, int syy, long long cx,
     *sr += sign * ((r5 << 3) | (r5 >> 2));
     *sg += sign * ((g6 << 2) | (g6 >> 4));
     *sb += sign * ((b5 << 3) | (b5 >> 2));
-    *sa += sign * (img->alpha ? img->alpha[si] : 255);
+    *sa += sign * ((pixel_alpha && img->alpha) ? img->alpha[si] : 255);
 }
 
-void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
-                                  int dx, int dy, int sx, int sy,
-                                  int w, int h, int global_alpha,
-                                  int blur_r)
+void ogs2_fb_blit_rect_global_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int sx, int sy,
+                                    int w, int h, int global_alpha);
+static void blit_rect_blur(ogs2_fb *fb, const ogs2_image *img,
+                           int dx, int dy, int sx, int sy,
+                           int w, int h, int global_alpha,
+                           int blur_r, int pixel_alpha)
 {
     long long yy, yy0, yy1, xx0, xx1;
     int win, scale;
@@ -383,8 +387,12 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
     if (global_alpha > 255)
         global_alpha = 255;
     if (blur_r <= 0) {
-        ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
-                                global_alpha);
+        if (pixel_alpha)
+            ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
+                                    global_alpha);
+        else
+            ogs2_fb_blit_rect_global_alpha(fb, img, dx, dy, sx, sy,
+                                           w, h, global_alpha);
         return;
     }
     if (blur_r > 512)
@@ -410,7 +418,7 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
         long long xx;
         for (k = -blur_r; k <= blur_r; k++)
             blur_sample(img, syy, (long long)sx + xx0 + k,
-                        &sr, &sg, &sb, &sa, 1);
+                        &sr, &sg, &sb, &sa, 1, pixel_alpha);
         for (xx = xx0; xx < xx1; xx++) {
             int tx = (int)(dx + xx);
             int a = div255((int)(((long long)sa * scale + 0x8000) >> 16) *
@@ -425,12 +433,31 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
             }
             if (xx + 1 < xx1) {
                 blur_sample(img, syy, (long long)sx + xx - blur_r,
-                            &sr, &sg, &sb, &sa, -1);
+                            &sr, &sg, &sb, &sa, -1, pixel_alpha);
                 blur_sample(img, syy, (long long)sx + xx + blur_r + 1,
-                            &sr, &sg, &sb, &sa, 1);
+                            &sr, &sg, &sb, &sa, 1, pixel_alpha);
             }
         }
     }
+}
+
+void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                  int dx, int dy, int sx, int sy,
+                                  int w, int h, int global_alpha,
+                                  int blur_r)
+{
+    blit_rect_blur(fb, img, dx, dy, sx, sy, w, h, global_alpha,
+                   blur_r, 1);
+}
+
+void ogs2_fb_blit_rect_blur_global_alpha(ogs2_fb *fb,
+                                         const ogs2_image *img,
+                                         int dx, int dy, int sx, int sy,
+                                         int w, int h, int global_alpha,
+                                         int blur_r)
+{
+    blit_rect_blur(fb, img, dx, dy, sx, sy, w, h, global_alpha,
+                   blur_r, 0);
 }
 
 /* 源矩形缩放贴图（最近邻）：原版贴图分发 dst/src 矩形尺寸不同
@@ -495,6 +522,45 @@ void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
 }
 
 
+void ogs2_fb_blit_scaled_alpha_key(ogs2_fb *fb, const ogs2_image *img,
+                                   int dx, int dy, int dw, int dh,
+                                   int global_alpha)
+{
+    long long yy, yy0, yy1, xx0, xx1;
+    if (!fb || !fb->px || !img || !img->px || dw <= 0 || dh <= 0 ||
+        global_alpha <= 0 || img->width <= 0 || img->height <= 0)
+        return;
+    if (img->alpha) { /* 有平面：与普通缩放 alpha 相同 */
+        ogs2_fb_blit_scaled_alpha(fb, img, dx, dy, dw, dh, global_alpha);
+        return;
+    }
+    if (global_alpha > 255)
+        global_alpha = 255;
+    yy0 = 0;
+    if (yy0 < -(long long)dy) yy0 = -(long long)dy;
+    yy1 = dh;
+    if (yy1 > (long long)fb->height - dy) yy1 = (long long)fb->height - dy;
+    xx0 = 0;
+    if (xx0 < -(long long)dx) xx0 = -(long long)dx;
+    xx1 = dw;
+    if (xx1 > (long long)fb->width - dx) xx1 = (long long)fb->width - dx;
+    for (yy = yy0; yy < yy1; yy++) {
+        int ty = (int)(dy + yy);
+        int syy = (int)(yy * img->height / dh);
+        long long xx;
+        for (xx = xx0; xx < xx1; xx++) {
+            int tx = (int)(dx + xx);
+            int sxx = (int)(xx * img->width / dw);
+            uint16_t src = img->px[(size_t)syy * (size_t)img->width + sxx];
+            uint16_t *dst = &fb->px[(size_t)ty * fb->width + tx];
+            if (src == img->colorkey)
+                continue; /* 无平面：色键区透出下层，不贴黑矩形 */
+            *dst = global_alpha == 255 ? src
+                                        : blend565(*dst, src, global_alpha);
+        }
+    }
+}
+
 static uint16_t add565(uint16_t dst, uint16_t src, int a)
 {
     int r = ((dst >> 11) & 31) + div255(((src >> 11) & 31) * a);
@@ -504,6 +570,37 @@ static uint16_t add565(uint16_t dst, uint16_t src, int a)
     if (g > 63) g = 63;
     if (b > 31) b = 31;
     return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+void ogs2_fb_blit_rect_alpha_key(ogs2_fb *fb, const ogs2_image *img,
+                                 int dx, int dy, int sx, int sy,
+                                 int w, int h, int global_alpha)
+{
+    int xx, yy;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (img->alpha) {
+        ogs2_fb_blit_rect_alpha(fb, img, dx, dy, sx, sy, w, h,
+                                global_alpha);
+        return;
+    }
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (!clip_rect(fb, img, dx, dy, sx, sy, w, h,
+                   &dx, &dy, &sx, &sy, &w, &h))
+        return;
+    for (yy = 0; yy < h; yy++) {
+        const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
+        uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
+        for (xx = 0; xx < w; xx++) {
+            if (src[xx] == img->colorkey)
+                continue;
+            dst[xx] = global_alpha == 255
+                          ? src[xx]
+                          : blend565(dst[xx], src[xx], global_alpha);
+        }
+    }
 }
 
 void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
@@ -628,6 +725,8 @@ void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
         uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
         for (xx = 0; xx < w; xx++) {
             int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
+            if (!sa && src[xx] == img->colorkey)
+                continue; /* 无平面：色键透明区不加亮 */
             if (a)
                 dst[xx] = add565(dst[xx], src[xx], a);
         }
@@ -662,6 +761,8 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
             size_t si = (size_t)syy * (size_t)img->width + (size_t)sxx;
             a = img->alpha ? div255(img->alpha[si] * global_alpha)
                            : global_alpha;
+            if (!img->alpha && img->px[si] == img->colorkey)
+                continue; /* 无平面：色键透明区不加亮 */
             if (a)
                 fb->px[(size_t)ty * fb->width + tx] =
                     add565(fb->px[(size_t)ty * fb->width + tx],

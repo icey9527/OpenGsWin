@@ -669,7 +669,8 @@ static void test_layers(void)
         CHECK(ogs2_engine_title_active(e) == 1);
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 200, 200) == ogs2_rgb565(255, 0, 255)); /* 面板 */
-        CHECK(px_at(fb, 160, 165) == ogs2_rgb565(0, 255, 255)); /* 章节条 x=151 */
+        /* 章节条色键：纯青条=色键色，透出面板品红（旧不透明误画青） */
+        CHECK(px_at(fb, 160, 165) == ogs2_rgb565(255, 0, 255));
         ogs2_engine_tap(e, 200, 165); /* 槽0 -> 确认框 */
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 250, 200) == ogs2_rgb565(255, 0, 255)); /* 确认面板 */
@@ -2941,6 +2942,58 @@ static void test_secondary_paths(void)
     free(bg); free(atlas); free(idximg); free(pak);
 }
 
+
+/* chip alpha 模式（flags 0x20000000）：原版绘制 0x21 逐像素
+   alpha，半透明红盖蓝底应半混合；旧实现误作色键会透蓝、
+   不透明会全红。 */
+static void test_chip_alpha_mode(void)
+{
+    const char *strs[] = {"BGIMG", "ATLAS", "LABEL"};
+    uint32_t ops[8];
+    tbuf bodies[8];
+    int n = 0, i;
+    uint8_t *scw, *bg, *atlas, *pak;
+    size_t lscw, lbg, latlas, lpak;
+    ogs2_engine *e;
+    const ogs2_fb *fb;
+    memset(bodies, 0, sizeof(bodies));
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x20000000); n++;
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 175; tb_arg_str(&bodies[n], 1); n++;
+    ops[n] = 177; tb_arg_int(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 2); n++;
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 2; n++;
+    scw = make_scw(ops, bodies, n, strs, 3, &lscw);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    atlas = make_grp_solid(200, 100, 32, 255, 0, 0, 128, &latlas);
+    {
+        pak_entry_in entries[3] = {{"TM", scw, lscw},
+                                   {"BGIMG", bg, lbg},
+                                   {"ATLAS", atlas, latlas}};
+        pak = make_pak(entries, 3, &lpak);
+    }
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "TM") == OGS2_OK);
+    ogs2_engine_update(e, 16);
+    fb = ogs2_engine_frame(e);
+    /* 红 a128 盖蓝：红蓝各半（打包混合 +-1 LSB） */
+    CHECK(((px_at(fb, 120, 110) >> 11) & 31) >= 14);
+    CHECK(((px_at(fb, 120, 110) >> 11) & 31) <= 16);
+    CHECK((px_at(fb, 120, 110) & 31) >= 14);
+    CHECK((px_at(fb, 120, 110) & 31) <= 16);
+    ogs2_engine_free(e);
+    free(scw); free(bg); free(atlas); free(pak);
+}
+
 int main(int argc, char **argv)
 {
     test_secondary_paths();
@@ -2948,6 +3001,7 @@ int main(int argc, char **argv)
     test_text();
     test_layers();
     test_window_frame();
+    test_chip_alpha_mode();
     test_ghidra();
     test_button_effects();
     test_anim_effect();

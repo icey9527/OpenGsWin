@@ -465,9 +465,85 @@ static void test_blend_atlas(void)
     ogs2_image_free(&img);
 }
 
+
+/* 自查分路1 新原语/分流像素断言：
+   - blur 全局（ANIM type2/3 0x10001）忽略像素 alpha；
+     blur 逐像素（type5 0x10021）alpha 同滤。
+   - rect/scaled alpha_key 无平面色键透出、非键全局混合。
+   - add 无平面跳过非黑/黑以外的色键区（不整块加亮）。 */
+static void test_trans_modes(void)
+{
+    ogs2_image img;
+    ogs2_fb fb;
+    int i;
+    /* 5x1 白 alpha 0,0,255,0,0：逐像素 blur 中心 a85；
+       全局 blur 中心 a=global255 白全盖（RGB 模糊仍白） */
+    memset(&img, 0, sizeof(img));
+    img.width = 5; img.height = 1; img.has_alpha = 1;
+    img.px = (uint16_t *)malloc(5 * 2 + 5);
+    img.alpha = (uint8_t *)(img.px + 5);
+    for (i = 0; i < 5; i++) { img.px[i] = 0xFFFF; img.alpha[i] = 0; }
+    img.alpha[2] = 255;
+    CHECK(ogs2_fb_init(&fb, 5, 1) == OGS2_OK);
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
+    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_global_alpha(&fb, &img, 0, 0, 0, 0, 5, 1,
+                                        255, 1);
+    CHECK(fb.px[2] == 0xFFFF); /* a0 像素 RGB 也参与全局模糊贴图 */
+    CHECK(fb.px[0] == 0xFFFF);
+    ogs2_fb_clear(&fb, 0);
+    ogs2_fb_blit_rect_blur_global_alpha(&fb, &img, 0, 0, 0, 0, 5, 1,
+                                        128, 0); /* r0=仅全局 alpha */
+    CHECK(fb.px[0] == ogs2_rgb565(128, 128, 128) ||
+          fb.px[0] == ((15 << 11) | (31 << 5) | 15));
+    ogs2_image_free(&img);
+
+    /* 无平面 3x1：品红色键、红、绿（左上品红=key）下层蓝 */
+    memset(&img, 0, sizeof(img));
+    img.width = 3; img.height = 1;
+    img.px = (uint16_t *)malloc(3 * 2);
+    img.px[0] = ogs2_rgb565(255, 0, 255);
+    img.px[1] = 0xF800; img.px[2] = 0x07E0;
+    img.colorkey = img.px[0];
+    ogs2_fb_free(&fb);
+    CHECK(ogs2_fb_init(&fb, 3, 1) == OGS2_OK);
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_alpha_key(&fb, &img, 0, 0, 0, 0, 3, 1, 255);
+    CHECK(fb.px[0] == 0x001F); /* 色键透出，不贴品红/黑矩形 */
+    CHECK(fb.px[1] == 0xF800 && fb.px[2] == 0x07E0);
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_alpha_key(&fb, &img, 0, 0, 0, 0, 3, 1, 128);
+    CHECK(fb.px[0] == 0x001F);
+    CHECK(fb.px[1] == ((15 << 11) | 15)); /* 非键按全局半混合 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_scaled_alpha_key(&fb, &img, 0, 0, 3, 1, 255);
+    CHECK(fb.px[0] == 0x001F && fb.px[1] == 0xF800);
+    /* add：色键品红不加亮，红正常加算 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_add(&fb, &img, 0, 0, 0, 0, 3, 1, 255);
+    CHECK(fb.px[0] == 0x001F);
+    CHECK(fb.px[1] == (0xF800 | 0x001F));
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_scaled_add(&fb, &img, 0, 0, 3, 1, 255);
+    CHECK(fb.px[0] == 0x001F && fb.px[2] == (0x07E0 | 0x001F));
+    /* 极端坐标不溢出 */
+    ogs2_fb_clear(&fb, 0x001F);
+    ogs2_fb_blit_rect_alpha_key(&fb, &img, INT_MIN, 0, 0, 0, INT_MAX, 1,
+                                128);
+    ogs2_fb_blit_scaled_alpha_key(&fb, &img, INT_MAX, 0, INT_MAX, 1, 255);
+    ogs2_fb_blit_rect_blur_global_alpha(&fb, &img, INT_MIN, 0, 0, 0,
+                                        INT_MAX, 1, 128, 8);
+    CHECK(fb.px[0] == 0x001F && fb.px[2] == 0x001F);
+    ogs2_fb_free(&fb);
+    ogs2_image_free(&img);
+}
+
 int main(void)
 {
     test_blend_atlas();
+    test_trans_modes();
     test_grp_32();
     test_grp_24_8();
     test_grp_negative();

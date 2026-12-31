@@ -71,6 +71,18 @@ void ogs2_fb_blit_rect_blur_alpha(ogs2_fb *fb, const ogs2_image *img,
                                   int dx, int dy, int sx, int sy,
                                   int w, int h, int global_alpha,
                                   int blur_r);
+/* 同上但忽略像素 alpha 平面：模糊 RGB 按仅全局 alpha 混合
+   （原版 ANIM type2/3 mode 0x10001；type5 才是 0x10021 逐像素）。 */
+void ogs2_fb_blit_rect_blur_global_alpha(ogs2_fb *fb,
+                                         const ogs2_image *img,
+                                         int dx, int dy, int sx, int sy,
+                                         int w, int h, int global_alpha,
+                                         int blur_r);
+/* 逐像素 alpha×全局贴图，无 alpha 平面时跳过色键、其余按全局
+   alpha 混合（BOOK chip 交叉淡化 0x121 的无平面形态）。 */
+void ogs2_fb_blit_rect_alpha_key(ogs2_fb *fb, const ogs2_image *img,
+                                 int dx, int dy, int sx, int sy,
+                                 int w, int h, int global_alpha);
 /* 色键贴图：像素==colorkey 或像素 alpha==0 跳过，其余不透明拷贝
    （原版色键模式，窗口按钮/等待光标/TITLE_A 数字/chip 非矩形分支）。 */
 void ogs2_fb_blit_key(ogs2_fb *fb, const ogs2_image *img, int x, int y);
@@ -93,8 +105,10 @@ void ogs2_fb_blit_rect_global_add(ogs2_fb *fb, const ogs2_image *img,
 void ogs2_fb_blit_rect_alpha_test(ogs2_fb *fb, const ogs2_image *img,
                                   int dx, int dy, int sx, int sy,
                                   int w, int h);
-/* 加算贴图：dst=saturate(dst+src*global/255)（原版模式2，如选择
-   glow SYSG003 0x122、书本光晕、SYSG400 脉冲、ANIM 闪烁）。 */
+/* 加算贴图：dst=saturate(dst+src*global/255)（原版 0x122 逐像素
+   alpha 加算，如选择 glow SYSG003、SYSG400 脉冲）。无 alpha 平面
+   时跳过色键像素（透明编码只剩色键，同 alpha 类 UI 面分流；
+   黑色键加算本为恒等，非黑色键不得整块加亮）。 */
 void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
                            int dx, int dy, int sx, int sy, int w, int h,
                            int global_alpha);
@@ -105,6 +119,11 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
 void ogs2_fb_blit_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                                int dx, int dy, int dw, int dh,
                                int global_alpha);
+/* 同上但无 alpha 平面时跳过色键像素（选择肢底图 SYSG002
+   0x121：有平面逐像素 alpha×全局，无平面透明只剩色键）。 */
+void ogs2_fb_blit_scaled_alpha_key(ogs2_fb *fb, const ogs2_image *img,
+                                   int dx, int dy, int dw, int dh,
+                                   int global_alpha);
 /* 源矩形缩放贴图：源矩形 (sx,sy,sw,sh) 最近邻缩放到目标
    (dx,dy,dw,dh) 并乘全局 alpha（GsWin5 图层矩形不一致时）。 */
 void ogs2_fb_blit_rect_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
