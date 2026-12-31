@@ -1594,7 +1594,16 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     }
     s = [[[NSString alloc] initWithBytes:bytes length:len
                                 encoding:enc] autorelease];
-    return s ? s : @"";
+    if (!s)
+        return @"";
+    /* yami 汉化包：GBK 无 ♪(U+266A)，scw.py 封包映射为占位符
+       ∮(GBK A1D3 / U+222E)，原版 exe 靠 TextOutW hook 还原；
+       本壳解码后同映射。≪/≫ 封包已直接映射《/》(A1B6/A1B7)，
+       CP936 可正常显示，无需处理。 */
+    if (ogs2_engine_settings(_engine)->encoding == OGS2_ENCODING_CP936)
+        s = [s stringByReplacingOccurrencesOfString:@"∮"
+                                         withString:@"♪"];
+    return s;
 }
 
 /* 剥 #F/#B/#N/#D/#S/#M/#W 控制码（核心 shown 只计显示字符，与此对齐） */
