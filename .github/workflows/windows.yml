@@ -1,0 +1,44 @@
+name: Windows
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
+  workflow_dispatch:
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      SDL_VER: 2.30.11
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache SDL2 mingw
+        id: sdl-cache
+        uses: actions/cache@v4
+        with:
+          path: SDL2-${{ env.SDL_VER }}
+          key: sdl2-mingw-${{ env.SDL_VER }}
+      - name: Download SDL2 mingw
+        if: steps.sdl-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sL -o sdl.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VER}/SDL2-devel-${SDL_VER}-mingw.tar.gz"
+          tar xzf sdl.tar.gz
+      - name: Install mingw
+        run: |
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -qq gcc-mingw-w64-x86-64 zip
+      - name: Build exe
+        run: SDL2_MINGW="$PWD/SDL2-${SDL_VER}" ./platform/windows/build.sh x86_64
+      - name: Package zip
+        run: |
+          mkdir -p build/pkg/OpenGsWin/game
+          cp build/windows/OpenGsWin.exe build/pkg/OpenGsWin/
+          cp platform/windows/README.md build/pkg/OpenGsWin/
+          cd build/pkg && zip -r ../OpenGsWin-windows.zip OpenGsWin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin-windows
+          path: build/OpenGsWin-windows.zip
+          if-no-files-found: error

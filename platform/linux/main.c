@@ -15,6 +15,15 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX MAX_PATH
+#endif
+#define ogs_mkdir(p) mkdir(p)
+#else
+#define ogs_mkdir(p) mkdir(p, 0777)
+#endif
 
 #include <SDL.h>
 
@@ -130,8 +139,8 @@ static uint8_t *read_file(const char *path, size_t *out_size)
 static void ensure_save_dir(shell *sh)
 {
     if (sh->base_save_dir[0])
-        mkdir(sh->base_save_dir, 0777);
-    mkdir(sh->save_dir, 0777);
+        ogs_mkdir(sh->base_save_dir);
+    ogs_mkdir(sh->save_dir);
 }
 
 static void save_path(shell *sh, int slot, char *path, size_t cap)
@@ -286,7 +295,7 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     FILE *f;
     ensure_save_dir(sh);
     snprintf(path, sizeof(path), "%s/SAVE", sh->save_dir);
-    mkdir(path, 0777);
+    ogs_mkdir(path);
     snprintf(path, sizeof(path), "%s/SAVE/MSRF.DAT", sh->save_dir);
     f = fopen(path, "wb");
     if (!f)
@@ -349,13 +358,25 @@ static void load_dir(shell *sh, const char *dir)
 
 static void exe_dir(char *out, size_t cap)
 {
-    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     char *slash;
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+    size_t i;
+    if (n == 0 || n >= cap) {
+        snprintf(out, cap, ".");
+        return;
+    }
+    for (i = 0; out[i]; i++)
+        if (out[i] == '\\')
+            out[i] = '/';
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     if (n < 0) {
         snprintf(out, cap, ".");
         return;
     }
     out[n] = '\0';
+#endif
     slash = strrchr(out, '/');
     if (slash && slash != out)
         *slash = '\0';
@@ -959,11 +980,17 @@ int main(int argc, char **argv)
                     SDL_GetError());
         }
     }
+#ifndef _WIN32
     SDL_ShowCursor(SDL_DISABLE);
+#endif
     win = SDL_CreateWindow("OpenGsWin", SDL_WINDOWPOS_CENTERED,
                            SDL_WINDOWPOS_CENTERED, OGS2_LOGICAL_W,
                            OGS2_LOGICAL_H,
+#ifdef _WIN32
+                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
+#else
                            SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_SHOWN);
+#endif
     if (!win) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
