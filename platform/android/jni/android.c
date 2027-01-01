@@ -2,6 +2,11 @@
    资源根扫描、存档落盘、触摸原语转发、帧/文字叠加数据、PCM 拉取。
    触摸映射与 iOS 一致：点按=确认、长按/双指=取消、上滑=滚轮上
    回想、下滑=滚轮下推进（手势判定在 Java 层，语义在此转发）。
+   GsWin5 真接 core/gswin5 后端：ogs2_engine 只作壳层设置载体
+   （缩放/编码/速度/音量/cfg 六项照旧），update/触摸/帧/音频/
+   命令走 be5->ops，存档 SAVE/data%03d.sav + SysFlag/SysEnv/
+   SysMsgFlag.dat 落盘（原版格式）；顶部下拉菜单是 GsWin2 专属，
+   GsWin5 下滑即滚轮推进。返回键=取消（backlog 中后端先退出回想）。
    启动优化：窗口由 Java 层先出，本层只做 pak 先读头判 magic、
    mmap 按需分页（索引预取、数据不预读），font.atlas 保持 read_file。 */
 #define _POSIX_C_SOURCE 200809L
@@ -15,11 +20,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h> /* strcasecmp */
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "ogs2_engine.h"
+#include "ogs_backend.h"
+#include "ogs_gswin5.h"
 #include "ogs_launcher.h"
 #include "ogs_shell_cfg.h"
 
@@ -31,7 +39,10 @@
 typedef struct { uint8_t *data; size_t size; int mapped; } blob;
 
 typedef struct {
-    ogs2_engine *eng;
+    ogs2_engine *eng; /* GsWin5 时只作壳层设置载体，不推进 */
+    ogs_backend *be5; /* GsWin5 后端（NULL=GsWin2 模式） */
+    int gswin5_active;
+    char flash_status[256]; /* GsWin5 命令返回 0 时的如实提示叠加 */
     ogs2_atlas atlas;
     blob paks[MAX_PAKS];
     int pak_count;
@@ -170,6 +181,51 @@ static int load_pak(const char *path, blob *out)
     return 1;
 }
 
+/* DataPack5 加载：同 load_pak 的只读头判 magic + mmap 按需分页，
+   头 0x48，magic "DataPack5"@0；非 DataPack5 直接跳过不读数据区。
+   索引可在文件尾（原版布局），不预取索引区，只提示顺序访问。
+   mmap 失败回退 read_file。返回 1 表示 out 已持有数据。 */
+static int load_pak5(const char *path, blob *out)
+{
+    uint8_t head[9];
+    struct stat st;
+    size_t size, got = 0;
+    int fd, flags = MAP_PRIVATE;
+    void *map;
+    out->data = NULL;
+    out->size = 0;
+    out->mapped = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x48) {
+        close(fd);
+        return 0;
+    }
+    while (got < sizeof(head)) {
+        ssize_t n = read(fd, head + got, sizeof(head) - got);
+        if (n <= 0) { close(fd); return 0; }
+        got += (size_t)n;
+    }
+    if (memcmp(head, "DataPack5", 9) != 0) { close(fd); return 0; }
+    size = (size_t)st.st_size;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    map = mmap(NULL, size, PROT_READ, flags, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        out->data = read_file(path, &out->size);
+        return out->data != NULL;
+    }
+    out->data = (uint8_t *)map;
+    out->size = size;
+    out->mapped = 1;
+#ifdef MADV_SEQUENTIAL
+    madvise(map, size, MADV_SEQUENTIAL);
+#endif
+    return 1;
+}
+
 static int write_file(const char *path, const uint8_t *data, size_t size)
 {
     FILE *f = fopen(path, "wb");
@@ -299,6 +355,104 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     snprintf(path, sizeof(path), "%s/SAVE/MSRF.DAT", sh.save_dir);
     return write_file(path, data, size);
 }
+/* ---- GsWin5 存档落盘（SAVE/data%03d.sav + 系统文件，原版格式；
+   路径与 GsWin2 存档同在 save_dir 下，外部目录权限一致） ---- */
+static void gswin5_save_dir(char *path, size_t cap)
+{ snprintf(path, cap, "%s/SAVE", sh.save_dir); }
+
+static void gswin5_write_sys_one(const char *name,
+                                 ogs2_err (*bytes_fn)(void *, uint8_t **,
+                                                      size_t *))
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    uint8_t *buf = NULL;
+    size_t size = 0;
+    if (!sh.be5) return;
+    if (bytes_fn(sh.be5->impl, &buf, &size) != OGS2_OK || !buf) {
+        free(buf);
+        return;
+    }
+    ensure_save_dir();
+    gswin5_save_dir(dir, sizeof(dir));
+    mkdirs(dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    write_file(path, buf, size);
+    free(buf);
+}
+/* 系统文件落盘：存档回调、退出/切游戏、暂停时调用 */
+static void gswin5_flush_sys(void)
+{
+    if (!sh.gswin5_active || !sh.be5) return;
+    gswin5_write_sys_one("SysFlag.dat", ogs5_backend_sysflag_bytes);
+    gswin5_write_sys_one("SysEnv.dat", ogs5_backend_sysenv_bytes);
+    gswin5_write_sys_one("SysMsgFlag.dat", ogs5_backend_msgflag_bytes);
+}
+static void gswin5_load_sys_one(const char *name,
+                                ogs2_err (*load_fn)(void *, const uint8_t *,
+                                                    size_t))
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    size_t size = 0;
+    uint8_t *data;
+    if (!sh.be5) return;
+    gswin5_save_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    data = read_file(path, &size);
+    if (data) { load_fn(sh.be5->impl, data, size); free(data); }
+    /* 文件缺失/损坏忽略：后端保持默认状态，不挡启动 */
+}
+static void gswin5_load_sys(void)
+{
+    gswin5_load_sys_one("SysFlag.dat", ogs5_backend_sysflag_load);
+    gswin5_load_sys_one("SysEnv.dat", ogs5_backend_sysenv_load);
+    gswin5_load_sys_one("SysMsgFlag.dat", ogs5_backend_msgflag_load);
+}
+/* 后端存读回调：SAVE_SLOT 时快照已在进程内，这里取容器字节落盘
+   并同步系统文件；LOAD_SLOT 时读文件填回快照槽，后端随后恢复。
+   slot 127=快存快读专用槽，同样写 data127.sav 跨进程保留。 */
+static int gswin5_save_cb(void *user, int slot, int is_load)
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    (void)user;
+    if (!sh.be5 || slot < 0 || slot >= 128) return 0;
+    gswin5_save_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/data%03d.sav", dir, slot);
+    if (is_load) {
+        size_t size = 0;
+        uint8_t *data = read_file(path, &size);
+        ogs2_err err;
+        if (!data || size == 0) { free(data); return 0; }
+        err = ogs5_backend_load_bytes(sh.be5->impl, slot, data, size);
+        free(data);
+        return err == OGS2_OK;
+    }
+    {
+        uint8_t *buf = NULL;
+        size_t size = 0;
+        int ok;
+        if (ogs5_backend_save_bytes(sh.be5->impl, slot, &buf, &size) !=
+                OGS2_OK || !buf) {
+            free(buf);
+            return 0;
+        }
+        ensure_save_dir();
+        mkdirs(dir);
+        ok = write_file(path, buf, size);
+        free(buf);
+        if (ok) gswin5_flush_sys();
+        return ok;
+    }
+}
+static void teardown_be5(void)
+{
+    if (sh.be5) {
+        ogs_backend_free(sh.be5);
+        sh.be5 = NULL;
+    }
+    sh.gswin5_active = 0;
+    sh.flash_status[0] = '\0';
+}
+
 static void system_load(void)
 {
     char path[PATH_MAX];
@@ -313,6 +467,10 @@ static void system_save(void)
     char path[PATH_MAX];
     size_t size = 0;
     uint8_t *buf;
+    if (sh.gswin5_active) { /* GsWin5 无 System.sav，写系统文件 */
+        gswin5_flush_sys();
+        return;
+    }
     if (!sh.eng) return;
     ogs2_engine_msrf_flush(sh.eng);
     if (ogs2_engine_system_save(sh.eng, NULL, 0, &size) != OGS2_OK) return;
@@ -427,6 +585,56 @@ static void load_dir(const char *dir)
     closedir(d);
 }
 
+/* GsWin5 资源收集：本层（不进子目录防串包）文件名序收 DataPack5
+   + font.atlas，调用方按资源根低->高逐层调用，attach_paks 再选
+   脚本包。font.atlas 照旧先到先用、read_file。 */
+static int name_cmp(const void *a, const void *b)
+{ return strcmp((const char *)a, (const char *)b); }
+static void collect_dir5(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    char (*names)[256] = NULL;
+    int count = 0, cap = 0, i;
+    if (!d) return;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (count >= cap) {
+            char (*nn)[256];
+            cap = cap ? cap * 2 : 64;
+            nn = (char (*)[256])realloc(names, (size_t)cap * sizeof(*nn));
+            if (!nn) break;
+            names = nn;
+        }
+        snprintf(names[count], sizeof(names[count]), "%s", e->d_name);
+        count++;
+    }
+    closedir(d);
+    qsort(names, (size_t)count, sizeof(names[0]), name_cmp);
+    for (i = 0; i < count; i++) {
+        char path[PATH_MAX];
+        struct stat st;
+        blob pak;
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (strcasecmp(names[i], "font.atlas") == 0) {
+            uint8_t *data;
+            size_t size = 0;
+            if (sh.atlas.data) continue;
+            data = read_file(path, &size);
+            if (data) {
+                ogs2_atlas_load(data, size, &sh.atlas);
+                free(data);
+            }
+            continue;
+        }
+        if (sh.pak_count >= MAX_PAKS) continue;
+        if (!load_pak5(path, &pak)) continue; /* 只认 DataPack5 */
+        sh.paks[sh.pak_count++] = pak;
+    }
+    free(names);
+}
+
 /* ---- launcher 文件系统适配 ---- */
 typedef struct { char root[PATH_MAX]; } fs_root;
 static void fs_join(fs_root *r, const char *rel, char *out, size_t cap)
@@ -496,6 +704,10 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
     int i;
     (void)user;
+    /* 切回 GsWin2：上一 GsWin5 先写系统文件再拆后端（后端借 pak
+       指针，必须在 munmap/free 各 pak 之前 teardown） */
+    if (sh.gswin5_active) gswin5_flush_sys();
+    teardown_be5();
     /* 先释放引擎（其 pak 视图指向映射区），再 munmap/free 各 pak */
     ogs2_engine_free(sh.eng);
     sh.eng = NULL;
@@ -557,12 +769,96 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     sh.launcher_status[0] = '\0';
     return 1;
 }
+/* GsWin5 启动：资源根低->高、本层文件名序收全部 DataPack5 +
+   font.atlas，核心 attach_paks 选含入口脚本的最高优先包作脚本包。
+   ogs2_engine 只作壳层设置载体。失败回列表并说明，不冒充可玩。 */
 static int launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
+    int i, n, script_idx = -1;
+    const uint8_t *datas[MAX_PAKS];
+    size_t sizes[MAX_PAKS];
+    const char *entry_script = entry->entry_script[0]
+        ? entry->entry_script : "SysEntry";
+    ogs2_err err;
     (void)user;
-    snprintf(sh.launcher_status, sizeof(sh.launcher_status),
-             "%s: GsWin5 engine not yet available", entry->name);
-    return 0;
+    /* 切游戏前上一 GsWin5 写系统文件；后端借 pak 指针，先拆后端
+       再释放引擎/pak 映射 */
+    if (sh.gswin5_active) gswin5_flush_sys();
+    teardown_be5();
+    ogs2_engine_free(sh.eng);
+    sh.eng = NULL;
+    for (i = 0; i < sh.pak_count; i++) blob_release(&sh.paks[i]);
+    sh.pak_count = 0;
+    ogs2_atlas_free(&sh.atlas);
+    memset(&sh.atlas, 0, sizeof(sh.atlas));
+    sh.eng = ogs2_engine_new();
+    if (!sh.eng) {
+        sh.started = 0;
+        snprintf(sh.launcher_status, sizeof(sh.launcher_status),
+                 "Failed to start %s: out of memory", entry->name);
+        return 0;
+    }
+    ogs2_engine_set_touch_mode(sh.eng, 1);
+    sh.has_chs = 0;
+    sh.started = 0;
+    ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
+    if (entry->save_dir[0])
+        snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/%s",
+                 sh.base_save_dir, entry->save_dir);
+    else
+        snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", sh.base_save_dir);
+    for (i = 0; i < entry->root_count; i++) collect_dir5(entry->roots[i]);
+    sh.be5 = ogs_backend_new(&ogs_gswin5_ops);
+    if (!sh.be5) {
+        snprintf(sh.launcher_status, sizeof(sh.launcher_status),
+                 "Failed to start %s: GsWin5 backend creation failed",
+                 entry->name);
+        return 0;
+    }
+    n = sh.pak_count;
+    for (i = 0; i < n; i++) {
+        datas[i] = sh.paks[i].data;
+        sizes[i] = sh.paks[i].size;
+    }
+    err = ogs5_backend_attach_paks(sh.be5->impl, datas, sizes, n,
+                                   entry_script, &script_idx);
+    if (err != OGS2_OK) {
+        teardown_be5();
+        snprintf(sh.launcher_status, sizeof(sh.launcher_status),
+                 "Failed to start %s: no DataPack5 contains entry "
+                 "script %s (%d DataPack5 pak(s) found)",
+                 entry->name, entry_script, n);
+        return 0;
+    }
+    sh.gswin5_active = 1;
+    sh.started = 1;
+    /* 壳设置读回（cfg 六项照旧）：手动编码 > ini > 默认 CP936；
+       缩放/速度/音量取 cfg，缺键保留默认值（无 System.sav 层） */
+    ogs2_engine_settings(sh.eng)->encoding = sh.encoding_manual
+        ? (ogs2_text_encoding)sh.shell_cfg.encoding
+        : entry->has_encoding ? entry->encoding : OGS2_ENCODING_CP936;
+    if (sh.shell_cfg.scale >= 0)
+        ogs2_engine_settings(sh.eng)->scale =
+            (ogs2_scale_mode)sh.shell_cfg.scale;
+    if (sh.shell_cfg.text_speed_level >= 0) {
+        ogs2_engine_settings(sh.eng)->text_speed_level =
+            sh.shell_cfg.text_speed_level;
+        ogs2_engine_settings(sh.eng)->text_speed =
+            sh.shell_cfg.text_speed_level * 20;
+    }
+    if (sh.shell_cfg.volume >= 0)
+        ogs2_engine_settings(sh.eng)->volume = sh.shell_cfg.volume;
+    if (sh.atlas.data)
+        ogs5_backend_set_atlas(sh.be5->impl, &sh.atlas);
+    ogs5_backend_set_encoding(sh.be5->impl,
+        (int)ogs2_engine_settings(sh.eng)->encoding);
+    ogs5_backend_set_volume(sh.be5->impl,
+        ogs2_engine_settings(sh.eng)->volume);
+    ogs5_backend_set_save_cb(sh.be5->impl, gswin5_save_cb, &sh);
+    gswin5_load_sys(); /* 读回 SAVE/ 系统文件，失败忽略 */
+    sh.launcher_active = 0;
+    sh.launcher_status[0] = '\0';
+    return 1;
 }
 static int launch_entry(const ogs_launcher_entry *entry)
 {
@@ -697,8 +993,13 @@ JNIEXPORT void JNICALL JNI_FN(nativeUpdate)(JNIEnv *env, jobject thiz, jint dt)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (sh.eng && sh.started && !sh.launcher_active)
-        ogs2_engine_update(sh.eng, dt < 0 ? 0 : dt > 100 ? 100 : (uint32_t)dt);
+    if (sh.started && !sh.launcher_active) {
+        uint32_t d = dt < 0 ? 0 : dt > 100 ? 100 : (uint32_t)dt;
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->update(sh.be5->impl, d);
+        else if (sh.eng)
+            ogs2_engine_update(sh.eng, d);
+    }
     pthread_mutex_unlock(&sh.lock);
 }
 
@@ -722,6 +1023,11 @@ JNIEXPORT jint JNICALL JNI_FN(nativeFrame)(JNIEnv *env, jobject thiz,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
             }
             gen = -1; /* 列表每帧重绘（选中态变化） */
+        } else if (sh.gswin5_active && sh.be5) {
+            const ogs2_fb *fb = sh.be5->ops->frame(sh.be5->impl);
+            if (fb && fb->px)
+                memcpy(dst, fb->px, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+            gen = (jint)sh.be5->ops->frame_gen(sh.be5->impl);
         } else if (sh.eng) {
             const ogs2_fb *fb = ogs2_engine_frame(sh.eng);
             if (fb && fb->px)
@@ -741,8 +1047,12 @@ JNIEXPORT void JNICALL JNI_FN(nativeTap)(JNIEnv *env, jobject thiz, jint x, jint
     if (sh.launcher_active) {
         int idx = ogs_launcher_ui_tap(&sh.ui, x, y);
         if (idx >= 0) launch_entry(&sh.games->entries[idx]);
-    } else if (sh.eng && sh.started) {
-        ogs2_engine_tap(sh.eng, x, y);
+    } else if (sh.started) {
+        sh.flash_status[0] = '\0';
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->tap(sh.be5->impl, x, y);
+        else if (sh.eng)
+            ogs2_engine_tap(sh.eng, x, y);
     }
     pthread_mutex_unlock(&sh.lock);
 }
@@ -752,7 +1062,9 @@ JNIEXPORT jint JNICALL JNI_FN(nativeTopMenu)(JNIEnv *env, jobject thiz,
     jint r = 0;
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (!sh.launcher_active && sh.eng && sh.started)
+    /* 顶部下拉菜单 GsWin2 专属；GsWin5 恒 0，Java 下滑落到
+       wheel +1 推进、≡ 折叠按钮照常显示 */
+    if (!sh.launcher_active && !sh.gswin5_active && sh.eng && sh.started)
         r = show < 0 ? ogs2_engine_top_menu_active(sh.eng)
                      : ogs2_engine_top_menu_show(sh.eng, show);
     pthread_mutex_unlock(&sh.lock);
@@ -762,8 +1074,14 @@ JNIEXPORT void JNICALL JNI_FN(nativeCancel)(JNIEnv *env, jobject thiz, jint x, j
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (!sh.launcher_active && sh.eng && sh.started)
-        ogs2_engine_cancel(sh.eng, x, y);
+    if (!sh.launcher_active && sh.started) {
+        sh.flash_status[0] = '\0';
+        /* 返回键/长按/双指=取消；GsWin5 backlog 中后端先退出回想 */
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->cancel(sh.be5->impl, x, y);
+        else if (sh.eng)
+            ogs2_engine_cancel(sh.eng, x, y);
+    }
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT void JNICALL JNI_FN(nativeWheel)(JNIEnv *env, jobject thiz,
@@ -772,30 +1090,44 @@ JNIEXPORT void JNICALL JNI_FN(nativeWheel)(JNIEnv *env, jobject thiz,
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
     if (sh.launcher_active) ogs_launcher_ui_wheel(&sh.ui, dir);
-    else if (sh.eng && sh.started) ogs2_engine_wheel(sh.eng, dir, x, y);
+    else if (sh.started) {
+        sh.flash_status[0] = '\0';
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->wheel(sh.be5->impl, dir, x, y);
+        else if (sh.eng)
+            ogs2_engine_wheel(sh.eng, dir, x, y);
+    }
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT void JNICALL JNI_FN(nativeHover)(JNIEnv *env, jobject thiz, jint x, jint y)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (!sh.launcher_active && sh.eng && sh.started)
-        ogs2_engine_hover(sh.eng, x, y);
+    if (!sh.launcher_active && sh.started) {
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->hover(sh.be5->impl, x, y);
+        else if (sh.eng)
+            ogs2_engine_hover(sh.eng, x, y);
+    }
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT void JNICALL JNI_FN(nativePress)(JNIEnv *env, jobject thiz, jint x, jint y)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (!sh.launcher_active && sh.eng && sh.started)
-        ogs2_engine_press(sh.eng, x, y);
+    if (!sh.launcher_active && sh.started) {
+        if (sh.gswin5_active && sh.be5)
+            sh.be5->ops->press(sh.be5->impl, x, y);
+        else if (sh.eng)
+            ogs2_engine_press(sh.eng, x, y);
+    }
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT void JNICALL JNI_FN(nativeRelease)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (sh.eng) ogs2_engine_release(sh.eng);
+    if (!sh.gswin5_active && sh.eng) ogs2_engine_release(sh.eng);
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT jint JNICALL JNI_FN(nativeCommand)(JNIEnv *env, jobject thiz, jint cmd)
@@ -803,9 +1135,21 @@ JNIEXPORT jint JNICALL JNI_FN(nativeCommand)(JNIEnv *env, jobject thiz, jint cmd
     jint r = 0;
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (sh.eng && sh.started && !sh.launcher_active) {
-        r = ogs2_engine_command(sh.eng, cmd);
-        if (cmd == 15) system_save();
+    if (sh.started && !sh.launcher_active) {
+        if (sh.gswin5_active && sh.be5) {
+            /* 1存2读3设置4回标题5回想6隐藏8自动9快进10鉴赏
+               11退出13快存14快读；返回 0 如实提示不推进 */
+            r = sh.be5->ops->command(sh.be5->impl, cmd);
+            if (!r)
+                snprintf(sh.flash_status, sizeof(sh.flash_status),
+                         "GsWin5: command %d unavailable now", cmd);
+            else
+                sh.flash_status[0] = '\0';
+            if (cmd == 11 || cmd == 15) gswin5_flush_sys();
+        } else if (sh.eng) {
+            r = ogs2_engine_command(sh.eng, cmd);
+            if (cmd == 15) system_save();
+        }
     }
     pthread_mutex_unlock(&sh.lock);
     return r;
@@ -824,6 +1168,17 @@ JNIEXPORT jint JNICALL JNI_FN(nativeState)(JNIEnv *env, jobject thiz)
     pthread_mutex_lock(&sh.lock);
     /* bit0 started bit1 launcher bit2 done/exit bit3 integer-scale
        bit4 拖动中（抬手抑制下滑/点按）bit5 backlog 中 */
+    if (sh.gswin5_active && sh.be5) {
+        ogs5_backend_state st;
+        ogs5_backend_get_state(sh.be5->impl, &st);
+        r = (sh.started ? 1 : 0) | (sh.launcher_active ? 2 : 0) |
+            (sh.be5->ops->done(sh.be5->impl) ? 4 : 0) |
+            ((sh.eng && ogs2_engine_settings(sh.eng)->scale ==
+                            OGS2_SCALE_INTEGER) ? 8 : 0) |
+            (st.backlog_active ? 32 : 0);
+        pthread_mutex_unlock(&sh.lock);
+        return r;
+    }
     r = (sh.started ? 1 : 0) | (sh.launcher_active ? 2 : 0) |
         ((sh.eng && (ogs2_engine_done(sh.eng) ||
                      ogs2_engine_exit_requested(sh.eng))) ? 4 : 0) |
@@ -844,13 +1199,31 @@ JNIEXPORT void JNICALL JNI_FN(nativeAudio)(JNIEnv *env, jobject thiz,
     n = (*env)->GetArrayLength(env, buf);
     if (!dst) return;
     pthread_mutex_lock(&sh.lock);
-    if (sh.eng && sh.started)
+    if (sh.gswin5_active && sh.be5 && sh.started)
+        ogs5_backend_audio_render(sh.be5->impl, (int16_t *)dst,
+                                  (size_t)n / 2);
+    else if (sh.eng && sh.started && !sh.gswin5_active)
         ogs2_audio_render(ogs2_engine_audio(sh.eng), (int16_t *)dst,
                           (size_t)n / 2);
     else
         memset(dst, 0, (size_t)n * 2);
     pthread_mutex_unlock(&sh.lock);
     (*env)->ReleaseShortArrayElements(env, buf, dst, 0);
+}
+
+/* 折叠菜单系统命令分发：GsWin5 走 be5->ops->command，返回 0
+   如实提示（flash 叠加），不冒充成功、不推进游戏 */
+static void menu_command(int cmd)
+{
+    if (sh.gswin5_active && sh.be5) {
+        if (!sh.be5->ops->command(sh.be5->impl, cmd))
+            snprintf(sh.flash_status, sizeof(sh.flash_status),
+                     "GsWin5: command %d unavailable now", cmd);
+        else
+            sh.flash_status[0] = '\0';
+    } else if (sh.eng) {
+        ogs2_engine_command(sh.eng, cmd);
+    }
 }
 
 /* 菜单动作：0编码 1速度 2缩放 3音量+ 4自动 5跳过 6存档画面
@@ -874,6 +1247,8 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
         case 0:
             st->encoding = (ogs2_text_encoding)((st->encoding + 1) % 3);
             sh.encoding_manual = 1;
+            if (sh.gswin5_active && sh.be5)
+                ogs5_backend_set_encoding(sh.be5->impl, (int)st->encoding);
             break;
         case 1:
             st->text_speed_level = (st->text_speed_level + 1) % 4;
@@ -884,16 +1259,25 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
         case 3:
             st->volume += 10;
             if (st->volume > 100) st->volume = 0;
-            ogs2_engine_apply_volume(sh.eng);
+            if (sh.gswin5_active && sh.be5)
+                ogs5_backend_set_volume(sh.be5->impl, st->volume);
+            else
+                ogs2_engine_apply_volume(sh.eng);
             break;
-        case 4: ogs2_engine_toggle_auto(sh.eng); break;
-        case 5: ogs2_engine_toggle_skip(sh.eng); break;
-        case 6: ogs2_engine_command(sh.eng, 1); break;
-        case 7: ogs2_engine_command(sh.eng, 2); break;
-        case 8: ogs2_engine_command(sh.eng, 3); break;
-        case 9: ogs2_engine_command(sh.eng, 5); break;
-        case 10: ogs2_engine_command(sh.eng, 6); break;
-        case 11: ogs2_engine_command(sh.eng, 4); break;
+        case 4: /* 自动：GsWin5 command 8 */
+            if (sh.gswin5_active) menu_command(8);
+            else ogs2_engine_toggle_auto(sh.eng);
+            break;
+        case 5: /* 快进：GsWin5 command 9 */
+            if (sh.gswin5_active) menu_command(9);
+            else ogs2_engine_toggle_skip(sh.eng);
+            break;
+        case 6: menu_command(1); break;  /* 存档画面 */
+        case 7: menu_command(2); break;  /* 读档画面 */
+        case 8: menu_command(3); break;  /* 原版设置 */
+        case 9: menu_command(5); break;  /* 回想 */
+        case 10: menu_command(6); break; /* 隐藏窗口 */
+        case 11: menu_command(4); break; /* 回标题 */
         default: break;
         }
         /* 六项进 opengswin.cfg，速度/音量另镜像 System.sav
@@ -911,6 +1295,14 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeMenuState)(JNIEnv *env, jobject thiz)
     pthread_mutex_lock(&sh.lock);
     if (sh.eng) {
         ogs2_settings *st = ogs2_engine_settings(sh.eng);
+        int auto_mode = ogs2_engine_auto_mode(sh.eng);
+        int skip_mode = ogs2_engine_skip_mode(sh.eng);
+        if (sh.gswin5_active && sh.be5) {
+            ogs5_backend_state bst;
+            ogs5_backend_get_state(sh.be5->impl, &bst);
+            auto_mode = bst.auto_mode;
+            skip_mode = bst.skip_mode;
+        }
         /* 速度显示毫秒/字同 iOS（档 0..3 = 0/20/40/60ms）；
            旧实现显示档位号，用户按 iOS 的 ms 数选会选错档。 */
         snprintf(buf, sizeof(buf), "%s|%d ms|%s|%d|%d|%d",
@@ -919,8 +1311,7 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeMenuState)(JNIEnv *env, jobject thiz)
                  (int[]){0, 20, 40, 60}[st->text_speed_level < 0 ? 0 :
                      st->text_speed_level > 3 ? 3 : st->text_speed_level],
                  st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer",
-                 st->volume, ogs2_engine_auto_mode(sh.eng),
-                 ogs2_engine_skip_mode(sh.eng));
+                 st->volume, auto_mode, skip_mode);
     } else snprintf(buf, sizeof(buf), "CP932|40 ms|Fit|100|0|0");
     pthread_mutex_unlock(&sh.lock);
     return (*env)->NewStringUTF(env, buf);
@@ -999,6 +1390,31 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeOverlay)(JNIEnv *env, jobject thiz)
                         0xffffffffu, 0, 0, OGS2_ENCODING_UTF8,
                         (const uint8_t *)hint, strlen(hint));
         }
+        pthread_mutex_unlock(&sh.lock);
+        return (*env)->NewStringUTF(env, buf);
+    }
+    if (sh.gswin5_active && sh.be5) {
+        /* GsWin5 正文由后端帧内图集文字绘制，跳过依赖
+           ogs2_engine_msg_* 的原生叠加；无图集时后端是占位方块，
+           叠 MSG 原文（全文，同 iOS）；命令失败提示照常叠加 */
+        if (!sh.atlas.data) {
+            ogs5_backend_state bst;
+            ogs5_backend_get_state(sh.be5->impl, &bst);
+            if (bst.wait_kind == OGS5_WAIT_MSG && bst.msg_text[0]) {
+                size_t len = strlen(bst.msg_text);
+                int enc = sh.eng
+                    ? (int)ogs2_engine_settings(sh.eng)->encoding
+                    : OGS2_ENCODING_CP936;
+                append_item(&p, end, "msg", 52, 448, 696, 0, 256, 1000,
+                            0xffffffffu, len, 0, enc,
+                            (const uint8_t *)bst.msg_text, len);
+            }
+        }
+        if (sh.flash_status[0])
+            append_item(&p, end, "status", 24, 24, 752, 0, 256, 1000,
+                        0xffffa050u, 0, 0, OGS2_ENCODING_UTF8,
+                        (const uint8_t *)sh.flash_status,
+                        strlen(sh.flash_status));
         pthread_mutex_unlock(&sh.lock);
         return (*env)->NewStringUTF(env, buf);
     }
