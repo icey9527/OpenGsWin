@@ -676,14 +676,15 @@ static void test_layers(void)
         CHECK(ogs2_engine_title_active(e) == 2);
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 540, 125) == ogs2_rgb565(255, 0, 255)); /* 滑块 */
-        ogs2_engine_tap(e, 346, 125); /* 轨道左端 */
-        CHECK(ogs2_engine_settings(e)->volume == 0);
-        ogs2_engine_press(e, 346, 125); /* 滑杆拖动：按下+hover 到右端 */
-        ogs2_engine_hover(e, 586, 125);
-        CHECK(ogs2_engine_settings(e)->volume >= 99);
-        ogs2_engine_hover(e, -1, -1); /* 抬手结束拖动 */
+        ogs2_engine_tap(e, 346, 125); /* 轨道 tap 只步进1不跳值 */
+        CHECK(ogs2_engine_settings(e)->volume == 79);
+        ogs2_engine_press(e, 545, 125); /* 拇指偏移拖动：按下不跳 */
+        CHECK(ogs2_engine_settings(e)->volume == 79);
+        ogs2_engine_hover(e, 586, 125); /* +41px -> v246 */
+        CHECK(ogs2_engine_settings(e)->volume == 96);
+        ogs2_engine_hover(e, -1, -1); /* 离场结束拖动 */
         ogs2_engine_hover(e, 346, 125);
-        CHECK(ogs2_engine_settings(e)->volume >= 99);
+        CHECK(ogs2_engine_settings(e)->volume == 96);
         ogs2_engine_tap(e, 680, 556); /* 返回 */
         CHECK(ogs2_engine_title_active(e) == 0);
         ogs2_engine_free(e);
@@ -3214,6 +3215,24 @@ static void test_backlog_read(void)
             CHECK(px_at(fb, 700, 430) != ogs2_rgb565(0, 255, 0));
             CHECK(px_at(fb, 100, 100) != ogs2_rgb565(16, 24, 64));
         }
+        /* 箭头按住：press 先滚一格，延迟10帧后重复（状态2），
+           tap 被吞不重复滚 */
+        ogs2_engine_press(e, 767, 85);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) &&
+              len == strlen("TWO ALICE and BOB"));
+        for (k = 0; k < 9; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) &&
+              len == strlen("TWO ALICE and BOB")); /* 未到重复 */
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) && len == 3);
+        ogs2_engine_release(e);
+        ogs2_engine_press(e, 767, 360); /* 向新一格 */
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) &&
+              len == strlen("TWO ALICE and BOB"));
+        ogs2_engine_tap(e, 767, 360);   /* press 已滚，tap 吞掉 */
+        CHECK(ogs2_engine_backlog_entry(e, 0, &text, &len) &&
+              len == strlen("TWO ALICE and BOB"));
+        ogs2_engine_release(e);
         /* 右键取消退出 */
         ogs2_engine_cancel(e, 400, 300);
         CHECK(!ogs2_engine_backlog_active(e));
@@ -3521,9 +3540,10 @@ static void test_ui_state_machine(void)
     tbuf bodies[24];
     int n, i, k;
     uint8_t *scw_msg, *scw_menu, *scw_book, *scw_choice, *scw_onkey;
-    size_t l_msg, l_menu, l_book, l_choice, l_onkey, lbg, latlas, lpak;
+    uint8_t *scw_win;
+    size_t l_msg, l_menu, l_book, l_choice, l_onkey, l_win, lbg, latlas, lpak;
     uint8_t *bg, *atlas, *pak;
-    pak_entry_in entries[17];
+    pak_entry_in entries[18];
 #define UI_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
     bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
     memset(bodies, 0, sizeof(bodies));
@@ -3588,6 +3608,16 @@ static void test_ui_state_machine(void)
     { int lo[2] = {3, 3};
       scw_onkey = make_scw_lbl(ops, bodies, n, strs, 13, labels, lo, 2,
                                &l_onkey); }
+    UI_RESET();
+    /* UIWIN: MSG -> opcode150(0) 隐藏 -> MSG -> opcode150(1) -> MSG */
+    ops[n] = 83; tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 103; tb32(&bodies[n], 5); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 150; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 103; tb32(&bodies[n], 6); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 150; tb_arg_int(&bodies[n], 1); n++;
+    ops[n] = 103; tb32(&bodies[n], 7); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_win = make_scw(ops, bodies, n, strs, 13, &l_win);
     for (i = 0; i < n; i++) free(bodies[i].d);
 #undef UI_RESET
     bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
@@ -3610,7 +3640,8 @@ static void test_ui_state_machine(void)
     entries[14] = (pak_entry_in){"SYSG600", atlas, latlas};
     entries[15] = (pak_entry_in){"SYSG400", bg, lbg};
     entries[16] = (pak_entry_in){"SYSG103", atlas, latlas};
-    pak = make_pak(entries, 17, &lpak);
+    entries[17] = (pak_entry_in){"UIWIN", scw_win, l_win};
+    pak = make_pak(entries, 18, &lpak);
 
     /* TITLE_A/B + SYSG500 互切/光标保留/存后停留/滑杆门控 */
     {
@@ -3626,10 +3657,10 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_command(e, 1) == 1);       /* 进存档 */
         CHECK(ogs2_engine_title_active(e) == 1);
         CHECK(ogs2_engine_command(e, 1) == 0);       /* 同画面挡 */
-        ogs2_engine_hover(e, 730, 140);              /* 页签0 hover */
+        ogs2_engine_hover(e, 732, 210);              /* 页签1 hover（当前页0不在chip集） */
         ogs2_engine_hover(e, 400, 60);               /* 移出保留 cursor */
-        CHECK(ogs2_engine_cursor_move(e, 1) == 1);   /* 下->页签1 */
-        CHECK(ogs2_engine_cursor_confirm(e) == 1);   /* 切页1 */
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);   /* 下->页签2 */
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);   /* 切页2 */
         CHECK(ogs2_engine_command(e, 3) == 1);       /* 互切设置 */
         CHECK(ogs2_engine_title_active(e) == 2);
         CHECK(ogs2_engine_command(e, 3) == 0);
@@ -3657,7 +3688,7 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_title_active(e) == 1);
         /* 空槽存 -> 停留：右键/方向/hover 无效，点按退出 */
         test_write_count = 0;
-        ogs2_engine_tap(e, 200, 165);                /* 页1槽20 空槽存 */
+        ogs2_engine_tap(e, 200, 165);                /* 页2槽40 空槽存 */
         CHECK(test_write_count == 1);
         ogs2_engine_cancel(e, 400, 300);
         CHECK(ogs2_engine_title_active(e) == 1);     /* 停留右键无效 */
@@ -3673,7 +3704,7 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_title_active(e) == 0);
         /* 再进读档：确认槽方向/取消只关框/返回退出 */
         CHECK(ogs2_engine_command(e, 2) == 1);
-        ogs2_engine_tap(e, 730, 140);                /* 页码保留1,切回页0 */
+        ogs2_engine_tap(e, 730, 140);                /* 页码保留2,切回页0 */
         ogs2_engine_tap(e, 200, 165);                /* 槽0 有档->确认框 */
         CHECK(ogs2_engine_cursor_move(e, -1) == 1);  /* cursor是上->否 */
         CHECK(ogs2_engine_cursor_confirm(e) == 1);   /* 否只关框 */
@@ -3725,6 +3756,74 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_command(e, 5) == 0);
         CHECK(ogs2_engine_command(e, 6) == 1);
         CHECK(!ogs2_engine_window_hidden(e));
+        ogs2_engine_free(e);
+    }
+    /* 冷门UI：滑杆按住加速/方向chip集/窗口淡变/opcode150 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "UIMSG") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_command(e, 3) == 1);      /* 设置 */
+        /* 主音量+ 按住：步长1x4帧后2（v204->205 press,208,210） */
+        ogs2_engine_press(e, 619, 125);
+        for (k = 0; k < 3; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_settings(e)->volume == 81); /* v208 */
+        ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_settings(e)->volume == 82); /* v210 步长2 */
+        ogs2_engine_release(e);
+        ogs2_engine_tap(e, 619, 125);               /* press 后 tap 吞 */
+        CHECK(ogs2_engine_settings(e)->volume == 82);
+        /* 轨道按住左步进减，松手无预览（值变化可测） */
+        ogs2_engine_press(e, 400, 125);
+        CHECK(ogs2_engine_settings(e)->volume == 81); /* v209 */
+        ogs2_engine_release(e);
+        /* 已选侧（全屏左）不在 chip 集：hover 不命中，cursor 保留；
+           未选侧（窗口右）命中后下移=单选A首未选 */
+        ogs2_engine_hover(e, 410, 260);
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+        ogs2_engine_hover(e, 536, 260);
+        CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+        CHECK(ogs2_engine_cursor_confirm(e) == 1);  /* 单选A 值3 */
+        ogs2_engine_cancel(e, 400, 300);            /* 丢弃暂存退出 */
+        CHECK(ogs2_engine_title_active(e) == 0);
+        /* 窗口淡出/淡入：隐藏态立即置位，淡变中点按反向恢复 */
+        CHECK(ogs2_engine_msg_visible(e));
+        CHECK(ogs2_engine_command(e, 6) == 1);      /* 隐藏淡出 */
+        CHECK(ogs2_engine_window_hidden(e));
+        for (k = 0; k < 4; k++) ogs2_engine_update(e, 20);
+        ogs2_engine_tap(e, 400, 300);               /* 淡出中反向 */
+        CHECK(!ogs2_engine_window_hidden(e));
+        for (k = 0; k < 8; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_msg_visible(e));
+        CHECK(ogs2_engine_command(e, 6) == 1);
+        for (k = 0; k < 8; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_window_hidden(e));
+        ogs2_engine_tap(e, 400, 300);               /* 恢复淡入 */
+        for (k = 0; k < 8; k++) ogs2_engine_update(e, 20);
+        CHECK(ogs2_engine_msg_visible(e));
+        ogs2_engine_free(e);
+    }
+    {
+        /* opcode150 窗口显隐阻塞 VM 至淡变完成 */
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "UIWIN") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        ogs2_engine_tap(e, 400, 300);               /* 推进到150(0) */
+        ogs2_engine_update(e, 16);
+        CHECK(!ogs2_engine_msg_active(e));          /* 淡出阻塞 */
+        for (k = 0; k < 8; k++) ogs2_engine_update(e, 20);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));           /* M2 到达 */
+        ogs2_engine_tap(e, 400, 300);               /* 150(1) 淡入 */
+        ogs2_engine_update(e, 16);
+        for (k = 0; k < 8; k++) ogs2_engine_update(e, 20);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));           /* M3 到达 */
         ogs2_engine_free(e);
     }
     /* 选择中：窗口按钮 auto/backlog 叠加退出恢复；方向光标保留 */
