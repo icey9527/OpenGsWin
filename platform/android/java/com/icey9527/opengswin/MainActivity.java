@@ -39,7 +39,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("opengswin"); }
 
     private native void nativeInit(String[] roots, String[] flats,
-                                   String saveBase, String cfgPath);
+                                   String saveBase, String cfgPath,
+                                   String sysLang);
     private native void nativeRescan();
     private native void nativeUpdate(int dtMs);
     private native int nativeFrame(short[] pixels);
@@ -78,21 +79,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     /* 折叠菜单 */
     private boolean menuOpen;
+    private int menuDownIdx = -1;
+    private long menuDownMs;
     /* 壳菜单语言 zh/ja/en，默认中文，存 opengswin.cfg */
     private int menuLang = 0;
     private File cfgFile;
     private static final String[][] MENU_LABELS = {
         { "文字编码", "文字速度", "画面缩放", "主音量", "自动阅读",
           "跳过", "存档画面", "读档画面", "原版游戏设置", "回想",
-          "隐藏窗口", "回标题", "游戏列表/重新扫描", "菜单语言",
+          "隐藏窗口", "回标题", "鉴赏", "游戏列表/重新扫描", "菜单语言",
           "关闭菜单" },
         { "文字コード", "文字速度", "画面スケール", "主音量", "オート",
           "スキップ", "セーブ画面", "ロード画面", "原版ゲーム設定",
-          "バックログ", "ウィンドウ非表示", "タイトルへ",
+          "バックログ", "ウィンドウ非表示", "タイトルへ", "鑑賞",
           "ゲーム一覧/再スキャン", "メニュー言語", "閉じる" },
         { "Encoding", "Text speed", "Scale", "Volume", "Auto",
           "Skip", "Save", "Load", "Game settings", "Backlog",
-          "Hide window", "Title", "Game list / rescan",
+          "Hide window", "Title", "Gallery", "Game list / rescan",
           "Menu language", "Close" }
     };
     private static final String[] LANG_NAMES = {"中文", "日本語", "English"};
@@ -190,7 +193,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         new File(ext + "/Documents/OpenGsWin/game").mkdirs();
         nativeInit(roots.toArray(new String[0]),
                    flats.toArray(new String[0]), saveBase,
-                   cfgFile.getAbsolutePath());
+                   cfgFile.getAbsolutePath(),
+                   java.util.Locale.getDefault().getLanguage());
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] perms,
@@ -473,7 +477,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                itemH * 0.55f));
         for (int i = 0; i < MENU_LABELS[menuLang].length; i++) {
             String label = MENU_LABELS[menuLang][i];
-            if (i == 13) label += ": " + LANG_NAMES[menuLang];
+            if (i == 14) label += ": " + LANG_NAMES[menuLang];
             if (state.length >= 6) {
                 if (i == 0) label += "：" + state[0];
                 else if (i == 1) label += "：" + state[1];
@@ -498,7 +502,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         int idx = (int) ((y - panel.top - 8) / itemH);
         if (idx < 0 || idx >= MENU_LABELS[menuLang].length) return true;
         if (idx == MENU_LABELS[menuLang].length - 1) menuOpen = false;
-        else if (idx == 13) { /* 菜单语言：Java 侧切换存 cfg */
+        else if (idx == 14) { /* 菜单语言：Java 侧切换存 cfg */
             menuLang = (menuLang + 1) % 3;
             saveShellCfg();
         } else {
@@ -518,7 +522,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         float x = ev.getX(), y = ev.getY();
         switch (ev.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:
-            if (menuOpen) { menuTap(x, y); return true; }
+            if (menuOpen) {
+                /* 鉴赏行按下先记时，抬手判短按进/长按强制全解锁 */
+                RectF panel = menuPanelRect();
+                float itemH = (panel.height() - 16)
+                    / MENU_LABELS[menuLang].length;
+                int idx = panel.contains(x, y)
+                    ? (int) ((y - panel.top - 8) / itemH) : -1;
+                if (idx == 12) {
+                    menuDownIdx = idx;
+                    menuDownMs = System.currentTimeMillis();
+                    return true;
+                }
+                menuTap(x, y); return true;
+            }
             if (nativeTopMenu(-1) == 0 &&
                 menuButtonRect().contains(x, y)) { menuOpen = true; return true; }
             if (logicalX(x) < 0 || logicalX(x) >= W ||
@@ -542,6 +559,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 nativeHover(clampX(logicalX(x)), clampY(logicalY(y)));
             return true;
         case MotionEvent.ACTION_UP: {
+            if (menuOpen && menuDownIdx == 12) {
+                long dur = System.currentTimeMillis() - menuDownMs;
+                menuDownIdx = -1;
+                menuOpen = false;
+                nativeMenu(dur >= 600 ? 15 : 12); /* 长按强制全解锁 */
+                return true;
+            }
             if (!gestureActive) return true;
             gestureActive = false;
             /* backlog 滚动条/滑杆拖动中抬手只结束拖动，不结算

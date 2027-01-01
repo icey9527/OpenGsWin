@@ -774,18 +774,36 @@ static void shell_settings_apply_text(shell *sh, const char *text,
         sh->menu_language = cfg.menu_language;
 }
 
+/* 系统推断编码：locale 环境 zh->CP936/ja->CP932（PSV/PS2 无
+   locale 时 -1 走原默认） */
+static int system_encoding(void)
+{
+    int v = ogs_encoding_from_locale(getenv("LC_ALL"));
+    if (v < 0) v = ogs_encoding_from_locale(getenv("LANG"));
+    if (v < 0) v = ogs_encoding_from_locale(getenv("LANGUAGE"));
+    return v;
+}
 static int shell_settings_load(shell *sh)
 {
-    static const char *const names[2] = { "opengswin.ini",
+    /* base cfg 先读（平铺/game 布局切换不丢手动编码），
+       每游戏 save_dir 的 ini/cfg 后读覆盖 */
+    const char *dirs[3];
+    static const char *const names[3] = { "opengswin.cfg",
+                                          "opengswin.ini",
                                           "opengswin.cfg" };
     int have_encoding = 0;
     int i;
+    dirs[0] = sh->base_save_dir;
+    dirs[1] = sh->save_dir;
+    dirs[2] = sh->save_dir;
     sh->saved_fullscreen_valid = 0;
-    for (i = 0; i < 2; i++) { /* ini 先读，cfg 覆盖 */
+    for (i = 0; i < 3; i++) {
         char path[PATH_MAX];
         size_t size = 0;
         uint8_t *data;
-        snprintf(path, sizeof(path), "%s/%s", sh->save_dir, names[i]);
+        if (i == 0 && strcmp(dirs[0], dirs[2]) == 0)
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dirs[i], names[i]);
         data = read_file(path, &size);
         if (data) {
             char *text = (char *)malloc(size + 1);
@@ -809,15 +827,11 @@ static void shell_settings_save(shell *sh)
     if (!sh->started)
         return; /* 未启动时编码还是默认值，写盘会污染手动记录 */
     ensure_save_dir(sh);
-    snprintf(path, sizeof(path), "%s/opengswin.cfg", sh->save_dir);
-    f = fopen(path, "w");
-    if (!f)
-        return;
     st = ogs2_engine_settings(sh->eng);
     {
         ogs_shell_cfg cfg;
         char text[512];
-        int n;
+        int n, d;
         ogs_shell_cfg_init(&cfg);
         if (sh->encoding_manual)
             cfg.encoding = (int)st->encoding;
@@ -827,10 +841,19 @@ static void shell_settings_save(shell *sh)
         cfg.fullscreen = sh->fullscreen ? 1 : 0;
         cfg.menu_language = sh->menu_language;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
-        if (n > 0)
-            fwrite(text, 1, (size_t)n, f);
+        /* 每游戏目录 + base 目录双写：布局切换/换包不丢设置 */
+        for (d = 0; d < 2 && n > 0; d++) {
+            const char *dir = d ? sh->base_save_dir : sh->save_dir;
+            if (d && strcmp(dir, sh->save_dir) == 0)
+                continue;
+            snprintf(path, sizeof(path), "%s/opengswin.cfg", dir);
+            f = fopen(path, "w");
+            if (f) {
+                fwrite(text, 1, (size_t)n, f);
+                fclose(f);
+            }
+        }
     }
-    fclose(f);
 }
 
 /* 已保存全屏偏好落到窗口（自动启动在建窗前，建窗后补调）。 */
@@ -1175,8 +1198,14 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     /* 编码优先级：用户手动改过（opengswin.cfg）> 有 chs.pak
        自动 CP936（汉化包字节是 GBK，CP932 解会乱码）> ini 编码
        > 默认 CP932，与 Win/Mac 壳一致。 */
-    if (!shell_settings_load(sh) && sh->has_chs)
-        ogs2_engine_settings(sh->eng)->encoding = OGS2_ENCODING_CP936;
+    if (!shell_settings_load(sh)) {
+        if (sh->has_chs)
+            ogs2_engine_settings(sh->eng)->encoding =
+                OGS2_ENCODING_CP936;
+        else if (!entry->has_encoding && system_encoding() >= 0)
+            ogs2_engine_settings(sh->eng)->encoding =
+                (ogs2_text_encoding)system_encoding();
+    }
     if (entry->entry_script[0])
         sh->started =
             ogs2_engine_start_script(sh->eng, entry->entry_script) ==
@@ -1608,7 +1637,7 @@ static void draw_menu(shell *sh, uint16_t *fb)
         case 9: snprintf(val, sizeof(val), "%s", wheel_val[lang]); break;
         case 10: snprintf(val, sizeof(val), "%s", rclick_val[lang]); break;
         case 11: snprintf(val, sizeof(val), "T"); break;
-        case 12: snprintf(val, sizeof(val), "F7"); break;
+        case 12: snprintf(val, sizeof(val), "F7/长按"); break;
         case 13: snprintf(val, sizeof(val), "F3"); break;
         case 14: snprintf(val, sizeof(val), "< %s >",
                           ogs_menu_lang_name[lang]); break;
@@ -1680,7 +1709,9 @@ static int menu_adjust(shell *sh, int dir)
         break;
     case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
         static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
-        if (shell_command(sh, cmds[sh->menu_sel - 7]))
+        /* dir=2 鉴赏长按/Shift 后门：强制进+全解锁（不写存档） */
+        if (shell_command(sh, sh->menu_sel == 12 && dir == 2
+                              ? 16 : cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
     }
@@ -2364,6 +2395,7 @@ int main(int argc, char **argv)
     SDL_Texture *tex = NULL;
     SDL_GameController *pad = NULL;
     int pad_skip_btn = 0;      /* R 肩键按住快进 */
+    Uint32 pad_x_down_ms = 0; /* 鉴赏键按下时刻（长按判定） */
     int pad_skip_trig[2] = {0, 0}; /* LT/RT 扳机按住快进 */
     char dir[PATH_MAX - 64];
     char roots_buf[3][PATH_MAX];
@@ -2847,7 +2879,9 @@ int main(int argc, char **argv)
                         shell_settings_save(&sh); /* 快捷键全屏也落 cfg */
                         break;
                     }
-                    if (action_confirm(&sh)) running = 0;
+                    if (sh.menu_open && (ev.key.keysym.mod & KMOD_SHIFT)) {
+                        if (menu_adjust(&sh, 2)) running = 0;
+                    } else if (action_confirm(&sh)) running = 0;
                     break;
                 case SDLK_SPACE: case SDLK_z:
                     if (action_confirm(&sh)) running = 0;
@@ -2901,7 +2935,7 @@ int main(int argc, char **argv)
                         shell_command(&sh, 12); /* Ctrl+R */
                     break;
                 case SDLK_t: shell_command(&sh, 4); break;
-                case SDLK_F7: shell_command(&sh, 10); break;
+                case SDLK_F7: shell_command(&sh, (ev.key.keysym.mod & KMOD_SHIFT) ? 16 : 10); break;
                 case SDLK_m: /* 原版顶部菜单（鼠标顶边悬停也可） */
                     if (!sh.menu_open) {
                         if (sh.gswin5_active) sh.menu_open = 1;
@@ -2972,9 +3006,8 @@ int main(int argc, char **argv)
                 case SDL_CONTROLLER_BUTTON_BACK: /* Select 壳系统菜单 */
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
-                case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
-                    if (!sh.menu_open) shell_command(&sh, 10);
-                    sh.force_draw = 1;
+                case SDL_CONTROLLER_BUTTON_X: /* 鉴赏：短按进，长按强制全解锁 */
+                    pad_x_down_ms = SDL_GetTicks();
                     break;
                 case SDL_CONTROLLER_BUTTON_Y: /* 回想 backlog */
                     if (!sh.menu_open) shell_command(&sh, 5);
@@ -3000,6 +3033,14 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_CONTROLLERBUTTONUP:
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_X &&
+                    pad_x_down_ms) {
+                    if (!sh.menu_open)
+                        shell_command(&sh, SDL_GetTicks() -
+                                      pad_x_down_ms >= 600 ? 16 : 10);
+                    pad_x_down_ms = 0;
+                    sh.force_draw = 1;
+                }
                 if (ev.cbutton.button ==
                     SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
                     pad_skip_btn = 0;

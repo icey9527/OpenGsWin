@@ -1774,6 +1774,15 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_sysg400_hover(e) == 7); /* warp 到块7 */
             ogs2_engine_tap(e, 700, 573); /* 左键退出 chip */
             CHECK(!ogs2_engine_sysg400_active(e));
+            /* 长按后门 command16：强制进+全解锁（作弊状态，
+               不改变量）；块7 仍贴出，退出后普通进入照常 */
+            CHECK(ogs2_engine_command(e, 16) == 1);
+            CHECK(ogs2_engine_sysg400_active(e));
+            for (k = 0; k < 60; k++) ogs2_engine_update(e, 20);
+            fb = ogs2_engine_frame(e);
+            CHECK(px_at(fb, 150, 150) == ogs2_rgb565(255, 0, 0));
+            ogs2_engine_tap(e, 700, 573);
+            CHECK(!ogs2_engine_sysg400_active(e));
             ogs2_engine_free(e);
             free(scw_sysg); free(g400); free(g401); free(g402);
             free(pak2);

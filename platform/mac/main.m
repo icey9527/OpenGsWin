@@ -84,6 +84,7 @@ typedef struct {
     char status[256];
     int menu_open;
     int menu_sel;
+    double menu_gallery_down_s; /* 鉴赏行按下时刻，长按判定 */
     int choice_sel;
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
@@ -755,18 +756,33 @@ static void shell_settings_apply_text(shell *sh, const char *text,
         sh->menu_language = cfg.menu_language;
 }
 
+/* 系统推断编码：首选语言 zh->CP936/ja->CP932 */
+static int system_encoding(void)
+{
+    NSString *lang = [[NSLocale preferredLanguages] firstObject];
+    return ogs_encoding_from_locale(lang ? [lang UTF8String] : NULL);
+}
 static int shell_settings_load(shell *sh)
 {
-    static const char *const names[2] = { "opengswin.ini",
+    /* base cfg 先读（平铺/game 布局切换不丢手动编码），
+       每游戏 save_dir 的 ini/cfg 后读覆盖 */
+    const char *dirs[3];
+    static const char *const names[3] = { "opengswin.cfg",
+                                          "opengswin.ini",
                                           "opengswin.cfg" };
     int have_encoding = 0;
     int i;
+    dirs[0] = sh->base_save_dir;
+    dirs[1] = sh->save_dir;
+    dirs[2] = sh->save_dir;
     sh->saved_fullscreen_valid = 0;
-    for (i = 0; i < 2; i++) { /* ini 先读，cfg 覆盖 */
+    for (i = 0; i < 3; i++) {
         char path[PATH_MAX];
         size_t size = 0;
         uint8_t *data;
-        snprintf(path, sizeof(path), "%s/%s", sh->save_dir, names[i]);
+        if (i == 0 && strcmp(dirs[0], dirs[2]) == 0)
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dirs[i], names[i]);
         data = read_file(path, &size);
         if (data) {
             char *text = (char *)malloc(size + 1);
@@ -790,15 +806,11 @@ static void shell_settings_save(shell *sh)
     if (!sh->started)
         return; /* 未启动时编码还是默认值，写盘会污染手动记录 */
     ensure_save_dir(sh);
-    snprintf(path, sizeof(path), "%s/opengswin.cfg", sh->save_dir);
-    f = fopen(path, "w");
-    if (!f)
-        return;
     st = ogs2_engine_settings(sh->eng);
     {
         ogs_shell_cfg cfg;
         char text[512];
-        int n;
+        int n, d;
         ogs_shell_cfg_init(&cfg);
         if (sh->encoding_manual)
             cfg.encoding = (int)st->encoding;
@@ -808,10 +820,19 @@ static void shell_settings_save(shell *sh)
         cfg.fullscreen = sh->fullscreen ? 1 : 0;
         cfg.menu_language = sh->menu_language;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
-        if (n > 0)
-            fwrite(text, 1, (size_t)n, f);
+        /* 每游戏目录 + base 目录双写：布局切换/换包不丢设置 */
+        for (d = 0; d < 2 && n > 0; d++) {
+            const char *dir = d ? sh->base_save_dir : sh->save_dir;
+            if (d && strcmp(dir, sh->save_dir) == 0)
+                continue;
+            snprintf(path, sizeof(path), "%s/opengswin.cfg", dir);
+            f = fopen(path, "w");
+            if (f) {
+                fwrite(text, 1, (size_t)n, f);
+                fclose(f);
+            }
+        }
     }
-    fclose(f);
 }
 
 /* ---- GsWin5 存档落盘（save_dir/SAVE/，原版文件名/格式） ---- */
@@ -1016,8 +1037,14 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     /* 编码优先级：用户手动改过（opengswin.cfg）> 有 chs.pak
        自动 CP936（汉化包字节是 GBK，CP932 解会乱码）> ini 编码
        > 默认 CP932。 */
-    if (!shell_settings_load(sh) && sh->has_chs)
-        ogs2_engine_settings(sh->eng)->encoding = OGS2_ENCODING_CP936;
+    if (!shell_settings_load(sh)) {
+        if (sh->has_chs)
+            ogs2_engine_settings(sh->eng)->encoding =
+                OGS2_ENCODING_CP936;
+        else if (!entry->has_encoding && system_encoding() >= 0)
+            ogs2_engine_settings(sh->eng)->encoding =
+                (ogs2_text_encoding)system_encoding();
+    }
     if (entry->entry_script[0])
         sh->started =
             ogs2_engine_start_script(sh->eng, entry->entry_script) ==
@@ -1419,7 +1446,9 @@ static int menu_adjust(shell *sh, int dir)
         /* 存档/读档/回想/隐藏窗口/回标题/鉴赏/原版设置：成功才
            关面板，被挡下（转场/选择中等）保持面板不误关并提示 */
         static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
-        if (shell_command(sh, cmds[sh->menu_sel - 7]))
+        /* dir=2 鉴赏长按/Shift 后门：强制进+全解锁（不写存档） */
+        if (shell_command(sh, sh->menu_sel == 12 && dir == 2
+                              ? 16 : cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
     }
@@ -2146,7 +2175,7 @@ static void draw_panel(NSRect dst, double scale)
     values[7] = @"F1"; values[8] = @"F2";
     values[9] = [NSString stringWithUTF8String:wheel_val[lang]];
     values[10] = [NSString stringWithUTF8String:rclick_val[lang]];
-    values[11] = @"T"; values[12] = @"F7";
+    values[11] = @"T"; values[12] = @"F7/长按";
     values[13] = @"F3";
     values[14] = [NSString stringWithUTF8String:
                       ogs_menu_lang_name[lang]];
@@ -2224,7 +2253,7 @@ static void apply_saved_fullscreen(shell *sh)
 /* 返回 1 表示退出。keyCode 为 macOS 虚拟键码，ch 为忽略修饰键的
    小写字符（无字符时 0）。映射与 Windows 壳一致。 */
 static int handle_key(shell *sh, unsigned short key, unichar ch,
-                      int repeat, int alt, int ctrl)
+                      int repeat, int alt, int ctrl, int shift)
 {
     enum {
         KEY_ESC = 53, KEY_TAB = 48, KEY_RETURN = 36, KEY_KP_ENTER = 76,
@@ -2287,7 +2316,7 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
         case KEY_LEFT: return menu_adjust(sh, -1);
         case KEY_RIGHT: return menu_adjust(sh, 1);
         case KEY_RETURN: case KEY_KP_ENTER: case KEY_SPACE:
-            return menu_adjust(sh, 1);
+            return menu_adjust(sh, shift ? 2 : 1);
         default:
             if (ch == 'm') {
                 sh->menu_open = 0;
@@ -2322,7 +2351,7 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
     case KEY_F1: shell_command(sh, 1); break;
     case KEY_F2: shell_command(sh, 2); break;
     case KEY_F3: shell_command(sh, 3); break;
-    case KEY_F7: shell_command(sh, 10); break;
+    case KEY_F7: shell_command(sh, shift ? 16 : 10); break;
     case KEY_KP0:
         if (sh->gswin5_active)
             shell_flash(sh, "GsWin5: force-unread not available");
@@ -2507,6 +2536,10 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
         if (button == 1 || row < 0) {
             sh->menu_open = 0; /* 右键/点面板外关闭，不进引擎 */
             sh->force_draw = 1;
+        } else if (row == 12 && button == 0) {
+            sh->menu_sel = row;
+            sh->menu_gallery_down_s = [event timestamp];
+            sh->force_draw = 1;
         } else if (row != sh->menu_sel) {
             sh->menu_sel = row;
             sh->force_draw = 1;
@@ -2551,7 +2584,13 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
 
 - (void)mouseUp:(NSEvent *)event
 {
-    (void)event;
+    if (g_sh && g_sh->menu_open && g_sh->menu_gallery_down_s > 0) {
+        double dur = [event timestamp] - g_sh->menu_gallery_down_s;
+        g_sh->menu_gallery_down_s = 0;
+        menu_adjust(g_sh, dur >= 0.6 ? 2 : 1);
+        [self setNeedsDisplay:YES];
+        return;
+    }
     /* GsWin5 press=hover，无 release 语义 */
     if (g_sh && !g_sh->launcher_active && !g_sh->gswin5_active)
         ogs2_engine_release(g_sh->eng);
@@ -2662,7 +2701,8 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
     }
     quit = handle_key(sh, [event keyCode], ch, [event isARepeat],
                       (flags & NSEventModifierFlagOption) != 0,
-                      (flags & NSEventModifierFlagControl) != 0);
+                      (flags & NSEventModifierFlagControl) != 0,
+                      (flags & NSEventModifierFlagShift) != 0);
     [self setNeedsDisplay:YES];
     if (quit)
         [NSApp terminate:nil];

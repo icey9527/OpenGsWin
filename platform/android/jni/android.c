@@ -59,6 +59,7 @@ typedef struct {
     char cfg_path[PATH_MAX]; /* extFiles/opengswin.cfg（Java 传入） */
     ogs_shell_cfg shell_cfg; /* 六项壳设置（全屏恒开不存） */
     int encoding_manual;     /* cfg 有 encoding=用户手动改过 */
+    int sys_encoding;        /* 系统语言推断编码 -1/0/1 */
     int has_chs;             /* 本游戏有 chs.pak，编码自动 CP936 */
     char roots[MAX_ROOTS][PATH_MAX];
     int root_count;
@@ -732,6 +733,9 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     for (i = 0; i < entry->root_count; i++) load_dir(entry->roots[i]);
     if (sh.atlas.data) ogs2_engine_set_atlas(sh.eng, &sh.atlas);
     system_load();
+    if (sh.sys_encoding >= 0) /* 系统语言推断作默认 */
+        ogs2_engine_settings(sh.eng)->encoding =
+            (ogs2_text_encoding)sh.sys_encoding;
     if (entry->has_encoding)
         ogs2_engine_settings(sh.eng)->encoding = entry->encoding;
     /* 壳设置读回（cfg 优先于 System.sav）：编码手动记录 >
@@ -933,7 +937,8 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz,
                                            jobjectArray roots,
                                            jobjectArray flats,
                                            jstring save_base,
-                                           jstring cfg_path)
+                                           jstring cfg_path,
+                                           jstring sys_lang)
 {
     int i, n;
     const char *s;
@@ -970,6 +975,9 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz,
     s = (*env)->GetStringUTFChars(env, cfg_path, NULL);
     snprintf(sh.cfg_path, sizeof(sh.cfg_path), "%s", s ? s : "");
     if (s) (*env)->ReleaseStringUTFChars(env, cfg_path, s);
+    s = sys_lang ? (*env)->GetStringUTFChars(env, sys_lang, NULL) : NULL;
+    sh.sys_encoding = ogs_encoding_from_locale(s);
+    if (s) (*env)->ReleaseStringUTFChars(env, sys_lang, s);
     shell_cfg_load();
     mkdirs(sh.base_save_dir);
     if (!sh.eng) {
@@ -1227,12 +1235,13 @@ static void menu_command(int cmd)
 }
 
 /* 菜单动作：0编码 1速度 2缩放 3音量+ 4自动 5跳过 6存档画面
-   7读档画面 8原版设置 9回想 10隐藏窗口 11回标题 12游戏列表 */
+   7读档画面 8原版设置 9回想 10隐藏窗口 11回标题 12鉴赏
+   13游戏列表 15鉴赏长按强制全解锁 */
 JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (act == 12) {
+    if (act == 13) {
         if (sh.started) system_save();
         rescan_and_maybe_launch();
         if (ogs_launcher_visible_count(sh.games) > 0)
@@ -1278,6 +1287,8 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
         case 9: menu_command(5); break;  /* 回想 */
         case 10: menu_command(6); break; /* 隐藏窗口 */
         case 11: menu_command(4); break; /* 回标题 */
+        case 12: menu_command(10); break; /* 鉴赏 */
+        case 15: menu_command(16); break; /* 长按强制全解锁 */
         default: break;
         }
         /* 六项进 opengswin.cfg，速度/音量另镜像 System.sav
