@@ -13,12 +13,12 @@ jobs:
     container: vitasdk/vitasdk:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install SDL2 (vdpm) + atlas tools
+      - name: Install SDL2 (vdpm) + font
         run: |
           vdpm install sdl2 sdl2_ttf freetype libpng bzip2 zlib
           apt-get update -qq
-          apt-get install -y -qq python3-pil fonts-noto-cjk curl >/dev/null
-      - name: Bundle full Source Han Sans (Noto Sans CJK, OFL) + atlas fallback
+          apt-get install -y -qq fonts-noto-cjk curl >/dev/null
+      - name: Bundle full Source Han Sans TTF (Noto Sans CJK, OFL), used directly
         run: |
           mkdir -p build/psv
           cp /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
@@ -26,9 +26,6 @@ jobs:
           curl -fsSL -o build/psv/OFL.txt \
             https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/OFL.txt
           ls -la build/psv/font.ttc build/psv/OFL.txt
-          python3 platform/psv/make_font_atlas.py \
-            /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
-            build/psv/font.atlas
       - name: Build VPK (VitaSDK)
         run: |
           cmake -B build/psv -S platform/psv \

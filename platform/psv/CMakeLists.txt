@@ -7,9 +7,8 @@ cmake_minimum_required(VERSION 3.10)
 #     -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
 #   cmake --build build/psv   # 产出 OpenGsWin.vpk
 # font.ttc（全量思源黑体 Noto Sans CJK，OFL）+ OFL.txt 由 CI
-# 放进 build/psv/ 打进 vpk，SDL2_ttf 原生分辨率叠字；
-# font.atlas（CP936 子集）为 TTF 打开失败时的回退。本地构建
-# 缺字体也能出包（正文需游戏目录自备 font.atlas）。
+# 放进 build/psv/ 打进 vpk，正文直接用 TTF（SDL2_ttf 整行
+# 原生排版），不生成字库图集文件。
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   if(DEFINED ENV{VITASDK})
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake"
@@ -93,14 +92,8 @@ if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/font.ttc)
     list(APPEND VPK_FILES FILE ${CMAKE_CURRENT_BINARY_DIR}/OFL.txt OFL.txt)
   endif()
 else()
-  message(WARNING "缺 font.ttc：vpk 无内置全量黑体，"
-                  "正文回退 font.atlas 子集图集")
-endif()
-if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/font.atlas)
-  list(APPEND VPK_FILES FILE ${CMAKE_CURRENT_BINARY_DIR}/font.atlas font.atlas)
-else()
-  message(WARNING "缺 font.atlas：vpk 无内置正文字集，"
-                  "需游戏目录自备 font.atlas（见 platform/psv/README.md）")
+  message(WARNING "缺 font.ttc：vpk 无内置黑体，正文无字"
+                  "（见 platform/psv/README.md）")
 endif()
 
 vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self

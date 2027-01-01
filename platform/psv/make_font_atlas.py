@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""PSV 内置正文字形图集：make_font_atlas.py FONT out.atlas
+"""PS2 正文字形图集：make_font_atlas.py FONT out.atlas
 
-PSV 无系统字体叠加，正文靠图集（键=编码字节打包，同 core）。
-内置一份 CP936 子集（GB2312 全部 + ASCII + 假名 + 全角符号）
-打进 vpk 作 app0:font.atlas 兜底；游戏目录放自己的 font.atlas
-（如 CP932 日文原版用 tools/make_atlas.py --encoding cp932 生成）
-优先于内置。需要 Pillow。"""
+仅 PS2 用（PSV 正文直接用 TTF，不生成图集）。CP936 子集
+（GB2312 全部 + ASCII + 假名 + 全角符号），键=编码字节打包
+同 core。需要 Pillow。"""
 import struct
 import sys
 
