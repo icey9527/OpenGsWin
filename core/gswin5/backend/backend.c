@@ -1566,6 +1566,12 @@ static void tap(void *p, int x, int y)
         break;
     case OGS5_WAIT_SEL: {
         int count = im->vm.sel_count;
+        if (x < 0) { /* 手柄确认：选当前 hover（无则第一项） */
+            int idx = im->sel_hover >= 0 ? im->sel_hover : 0;
+            if (count > 0 && ogs5_vm_choose(&im->vm, idx) == OGS2_OK)
+                im->wait_kind = OGS5_WAIT_NONE;
+            break;
+        }
         int bh = 36, total = count * (bh + 8);
         int y0 = (600 - total) / 2;
         int i;
@@ -1581,7 +1587,7 @@ static void tap(void *p, int x, int y)
         break;
     }
     case OGS5_WAIT_MENU: {
-        int idx = btn_at(im, x, y);
+        int idx = x < 0 ? im->menu_hover : btn_at(im, x, y);
         if (idx >= 0) {
             btn5 *b = &im->btns[idx];
             im->menu_hover = idx;
@@ -1666,6 +1672,12 @@ static void wheel(void *p, int dir, int x, int y)
         break;
     case OGS5_WAIT_SEL: {
         int count = im->vm.sel_count;
+        if (x < 0) { /* 手柄确认：选当前 hover（无则第一项） */
+            int idx = im->sel_hover >= 0 ? im->sel_hover : 0;
+            if (count > 0 && ogs5_vm_choose(&im->vm, idx) == OGS2_OK)
+                im->wait_kind = OGS5_WAIT_NONE;
+            break;
+        }
         if (count > 0) {
             if (im->sel_hover < 0)
                 im->sel_hover = 0;
