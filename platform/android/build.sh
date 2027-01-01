@@ -38,7 +38,7 @@ platform/android/jni/android.c"
 for abi in armeabi-v7a arm64-v8a; do
     case $abi in
         armeabi-v7a) target=armv7a-linux-androideabi19 ;;
-        arm64-v8a)   target=aarch64-linux-android19 ;;
+        arm64-v8a)   target=aarch64-linux-android21 ;;
     esac
     echo "== $abi ($target)"
     "$CLANG_DIR/$target-clang" -O2 -std=c99 -Wall -Wextra \
