@@ -17,7 +17,7 @@
    iOS UILabel 叠加同几何；有图集时核心已画，不双写。编码走
    CoreFoundation DOS 代码页（CP932/CP936 与 Windows 同义，
    非 NSString 的 ShiftJIS/GB2312 近似）。
-   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/阴影，
+   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题，
    鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
    “设置”或 F3（TITLE_B），两者互不替代。 */
 #import <Cocoa/Cocoa.h>
@@ -41,12 +41,12 @@
 
 /* Tab 设置面板几何（逻辑坐标，绘制与鼠标命中共用） */
 #define PANEL_X 210
-#define PANEL_Y 90
+#define PANEL_Y 20
 #define PANEL_W 380
 #define PANEL_TITLE_H 46
-#define PANEL_ROW_H 34
+#define PANEL_ROW_H 32
 #define PANEL_FOOT_H 34
-#define MENU_ITEMS 10
+#define MENU_ITEMS 15
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
 typedef struct {
@@ -817,7 +817,7 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
 }
 
 /* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
-   编码/缩放/全屏持久化 opengswin.ini，速度/音量/阴影写
+   编码/缩放/全屏持久化 opengswin.ini，速度/音量写
    System.sav 原版字段，改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
@@ -846,16 +846,16 @@ static int menu_adjust(shell *sh, int dir)
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
         break;
-    case 5:
-        st->text_shadow = !st->text_shadow;
-        break;
-    case 6: ogs2_engine_toggle_auto(sh->eng); break;
-    case 7: ogs2_engine_toggle_skip(sh->eng); break;
-    case 8: /* 原版游戏设置（TITLE_B）：打开成功才关面板，
-               被原版谓词挡下（转场/选择中等）保持面板不误关 */
-        if (ogs2_engine_command(sh->eng, 3))
+    case 5: ogs2_engine_toggle_auto(sh->eng); break;
+    case 6: ogs2_engine_toggle_skip(sh->eng); break;
+    case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
+        /* 存档/读档/回想/隐藏窗口/回标题/原版设置：成功才关面板，
+           被原版谓词挡下（转场/选择中等）保持面板不误关 */
+        static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
+        if (ogs2_engine_command(sh->eng, cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
+    }
     default:
         if (dir != 0)
             return 1;
@@ -1445,9 +1445,12 @@ static void draw_panel(NSRect dst, double scale)
     if (!labels[0]) {
         labels[0] = @"文字编码"; labels[1] = @"文字速度";
         labels[2] = @"画面缩放"; labels[3] = @"全屏";
-        labels[4] = @"主音量";   labels[5] = @"文字阴影";
-        labels[6] = @"自动阅读（A）"; labels[7] = @"跳过（K）";
-        labels[8] = @"原版游戏设置"; labels[9] = @"退出游戏";
+        labels[4] = @"主音量";   labels[5] = @"自动阅读（A）";
+        labels[6] = @"跳过（K）"; labels[7] = @"存档画面";
+        labels[8] = @"读档画面"; labels[9] = @"回想";
+        labels[10] = @"隐藏窗口"; labels[11] = @"回标题";
+        labels[12] = @"鉴赏"; labels[13] = @"原版游戏设置";
+        labels[14] = @"退出游戏";
     }
     pr = NSMakeRect(dst.origin.x + PANEL_X * scale,
                     dst.origin.y + PANEL_Y * scale,
@@ -1460,7 +1463,7 @@ static void draw_panel(NSRect dst, double scale)
     [rgb_color(150, 128, 84) setStroke];
     [path setLineWidth:1];
     [path stroke];
-    [@"设置" drawInRect:NSMakeRect(pr.origin.x + 22 * scale,
+    [@"系统菜单" drawInRect:NSMakeRect(pr.origin.x + 22 * scale,
                                    pr.origin.y + 12 * scale,
                                    60 * scale, 30 * scale)
          withAttributes:text_attrs((int)(20 * scale + 0.5),
@@ -1478,11 +1481,12 @@ static void draw_panel(NSRect dst, double scale)
     values[2] = st->scale == OGS2_SCALE_FIT ? @"等比例填充" : @"整数倍";
     values[3] = sh->fullscreen ? @"开" : @"关";
     values[4] = [NSString stringWithFormat:@"%d", st->volume];
-    values[5] = st->text_shadow ? @"开" : @"关";
-    values[6] = ogs2_engine_auto_mode(sh->eng) ? @"开" : @"关";
-    values[7] = ogs2_engine_skip_mode(sh->eng) ? @"开" : @"关";
-    values[8] = @"F3";
-    values[9] = @"";
+    values[5] = ogs2_engine_auto_mode(sh->eng) ? @"开" : @"关";
+    values[6] = ogs2_engine_skip_mode(sh->eng) ? @"开" : @"关";
+    values[7] = @"F1"; values[8] = @"F2";
+    values[9] = @"滚轮上"; values[10] = @"右键";
+    values[11] = @"T"; values[12] = @"F7";
+    values[13] = @"F3"; values[14] = @"";
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         NSRect rr = NSMakeRect(dst.origin.x + (PANEL_X + 10) * scale,
@@ -1511,7 +1515,7 @@ static void draw_panel(NSRect dst, double scale)
                withAttributes:label_attrs];
         if ([values[i] length]) {
             /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
-            NSString *v = i < 8
+            NSString *v = i < 7
                 ? [NSString stringWithFormat:@"◀ %@ ▶", values[i]]
                 : values[i];
             NSSize sz;
