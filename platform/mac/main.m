@@ -2519,6 +2519,7 @@ int main(int argc, char **argv)
         view = [[OGSView alloc]
             initWithFrame:NSMakeRect(0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H)];
         [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+        [view setWantsLayer:YES]; /* GPU 合成贴屏，drawRect 只画一帧纹理 */
         [window setContentView:view];
         g_window = window;
         g_view = view;

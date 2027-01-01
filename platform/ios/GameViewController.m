@@ -1580,6 +1580,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         addObserver:self selector:@selector(audioRouteChanged:)
                name:AVAudioSessionRouteChangeNotification object:nil];
     [[_imageView layer] setMagnificationFilter:kCAFilterNearest];
+    /* 缩小双线性防丢行（小屏横屏高<600），放大最近邻保锐度；
+       CALayer 合成本就是 GPU，核心软件帧只上传纹理。 */
+    [[_imageView layer] setMinificationFilter:kCAFilterLinear];
     _link = [CADisplayLink displayLinkWithTarget:self
                                         selector:@selector(frame:)];
     /* CommonModes：菜单/列表滚动（tracking mode）时帧回调不冻结 */

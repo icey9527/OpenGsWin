@@ -2004,38 +2004,40 @@ int main(int argc, char **argv)
 #ifndef _WIN32
         sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
 #endif
-#ifdef __vita__
-        /* PSV 必须用硬件渲染：VitaSDK 自带 SDL2 的 SDL_Renderer
-           后端就是 SceGxm（GPU），不需要 vitaGL/libvita2d；
-           强制 SOFTWARE 会走 CPU 最近邻缩放，800x600 非整数倍
-           缩到 725x544 丢行丢列，就是糊+小锯齿。双线性滤波
-           hint 须在建纹理前设。 */
-        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+        /* 全端硬件渲染优先（PSV=SceGxm、PS2=GS、掌机/桌面=GPU），
+           失败逐级回退软件。核心 800x600 软件合成压力不大，
+           但贴屏缩放不该再吃 CPU：强制 SOFTWARE 时非整数倍
+           缩放走 CPU 最近邻丢行丢列，就是糊+小锯齿。
+           缩小（PSV 725x544、掌机 640x480 等）双线性防丢行，
+           放大最近邻保像素锐度，同 Windows/Mac/iOS 口径；
+           hint 须在建纹理前设，按建窗时尺寸定。 */
+        {
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(win, &ww, &wh);
+            SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
+                        (ww < OGS2_LOGICAL_W || wh < OGS2_LOGICAL_H)
+                            ? "1" : "0");
+        }
         ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED |
                                               SDL_RENDERER_PRESENTVSYNC);
         if (!ren)
             ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
         if (!ren)
             ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-#else
-        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
         if (!ren)
             ren = SDL_CreateRenderer(win, -1, 0);
-#endif
         if (!ren) {
             fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
             SDL_DestroyWindow(win);
             SDL_Quit();
             return 1;
         }
-#ifdef __vita__
         {
             SDL_RendererInfo info;
             if (SDL_GetRendererInfo(ren, &info) == 0)
                 fprintf(stderr, "renderer: %s flags=0x%x\n",
                         info.name, (unsigned)info.flags);
         }
-#endif
         tex = SDL_CreateTexture(ren,
 #ifdef __PS2__
                                 SDL_PIXELFORMAT_ABGR1555,
