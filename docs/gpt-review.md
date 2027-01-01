@@ -306,3 +306,23 @@ GPT 总判定「修完再合入」：必须修 1–7 并补第 24 项回归验�
 （ASan+UBSan，halt_on_error，detect_leaks=0）全量 10/10 通过
 （arch/launcher/gswin5/render/audio/save/orig_save/engine/
 headless/vm），真包 SCR.pak。未合 main。
+
+## 8. 对话框/文字/等待光标（2027-01-01，GPT 未取得）
+
+本轮 GPT 交叉检查未取得结论，如实记录：星驰模型列表仅
+gpt-6.1-sol（astra 不在列表）；Codex 路径缺 XINGCHI_KEY 环境
+变量（主代理环境同样未设置）；连接器 /v1/chat/completions 回
+400 chat_completions_disabled，/v1/responses 回 403
+client_not_allowed，未伪造客户端绕过。16 项公开代码清单已备
+（框图/按钮层序/长名字/排版/分页/速度/#F/skip2 残留/AUTO/
+两段点击/光标门控/光标几何/第二流/颜色/confirm 压暗/
+WIN_CLR），待有 key 环境重跑打勾。
+
+清单候选项已由本轮逐函数审计裁决并修复（5fd1d7e）：长名字
+缓冲 128→512；#B 双流并行逐字、第二次 #B 覆盖（非拼接）；
+auto/opcode104 强制速度 level2、104 定时 2600ms；光标门控
+（非 auto/非 104/非 TITLE/BOOK/menu）；色键原语纯色键不看
+alpha（SYSG013 alpha 全零，旧逻辑真包光标不可见）；半角
+43 字/行换行。仍待裁决：满页 auto 定时表、满页续显青色/
+x 复位、#N/#M/#D/#S/#W 展开、skip2 名字残留、confirm 缺图
+压暗不一致、速度等级表 .rdata 值（等 IDA 9.1）。
