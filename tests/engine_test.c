@@ -3939,7 +3939,7 @@ static void test_ui_state_machine(void)
         ogs2_engine_free(e);
     }
     free(scw_msg); free(scw_menu); free(scw_book);
-    free(scw_choice); free(scw_onkey);
+    free(scw_choice); free(scw_onkey); free(scw_win);
     free(bg); free(atlas); free(pak);
 }
 
