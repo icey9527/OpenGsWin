@@ -17,7 +17,7 @@
    iOS UILabel 叠加同几何；有图集时核心已画，不双写。编码走
    CoreFoundation DOS 代码页（CP932/CP936 与 Windows 同义，
    非 NSString 的 ShiftJIS/GB2312 近似）。
-   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题，
+   设置：Tab 打开移植设置面板（默认中文，可切日文/英文；编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题/菜单语言，
    鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
    “设置”或 F3（TITLE_B），两者互不替代。 */
 #import <Cocoa/Cocoa.h>
@@ -35,6 +35,7 @@
 
 #include "ogs2_engine.h"
 #include "ogs_launcher.h"
+#include "ogs_shell_cfg.h"
 #include "../linux/font_ascii.h"
 
 #define MAX_PAKS 64
@@ -44,9 +45,9 @@
 #define PANEL_Y 20
 #define PANEL_W 380
 #define PANEL_TITLE_H 46
-#define PANEL_ROW_H 32
+#define PANEL_ROW_H 30 /* 16 项不溢出 600 高 */
 #define PANEL_FOOT_H 34
-#define MENU_ITEMS 15
+#define MENU_ITEMS 16 /* 14=菜单语言 15=退出 */
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
 typedef struct {
@@ -83,9 +84,10 @@ typedef struct {
     int launcher_active;
     char launcher_status[256];
     int fullscreen;
-    int saved_fullscreen;       /* opengswin.ini 持久化的全屏偏好 */
+    int saved_fullscreen;       /* opengswin.cfg 持久化的全屏偏好 */
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
+    int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
     double scroll_acc;          /* 触控板精确滚动累计，攒够一步才发滚轮 */
 } shell;
 
@@ -539,37 +541,60 @@ static NSString *decode_ini_name(const char *name)
     return s;
 }
 
-/* 移植壳设置持久化：编码/缩放/全屏不在原版 System.sav 格式内
-   （原版 config 未定位这三项，硬塞会破坏 PC 互通），放存档目录
-   旁 opengswin.ini；音量/文字速度/阴影走 System.sav 原版字段。
+/* 移植壳设置持久化：编码/缩放/全屏/菜单语言不在原版
+   System.sav 格式内（原版 config 未定位这几项，硬塞会破坏
+   PC 互通），放存档目录旁 opengswin.cfg；兼容读旧
+   opengswin.ini（逐键兜底，cfg 优先），写一律 cfg。
+   音量/文字速度/阴影走 System.sav 原版字段。
    返回 bit0=有手动编码记录（优先于 chs 默认 CP936 与 ini 编码）。 */
+static void shell_settings_apply_text(shell *sh, const char *text,
+                                      int *have_encoding)
+{
+    char buf[32];
+    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    int v;
+    v = ogs_cfg_get_int(text, "encoding", -1);
+    if (v >= 0 && v <= 2) {
+        st->encoding = (ogs2_text_encoding)v;
+        *have_encoding = 1;
+        sh->encoding_manual = 1;
+    }
+    v = ogs_cfg_get_int(text, "scale", -1);
+    if (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)
+        st->scale = v;
+    v = ogs_cfg_get_int(text, "fullscreen", -1);
+    if (v >= 0) {
+        sh->saved_fullscreen = v != 0;
+        sh->saved_fullscreen_valid = 1;
+    }
+    if (ogs_cfg_get(text, "menu_language", buf, sizeof(buf)))
+        sh->menu_language = ogs_menu_lang_from_code(buf);
+}
+
 static int shell_settings_load(shell *sh)
 {
-    char path[PATH_MAX];
-    FILE *f;
-    char line[128];
+    static const char *const names[2] = { "opengswin.ini",
+                                          "opengswin.cfg" };
     int have_encoding = 0;
-    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    int i;
     sh->saved_fullscreen_valid = 0;
-    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
-    f = fopen(path, "r");
-    if (!f)
-        return 0;
-    while (fgets(line, sizeof(line), f)) {
-        int v;
-        if (sscanf(line, "encoding=%d", &v) == 1 && v >= 0 && v <= 2) {
-            st->encoding = (ogs2_text_encoding)v;
-            have_encoding = 1;
-            sh->encoding_manual = 1;
-        } else if (sscanf(line, "scale=%d", &v) == 1 &&
-                   (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)) {
-            st->scale = v;
-        } else if (sscanf(line, "fullscreen=%d", &v) == 1) {
-            sh->saved_fullscreen = v != 0;
-            sh->saved_fullscreen_valid = 1;
+    for (i = 0; i < 2; i++) { /* ini 先读，cfg 覆盖 */
+        char path[PATH_MAX];
+        size_t size = 0;
+        uint8_t *data;
+        snprintf(path, sizeof(path), "%s/%s", sh->save_dir, names[i]);
+        data = read_file(path, &size);
+        if (data) {
+            char *text = (char *)malloc(size + 1);
+            if (text) {
+                memcpy(text, data, size);
+                text[size] = '\0';
+                shell_settings_apply_text(sh, text, &have_encoding);
+                free(text);
+            }
+            free(data);
         }
     }
-    fclose(f);
     return have_encoding;
 }
 
@@ -581,15 +606,16 @@ static void shell_settings_save(shell *sh)
     if (!sh->started)
         return; /* 未启动时编码还是默认值，写盘会污染手动记录 */
     ensure_save_dir(sh);
-    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
+    snprintf(path, sizeof(path), "%s/opengswin.cfg", sh->save_dir);
     f = fopen(path, "w");
     if (!f)
         return;
     st = ogs2_engine_settings(sh->eng);
     if (sh->encoding_manual)
         fprintf(f, "encoding=%d\n", (int)st->encoding);
-    fprintf(f, "scale=%d\nfullscreen=%d\n",
-            (int)st->scale, sh->fullscreen ? 1 : 0);
+    fprintf(f, "scale=%d\nfullscreen=%d\nmenu_language=%s\n",
+            (int)st->scale, sh->fullscreen ? 1 : 0,
+            ogs_menu_lang_code(sh->menu_language));
     fclose(f);
 }
 
@@ -631,7 +657,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     system_load(sh);
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(sh->eng)->encoding = entry->encoding;
-    /* 编码优先级：用户手动改过（opengswin.ini）> 有 chs.pak
+    /* 编码优先级：用户手动改过（opengswin.cfg）> 有 chs.pak
        自动 CP936（汉化包字节是 GBK，CP932 解会乱码）> ini 编码
        > 默认 CP932。 */
     if (!shell_settings_load(sh) && sh->has_chs)
@@ -817,7 +843,7 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
 }
 
 /* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
-   编码/缩放/全屏持久化 opengswin.ini，速度/音量写
+   编码/缩放/全屏/菜单语言持久化 opengswin.cfg，速度/音量写
    System.sav 原版字段，改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
@@ -856,7 +882,11 @@ static int menu_adjust(shell *sh, int dir)
             sh->menu_open = 0;
         break;
     }
-    default:
+    case 14: /* 菜单语言左右切换，即时生效 */
+        sh->menu_language =
+            (ogs_menu_lang_clamp(sh->menu_language) + dir + 3) % 3;
+        break;
+    default: /* 15=退出 */
         if (dir != 0)
             return 1;
         break;
@@ -1437,21 +1467,31 @@ static void draw_panel(NSRect dst, double scale)
 {
     shell *sh = g_sh;
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
-    static NSString *labels[MENU_ITEMS];
+    int lang = ogs_menu_lang_clamp(sh->menu_language);
+    /* 本地值字符串（UTF-8），与 Linux/Windows 壳同文案 */
+    static const char *const enc_suffix[3][2] = {
+        { "（中文）", "（日文）" },
+        { "（中国語）", "（日本語）" },
+        { "", "" }
+    };
+    static const char *const wheel_val[3] = {
+        "滚轮上", "ホイール上", "Wheel up"
+    };
+    static const char *const rclick_val[3] = {
+        "右键", "右クリック", "R-click"
+    };
+    static const char *const foot_val[3] = {
+        "↑↓ 选择 · ←→ 调整 · 鼠标点击 · Esc/Tab 关闭",
+        "↑↓ 選択 · ←→ 調整 · クリック · Esc/Tab 閉じる",
+        "Up/Down select · Left/Right change · Click · Esc/Tab close"
+    };
     NSString *values[MENU_ITEMS];
+    NSString *title;
     NSRect pr;
     NSBezierPath *path;
+    NSDictionary *title_attrs;
+    NSSize title_sz;
     int i;
-    if (!labels[0]) {
-        labels[0] = @"文字编码"; labels[1] = @"文字速度";
-        labels[2] = @"画面缩放"; labels[3] = @"全屏";
-        labels[4] = @"主音量";   labels[5] = @"自动阅读（A）";
-        labels[6] = @"跳过（K）"; labels[7] = @"存档画面";
-        labels[8] = @"读档画面"; labels[9] = @"回想";
-        labels[10] = @"隐藏窗口"; labels[11] = @"回标题";
-        labels[12] = @"鉴赏"; labels[13] = @"原版游戏设置";
-        labels[14] = @"退出游戏";
-    }
     pr = NSMakeRect(dst.origin.x + PANEL_X * scale,
                     dst.origin.y + PANEL_Y * scale,
                     PANEL_W * scale, PANEL_H * scale);
@@ -1463,30 +1503,47 @@ static void draw_panel(NSRect dst, double scale)
     [rgb_color(150, 128, 84) setStroke];
     [path setLineWidth:1];
     [path stroke];
-    [@"系统菜单" drawInRect:NSMakeRect(pr.origin.x + 22 * scale,
-                                   pr.origin.y + 12 * scale,
-                                   60 * scale, 30 * scale)
-         withAttributes:text_attrs((int)(20 * scale + 0.5),
-                                   rgb_color(232, 220, 190))];
-    [@"Tab 关闭 · F3 原版设置"
-        drawInRect:NSMakeRect(pr.origin.x + 76 * scale,
+    title = [NSString stringWithUTF8String:ogs_menu_title[lang]];
+    title_attrs = text_attrs((int)(20 * scale + 0.5),
+                             rgb_color(232, 220, 190));
+    title_sz = [title sizeWithAttributes:title_attrs];
+    [title drawInRect:NSMakeRect(pr.origin.x + 22 * scale,
+                                 pr.origin.y + 12 * scale,
+                                 title_sz.width + 4, 30 * scale)
+       withAttributes:title_attrs];
+    [[NSString stringWithUTF8String:ogs_menu_footer[lang]]
+        drawInRect:NSMakeRect(pr.origin.x + 22 * scale +
+                                  title_sz.width + 14 * scale,
                               pr.origin.y + 18 * scale,
                               240 * scale, 20 * scale)
     withAttributes:text_attrs((int)(13 * scale + 0.5),
                               rgb_color(150, 148, 140))];
-    values[0] = st->encoding == OGS2_ENCODING_CP936 ? @"CP936（中文）" :
-                st->encoding == OGS2_ENCODING_UTF8 ? @"UTF-8"
-                                                   : @"CP932（日文）";
+    values[0] = [NSString stringWithFormat:@"%s%s",
+        st->encoding == OGS2_ENCODING_CP936 ? "CP936" :
+        st->encoding == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932",
+        st->encoding == OGS2_ENCODING_CP936 ? enc_suffix[lang][0] :
+        st->encoding == OGS2_ENCODING_UTF8 ? "" : enc_suffix[lang][1]];
     values[1] = [NSString stringWithFormat:@"%d", st->text_speed_level];
-    values[2] = st->scale == OGS2_SCALE_FIT ? @"等比例填充" : @"整数倍";
-    values[3] = sh->fullscreen ? @"开" : @"关";
+    values[2] = [NSString stringWithUTF8String:
+        st->scale == OGS2_SCALE_FIT ? ogs_menu_fit[lang]
+                                    : ogs_menu_integer[lang]];
+    values[3] = [NSString stringWithUTF8String:
+        sh->fullscreen ? ogs_menu_on[lang] : ogs_menu_off[lang]];
     values[4] = [NSString stringWithFormat:@"%d", st->volume];
-    values[5] = ogs2_engine_auto_mode(sh->eng) ? @"开" : @"关";
-    values[6] = ogs2_engine_skip_mode(sh->eng) ? @"开" : @"关";
+    values[5] = [NSString stringWithUTF8String:
+        ogs2_engine_auto_mode(sh->eng) ? ogs_menu_on[lang]
+                                       : ogs_menu_off[lang]];
+    values[6] = [NSString stringWithUTF8String:
+        ogs2_engine_skip_mode(sh->eng) ? ogs_menu_on[lang]
+                                       : ogs_menu_off[lang]];
     values[7] = @"F1"; values[8] = @"F2";
-    values[9] = @"滚轮上"; values[10] = @"右键";
+    values[9] = [NSString stringWithUTF8String:wheel_val[lang]];
+    values[10] = [NSString stringWithUTF8String:rclick_val[lang]];
     values[11] = @"T"; values[12] = @"F7";
-    values[13] = @"F3"; values[14] = @"";
+    values[13] = @"F3";
+    values[14] = [NSString stringWithUTF8String:
+                      ogs_menu_lang_name[lang]];
+    values[15] = @"";
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         NSRect rr = NSMakeRect(dst.origin.x + (PANEL_X + 10) * scale,
@@ -1508,14 +1565,15 @@ static void draw_panel(NSRect dst, double scale)
                                  i == sh->menu_sel
                                      ? rgb_color(250, 244, 224)
                                      : rgb_color(216, 212, 202));
-        [labels[i] drawInRect:NSMakeRect(dst.origin.x +
-                                             (PANEL_X + 24) * scale,
-                                         dst.origin.y + (ry + 7) * scale,
-                                         200 * scale, 26 * scale)
-               withAttributes:label_attrs];
+        [[NSString stringWithUTF8String:ogs_menu_str(lang, i)]
+            drawInRect:NSMakeRect(dst.origin.x +
+                                      (PANEL_X + 24) * scale,
+                                  dst.origin.y + (ry + 6) * scale,
+                                  200 * scale, 26 * scale)
+        withAttributes:label_attrs];
         if ([values[i] length]) {
-            /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
-            NSString *v = i < 7
+            /* 值右对齐，可调项左右各留 ◀ ▶ 提示 */
+            NSString *v = (i < 7 || i == 14)
                 ? [NSString stringWithFormat:@"◀ %@ ▶", values[i]]
                 : values[i];
             NSSize sz;
@@ -1525,12 +1583,12 @@ static void draw_panel(NSRect dst, double scale)
                                          : rgb_color(190, 186, 174));
             sz = [v sizeWithAttributes:value_attrs];
             [v drawInRect:NSMakeRect(NSMaxX(rr) - 14 * scale - sz.width,
-                                     dst.origin.y + (ry + 7) * scale,
+                                     dst.origin.y + (ry + 6) * scale,
                                      sz.width + 4, 26 * scale)
            withAttributes:value_attrs];
         }
     }
-    [@"↑↓ 选择 · ←→ 调整 · 鼠标点击 · Esc/Tab 关闭"
+    [[NSString stringWithUTF8String:foot_val[lang]]
         drawInRect:NSMakeRect(pr.origin.x + 22 * scale,
                               NSMaxY(pr) - 26 * scale,
                               340 * scale, 20 * scale)

@@ -1,0 +1,119 @@
+/* 壳菜单语言 + opengswin.cfg 解析 + Linux 菜单 CJK 子集字形覆盖。
+   子集须覆盖 zh/ja 全部菜单字符串（含 Linux 本地值字符串，
+   与 tools/make_menu_font.py 的 EXTRA 同步），缺字即失败，
+   防改字符串忘重跑生成工具导致菜单缺字。 */
+#include <stdio.h>
+#include <string.h>
+
+#include "ogs_shell_cfg.h"
+#include "../platform/linux/font_menu_cjk.h"
+
+static int failures;
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); \
+        failures++; \
+    } \
+} while (0)
+
+/* Linux 壳本地菜单值（zh/ja），与 make_menu_font.py EXTRA 同步 */
+static const char *const extra_strings[] = {
+    "（中文）", "（中国語）", "（日文）", "（日本語）",
+    "滚轮上", "ホイール上", "右键", "右クリック"
+};
+
+/* UTF-8 解一字，返回字节数；坏序列返回 1 且 cp=0xFFFD */
+static int utf8_decode(const char *s, unsigned *cp)
+{
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        *cp = ((c & 0x1F) << 6) | (s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80) {
+        *cp = ((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        return 3;
+    }
+    *cp = 0xFFFD;
+    return 1;
+}
+
+static void check_coverage(const char *s)
+{
+    while (*s) {
+        unsigned cp;
+        int n = utf8_decode(s, &cp);
+        if (cp > 127) {
+            const uint8_t (*bits)[3] = ogs_menu_glyph(cp);
+            int i, any = 0;
+            if (!bits) {
+                printf("FAIL 缺字形 U+%04X in \"%s\"\n", cp, s);
+                failures++;
+            } else {
+                for (i = 0; i < OGS_MENU_GLYPH_H; i++)
+                    any |= bits[i][0] | bits[i][1] | bits[i][2];
+                CHECK(any != 0);
+            }
+        }
+        s += n;
+    }
+}
+
+int main(void)
+{
+    char buf[32];
+    int lang, item;
+    size_t i;
+
+    /* 语言码往返 + 默认中文 + 越界钳制 */
+    for (lang = 0; lang < 3; lang++)
+        CHECK(ogs_menu_lang_from_code(ogs_menu_lang_code(lang)) == lang);
+    CHECK(ogs_menu_lang_from_code(NULL) == OGS_MENU_LANG_ZH);
+    CHECK(ogs_menu_lang_from_code("xx") == OGS_MENU_LANG_ZH);
+    CHECK(ogs_menu_lang_clamp(-1) == OGS_MENU_LANG_ZH);
+    CHECK(ogs_menu_lang_clamp(9) == OGS_MENU_LANG_ZH);
+    CHECK(strcmp(ogs_menu_str(0, OGS_MI_LANGUAGE), "菜单语言") == 0);
+    CHECK(strcmp(ogs_menu_str(1, OGS_MI_LANGUAGE),
+                 "メニュー言語") == 0);
+    CHECK(strcmp(ogs_menu_str(2, OGS_MI_QUIT), "Quit") == 0);
+    CHECK(ogs_menu_str(0, -1)[0] == '\0');
+    CHECK(ogs_menu_str(0, OGS_MI_COUNT)[0] == '\0');
+
+    /* cfg 解析：空格/CRLF/行首匹配/缺键 */
+    CHECK(ogs_cfg_get("encoding=1\nmenu_language=ja\n",
+                      "menu_language", buf, sizeof(buf)) &&
+          strcmp(buf, "ja") == 0);
+    CHECK(ogs_cfg_get("  menu_language = en \r\nscale=2\r\n",
+                      "menu_language", buf, sizeof(buf)) &&
+          strcmp(buf, "en") == 0);
+    CHECK(!ogs_cfg_get("menu_language_extra=ja\n", "menu_language",
+                       buf, sizeof(buf)));
+    CHECK(ogs_cfg_get_int("fullscreen=1\n", "fullscreen", 0) == 1);
+    CHECK(ogs_cfg_get_int("", "fullscreen", 7) == 7);
+    CHECK(ogs_cfg_get_int(NULL, "fullscreen", 7) == 7);
+
+    /* zh/ja 全部菜单字符串字形覆盖 */
+    for (lang = 0; lang < 2; lang++) {
+        for (item = 0; item < OGS_MI_COUNT; item++)
+            check_coverage(ogs_menu_str(lang, item));
+        check_coverage(ogs_menu_title[lang]);
+        check_coverage(ogs_menu_lang_name[lang]);
+        check_coverage(ogs_menu_on[lang]);
+        check_coverage(ogs_menu_off[lang]);
+        check_coverage(ogs_menu_fit[lang]);
+        check_coverage(ogs_menu_integer[lang]);
+        check_coverage(ogs_menu_footer[lang]);
+    }
+    for (i = 0; i < sizeof(extra_strings) / sizeof(extra_strings[0]); i++)
+        check_coverage(extra_strings[i]);
+    CHECK(ogs_menu_glyph(0x10FFFF) == NULL);
+
+    if (failures) {
+        printf("shell_cfg_test: %d failures\n", failures);
+        return 1;
+    }
+    printf("shell_cfg_test: ok (%d glyphs)\n", OGS_MENU_GLYPH_COUNT);
+    return 0;
+}

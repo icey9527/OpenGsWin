@@ -11,7 +11,7 @@
    文字：无 font.atlas 时核心不画字形（缺字不画），壳层在 GDI
    贴屏后用系统黑体（SimHei 优先）逐字叠加，与 iOS UILabel
    叠加同几何；有图集时核心已画，不双写。
-   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题，
+   设置：Tab 打开移植设置面板（默认中文，可切日文/英文；编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题/菜单语言，
    鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
    “设置”或 F3（TITLE_B），两者互不替代。 */
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +31,7 @@
 
 #include "ogs2_engine.h"
 #include "ogs_launcher.h"
+#include "ogs_shell_cfg.h"
 #include "../linux/font_ascii.h"
 
 #define MAX_PAKS 64
@@ -40,9 +41,9 @@
 #define PANEL_Y 20
 #define PANEL_W 380
 #define PANEL_TITLE_H 46
-#define PANEL_ROW_H 32
+#define PANEL_ROW_H 30 /* 16 项不溢出 600 高 */
 #define PANEL_FOOT_H 34
-#define MENU_ITEMS 15
+#define MENU_ITEMS 16 /* 14=菜单语言 15=退出 */
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
 typedef struct {
@@ -79,9 +80,10 @@ typedef struct {
     int launcher_active;
     char launcher_status[256];
     int fullscreen;
-    int saved_fullscreen;       /* opengswin.ini 持久化的全屏偏好 */
+    int saved_fullscreen;       /* opengswin.cfg 持久化的全屏偏好 */
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
+    int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
 } shell;
 
 /* waveOut 双缓冲（见文件后部）：launch 换引擎时暂停并持锁，
@@ -471,37 +473,60 @@ static void scan_flat(shell *sh, const char *root)
         ogs_launcher_add_legacy(sh->games, root, v, NULL);
 }
 
-/* 移植壳设置持久化：编码/缩放/全屏不在原版 System.sav 格式内
-   （原版 config 未定位这三项，硬塞会破坏 PC 互通），放存档目录
-   旁 opengswin.ini；音量/文字速度/阴影走 System.sav 原版字段。
+/* 移植壳设置持久化：编码/缩放/全屏/菜单语言不在原版
+   System.sav 格式内（原版 config 未定位这几项，硬塞会破坏
+   PC 互通），放存档目录旁 opengswin.cfg；兼容读旧
+   opengswin.ini（逐键兜底，cfg 优先），写一律 cfg。
+   音量/文字速度/阴影走 System.sav 原版字段。
    返回 bit0=有手动编码记录（优先于 chs 默认 CP936 与 ini 编码）。 */
+static void shell_settings_apply_text(shell *sh, const char *text,
+                                      int *have_encoding)
+{
+    char buf[32];
+    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    int v;
+    v = ogs_cfg_get_int(text, "encoding", -1);
+    if (v >= 0 && v <= 2) {
+        st->encoding = (ogs2_text_encoding)v;
+        *have_encoding = 1;
+        sh->encoding_manual = 1;
+    }
+    v = ogs_cfg_get_int(text, "scale", -1);
+    if (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)
+        st->scale = v;
+    v = ogs_cfg_get_int(text, "fullscreen", -1);
+    if (v >= 0) {
+        sh->saved_fullscreen = v != 0;
+        sh->saved_fullscreen_valid = 1;
+    }
+    if (ogs_cfg_get(text, "menu_language", buf, sizeof(buf)))
+        sh->menu_language = ogs_menu_lang_from_code(buf);
+}
+
 static int shell_settings_load(shell *sh)
 {
-    char path[PATH_MAX];
-    FILE *f;
-    char line[128];
+    static const char *const names[2] = { "opengswin.ini",
+                                          "opengswin.cfg" };
     int have_encoding = 0;
-    ogs2_settings *st = ogs2_engine_settings(sh->eng);
+    int i;
     sh->saved_fullscreen_valid = 0;
-    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
-    f = fopen(path, "r");
-    if (!f)
-        return 0;
-    while (fgets(line, sizeof(line), f)) {
-        int v;
-        if (sscanf(line, "encoding=%d", &v) == 1 && v >= 0 && v <= 2) {
-            st->encoding = (ogs2_text_encoding)v;
-            have_encoding = 1;
-            sh->encoding_manual = 1;
-        } else if (sscanf(line, "scale=%d", &v) == 1 &&
-                   (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)) {
-            st->scale = v;
-        } else if (sscanf(line, "fullscreen=%d", &v) == 1) {
-            sh->saved_fullscreen = v != 0;
-            sh->saved_fullscreen_valid = 1;
+    for (i = 0; i < 2; i++) { /* ini 先读，cfg 覆盖 */
+        char path[PATH_MAX];
+        size_t size = 0;
+        uint8_t *data;
+        snprintf(path, sizeof(path), "%s/%s", sh->save_dir, names[i]);
+        data = read_file(path, &size);
+        if (data) {
+            char *text = (char *)malloc(size + 1);
+            if (text) {
+                memcpy(text, data, size);
+                text[size] = '\0';
+                shell_settings_apply_text(sh, text, &have_encoding);
+                free(text);
+            }
+            free(data);
         }
     }
-    fclose(f);
     return have_encoding;
 }
 
@@ -513,15 +538,16 @@ static void shell_settings_save(shell *sh)
     if (!sh->started)
         return; /* 未启动时编码还是默认值，写盘会污染手动记录 */
     ensure_save_dir(sh);
-    snprintf(path, sizeof(path), "%s/opengswin.ini", sh->save_dir);
+    snprintf(path, sizeof(path), "%s/opengswin.cfg", sh->save_dir);
     f = fopen(path, "w");
     if (!f)
         return;
     st = ogs2_engine_settings(sh->eng);
     if (sh->encoding_manual)
         fprintf(f, "encoding=%d\n", (int)st->encoding);
-    fprintf(f, "scale=%d\nfullscreen=%d\n",
-            (int)st->scale, sh->fullscreen ? 1 : 0);
+    fprintf(f, "scale=%d\nfullscreen=%d\nmenu_language=%s\n",
+            (int)st->scale, sh->fullscreen ? 1 : 0,
+            ogs_menu_lang_code(sh->menu_language));
     fclose(f);
 }
 
@@ -566,7 +592,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     system_load(sh);
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(sh->eng)->encoding = entry->encoding;
-    /* 编码优先级：用户手动改过（opengswin.ini）> 有 chs.pak
+    /* 编码优先级：用户手动改过（opengswin.cfg）> 有 chs.pak
        自动 CP936（汉化包字节是 GBK，CP932 解会乱码）> ini 编码
        > 默认 CP932。截图真机即 chs 在场却 CP932 的情况。 */
     if (!shell_settings_load(sh) && sh->has_chs)
@@ -755,7 +781,7 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
 }
 
 /* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
-   编码/缩放/全屏持久化 opengswin.ini，速度/音量写
+   编码/缩放/全屏/菜单语言持久化 opengswin.cfg，速度/音量写
    System.sav 原版字段，改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
@@ -794,7 +820,11 @@ static int menu_adjust(shell *sh, int dir)
             sh->menu_open = 0;
         break;
     }
-    default:
+    case 14: /* 菜单语言左右切换，即时生效 */
+        sh->menu_language =
+            (ogs_menu_lang_clamp(sh->menu_language) + dir + 3) % 3;
+        break;
+    default: /* 15=退出 */
         if (dir != 0)
             return 1;
         break;
@@ -1423,20 +1453,43 @@ static int panel_row_at(int lx, int ly)
     return row < MENU_ITEMS ? row : -1;
 }
 
+/* UTF-8 菜单字符串转宽字符（语言表在 ogs_shell_cfg.h） */
+static void menu_utf8_to_wide(const char *utf8, WCHAR *out, int cap)
+{
+    if (cap <= 0)
+        return;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, cap) <= 0)
+        out[0] = L'\0';
+}
+
 static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
 {
     shell *sh = g_sh;
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
-    static const WCHAR *labels[MENU_ITEMS] = {
-        L"文字编码", L"文字速度", L"画面缩放", L"全屏",
-        L"主音量", L"自动阅读（A）", L"跳过（K）",
-        L"存档画面", L"读档画面", L"回想", L"隐藏窗口",
-        L"回标题", L"鉴赏", L"原版游戏设置", L"退出游戏"
+    int lang = ogs_menu_lang_clamp(sh->menu_language);
+    /* 本地值字符串（UTF-8），与 Linux 壳同文案 */
+    static const char *const enc_suffix[3][2] = {
+        { "（中文）", "（日文）" },
+        { "（中国語）", "（日本語）" },
+        { "", "" }
     };
-    WCHAR values[MENU_ITEMS][32];
+    static const char *const wheel_val[3] = {
+        "滚轮上", "ホイール上", "Wheel up"
+    };
+    static const char *const rclick_val[3] = {
+        "右键", "右クリック", "R-click"
+    };
+    static const char *const foot_val[3] = {
+        "↑↓ 选择 · ←→ 调整 · 鼠标点击 · Esc/Tab 关闭",
+        "↑↓ 選択 · ←→ 調整 · クリック · Esc/Tab 閉じる",
+        "Up/Down select · Left/Right change · Click · Esc/Tab close"
+    };
+    char values[MENU_ITEMS][64];
+    WCHAR wide[64];
     RECT pr;
     HBRUSH brush;
     HPEN pen;
+    SIZE sz;
     int i;
     pr.left = dst->left + (int)(PANEL_X * scale);
     pr.top = dst->top + (int)(PANEL_Y * scale);
@@ -1457,36 +1510,48 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, get_font(hdc, (int)(20 * scale + 0.5)));
     SetTextColor(hdc, RGB(232, 220, 190));
+    menu_utf8_to_wide(ogs_menu_title[lang], wide, 64);
     TextOutW(hdc, pr.left + (int)(22 * scale),
-             pr.top + (int)(12 * scale), L"系统菜单", 4);
+             pr.top + (int)(12 * scale), wide, (int)wcslen(wide));
+    GetTextExtentPoint32W(hdc, wide, (int)wcslen(wide), &sz);
     SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
     SetTextColor(hdc, RGB(150, 148, 140));
-    TextOutW(hdc, pr.left + (int)(76 * scale),
-             pr.top + (int)(18 * scale), L"Tab 关闭 · F3 原版设置", 16);
-    swprintf(values[0], 32, L"%ls",
-             st->encoding == OGS2_ENCODING_CP936 ? L"CP936（中文）" :
-             st->encoding == OGS2_ENCODING_UTF8 ? L"UTF-8" : L"CP932（日文）");
-    swprintf(values[1], 32, L"%d", st->text_speed_level);
-    swprintf(values[2], 32, L"%ls",
-             st->scale == OGS2_SCALE_FIT ? L"等比例填充" : L"整数倍");
-    swprintf(values[3], 32, L"%ls", sh->fullscreen ? L"开" : L"关");
-    swprintf(values[4], 32, L"%d", st->volume);
-    swprintf(values[5], 32, L"%ls",
-             ogs2_engine_auto_mode(sh->eng) ? L"开" : L"关");
-    swprintf(values[6], 32, L"%ls",
-             ogs2_engine_skip_mode(sh->eng) ? L"开" : L"关");
-    swprintf(values[7], 32, L"F1");
-    swprintf(values[8], 32, L"F2");
-    swprintf(values[9], 32, L"滚轮上");
-    swprintf(values[10], 32, L"右键");
-    swprintf(values[11], 32, L"T");
-    swprintf(values[12], 32, L"F7");
-    swprintf(values[13], 32, L"F3");
-    swprintf(values[14], 32, L"");
+    menu_utf8_to_wide(ogs_menu_footer[lang], wide, 64);
+    TextOutW(hdc, pr.left + (int)(22 * scale) + sz.cx +
+                      (int)(14 * scale),
+             pr.top + (int)(18 * scale), wide, (int)wcslen(wide));
+    snprintf(values[0], 64, "%s%s",
+             st->encoding == OGS2_ENCODING_CP936 ? "CP936" :
+             st->encoding == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932",
+             st->encoding == OGS2_ENCODING_CP936
+                 ? enc_suffix[lang][0]
+             : st->encoding == OGS2_ENCODING_UTF8
+                 ? "" : enc_suffix[lang][1]);
+    snprintf(values[1], 64, "%d", st->text_speed_level);
+    snprintf(values[2], 64, "%s",
+             st->scale == OGS2_SCALE_FIT ? ogs_menu_fit[lang]
+                                         : ogs_menu_integer[lang]);
+    snprintf(values[3], 64, "%s",
+             sh->fullscreen ? ogs_menu_on[lang] : ogs_menu_off[lang]);
+    snprintf(values[4], 64, "%d", st->volume);
+    snprintf(values[5], 64, "%s",
+             ogs2_engine_auto_mode(sh->eng) ? ogs_menu_on[lang]
+                                            : ogs_menu_off[lang]);
+    snprintf(values[6], 64, "%s",
+             ogs2_engine_skip_mode(sh->eng) ? ogs_menu_on[lang]
+                                            : ogs_menu_off[lang]);
+    snprintf(values[7], 64, "F1");
+    snprintf(values[8], 64, "F2");
+    snprintf(values[9], 64, "%s", wheel_val[lang]);
+    snprintf(values[10], 64, "%s", rclick_val[lang]);
+    snprintf(values[11], 64, "T");
+    snprintf(values[12], 64, "F7");
+    snprintf(values[13], 64, "F3");
+    snprintf(values[14], 64, "%s", ogs_menu_lang_name[lang]);
+    snprintf(values[15], 64, "");
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         RECT rr;
-        SIZE sz;
         rr.left = dst->left + (int)((PANEL_X + 10) * scale);
         rr.right = dst->left + (int)((PANEL_X + PANEL_W - 10) * scale);
         rr.top = dst->top + (int)(ry * scale);
@@ -1506,29 +1571,31 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
         SelectObject(hdc, get_font(hdc, (int)(18 * scale + 0.5)));
         SetTextColor(hdc, i == sh->menu_sel ? RGB(250, 244, 224)
                                             : RGB(216, 212, 202));
+        menu_utf8_to_wide(ogs_menu_str(lang, i), wide, 64);
         TextOutW(hdc, dst->left + (int)((PANEL_X + 24) * scale),
-                 dst->top + (int)((ry + 7) * scale), labels[i],
-                 (int)wcslen(labels[i]));
+                 dst->top + (int)((ry + 6) * scale), wide,
+                 (int)wcslen(wide));
         if (values[i][0]) {
-            /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
-            WCHAR vbuf[40];
-            if (i < 7)
-                swprintf(vbuf, 40, L"◀ %ls ▶", values[i]);
+            /* 值右对齐，可调项左右各留 ◀ ▶ 提示 */
+            WCHAR vbuf[80];
+            menu_utf8_to_wide(values[i], wide, 64);
+            if (i < 7 || i == 14)
+                swprintf(vbuf, 80, L"◀ %ls ▶", wide);
             else
-                swprintf(vbuf, 40, L"%ls", values[i]);
+                swprintf(vbuf, 80, L"%ls", wide);
             GetTextExtentPoint32W(hdc, vbuf, (int)wcslen(vbuf), &sz);
             SetTextColor(hdc, i == sh->menu_sel ? RGB(240, 222, 170)
                                                 : RGB(190, 186, 174));
             TextOutW(hdc, rr.right - (int)(14 * scale) - sz.cx,
-                     dst->top + (int)((ry + 7) * scale), vbuf,
+                     dst->top + (int)((ry + 6) * scale), vbuf,
                      (int)wcslen(vbuf));
         }
     }
     SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
     SetTextColor(hdc, RGB(150, 148, 140));
+    menu_utf8_to_wide(foot_val[lang], wide, 64);
     TextOutW(hdc, pr.left + (int)(22 * scale),
-             pr.bottom - (int)(26 * scale),
-             L"↑↓ 选择 · ←→ 调整 · 鼠标点击 · Esc/Tab 关闭", 33);
+             pr.bottom - (int)(26 * scale), wide, (int)wcslen(wide));
 }
 
 /* 双缓冲贴屏（治闪屏）：整帧先在内存 DC 合成（黑边+帧缓冲
