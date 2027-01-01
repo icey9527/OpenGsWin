@@ -101,3 +101,75 @@ PS2 落点提醒：32MB 内存、EE+GS、pak 放硬盘/U盘、字体预生成图
 5. PS2：ps2dev 容器 CI、SDL 后端或 gsKit 二选一先验证、32MB 预算。
 6. 许可证：GPL 工程只学方法；MIT/ISC/Apache/MPL 也先确认再借，
    并保留署名；NOASSERTION 按不可复制处理。
+
+## 十、更多 VN / 对话引擎（2027-01-01 扩充核查）
+
+| 工程 | 许可证 | 学什么 |
+|---|---|---|
+| [eglaysher/rlvm](https://github.com/eglaysher/rlvm) | GPL-3.0 | RealLive 克隆。对应：多代 VisualArt's 引擎行为对照、脚本 VM 与演出分离。 |
+| [ogapee/onscripter](https://github.com/ogapee/onscripter) | GPL-2.0 | ONScripter 本家。对应：右键菜单/backlog/快进等原版交互的源头形态。 |
+| [chronotrig/ponscripter-fork-wh](https://github.com/chronotrig/ponscripter-fork-wh) | GPL-2.0 | Ponscripter 分支。对应：西文排版与字宽处理、菜单本地化。 |
+| [krkrz/krkrz](https://github.com/krkrz/krkrz) | NOASSERTION | 吉里吉里Z 本家。对应：TJS 脚本与插件边界；许可证未识别，只看行为。 |
+| [ShikemokuMK/tyranoscript](https://github.com/ShikemokuMK/tyranoscript) | NOASSERTION | 浏览器/iOS/Android VN 引擎。对应：移动端菜单按钮与存读档 UI 形态。 |
+| [Monogatari/Monogatari](https://github.com/Monogatari/Monogatari) | MIT | Web VN 引擎。对应：触屏菜单、回滚、设置屏的现代 Web 做法。 |
+| [YarnSpinnerTool/YarnSpinner](https://github.com/YarnSpinnerTool/YarnSpinner) | MIT | 对话脚本编译器+运行时。对应：脚本与演出解耦、选项/变量模型。 |
+| [inkle/ink](https://github.com/inkle/ink) | MIT | 交互叙事脚本语言。对应：存档状态序列化、回滚快照思路。 |
+
+## 十一、低配重实现方法论（非 VN，学体量与掌机移植）
+
+| 工程 | 许可证 | 学什么 |
+|---|---|---|
+| [diasurgical/DevilutionX](https://github.com/diasurgical/DevilutionX) | NOASSERTION | Diablo 重实现，移植到大量低配/掌机平台。对应：同一核心多壳、资源外置、触屏/手柄双输入。 |
+| [alexbatalov/fallout2-ce](https://github.com/alexbatalov/fallout2-ce) | NOASSERTION | Fallout 2 社区版 SDL 移植。对应：老游戏原资源+新壳、缩放与字体处理。 |
+| [OpenXcom/OpenXcom](https://github.com/OpenXcom/OpenXcom) | GPL-3.0 | X-COM 克隆。对应：原数据文件识别、模组覆盖层（类 chs.pak 覆盖）。 |
+| [OpenRCT2/OpenRCT2](https://github.com/OpenRCT2/OpenRCT2) | GPL-3.0 | RCT2 重实现。对应：逐函数逆向+回归测试的长期维护方式。 |
+| [XProger/OpenLara](https://github.com/XProger/OpenLara) | BSD-2-Clause | 古墓丽影引擎，含大量老主机移植。对应：极低配平台的渲染降级与内存预算。 |
+| [ioquake/ioq3](https://github.com/ioquake/ioq3) | GPL-2.0 | Quake III 社区版。对应：平台层抽象的经典分层。 |
+| [libretro/RetroArch](https://github.com/libretro/RetroArch) | GPL-3.0 | 多平台前端，含 PSV/PS2。对应：手柄菜单导航、存档/设置统一 UX；体积大只学 UX。 |
+
+## 十二、顶边菜单 / 下拉调出（原版 PC 顶边悬停的移动端等价物）
+
+- 原版 GsWin：鼠标移到屏幕上边缘弹出菜单栏（用户实测）。桌面端保留
+  顶边悬停；手机/PSV 改从顶边下拉调出；掌机/PS2 用按键（Start/Select）。
+- Ren'Py quick menu：常驻小按钮条（回滚/跳过/自动/存读/设置），移动端
+  不依赖悬停。对应：下拉菜单里放什么、误触防护。
+- Monogatari/TyranoScript：移动端用固定菜单按钮展开全屏菜单。
+  对应：下拉展开动画与点空白收起。
+- ONScripter：右键出菜单，触屏版改长按/菜单键。对应：无右键平台的
+  等价手势选择要写进说明、给备选。
+- 落点：下拉手势只在顶边起始区触发、与 backlog 上滑不冲突；
+  菜单内容与原版顶栏一致，不自创功能。
+
+## 十三、字体 TTF / 字库
+
+| 工程 | 许可证 | 学什么 |
+|---|---|---|
+| [libsdl-org/SDL_ttf](https://github.com/libsdl-org/SDL_ttf) | Zlib | SDL 的 TTF 渲染（FreeType 后端）。对应：PSV 内置思源黑体原生分辨率叠字就是这条路。 |
+| [freetype/freetype](https://github.com/freetype/freetype) | NOASSERTION（实际 FTL/GPL 双授权，GitHub 未识别） | 字形光栅化本体。对应：按目标像素渲染、字形缓存、hinting 取舍。 |
+| [nothings/stb](https://github.com/nothings/stb) | NOASSERTION（stb_truetype 为 MIT/公有领域双授权） | 单头文件 TTF 解析+光栅化。对应：PS2 等无 FreeType 环境的极简方案评估。 |
+| [Chlumsky/msdf-atlas-gen](https://github.com/Chlumsky/msdf-atlas-gen) | MIT | MSDF 图集生成。对应：图集方案要缩放不糊时的升级路线。 |
+| [harfbuzz/harfbuzz](https://github.com/harfbuzz/harfbuzz) | NOASSERTION（实际 MIT 式） | 文本塑形。对应：复杂脚本才需要；中日文全角排版可不用，避免体积。 |
+| [notofonts/noto-cjk](https://github.com/notofonts/noto-cjk) | NONE（字体本身 OFL-1.1） | Noto CJK 全量字库。对应：PSV 内置 font.ttc 来源与 OFL 署名。 |
+| [adobe-fonts/source-han-sans](https://github.com/adobe-fonts/source-han-sans) | NOASSERTION（字体本身 OFL-1.1） | 思源黑体。对应：同上，SC 字形优先。 |
+| [lxgw/LxgwWenKai](https://github.com/lxgw/LxgwWenKai) | OFL-1.1 | 霞鹜文楷。对应：可选字体风格参考，非默认黑体。 |
+| [fonttools/fonttools](https://github.com/fonttools/fonttools) | MIT | 字体子集化/格式转换。对应：PS2 图集预生成、码表生成流水线。 |
+
+原则：全量 TTF + 按需光栅化优先于子集图集；图集只在无 TTF 渲染的
+平台（PS2）用，且生成分辨率要高于显示分辨率。微软雅黑/系统黑体无
+再分发授权，不内置；思源/Noto OFL 可随包附许可证分发。
+
+## 十四、PSV / PS2 补充
+
+| 工程 | 许可证 | 学什么 |
+|---|---|---|
+| [xerpi/libvita2d](https://github.com/xerpi/libvita2d) | MIT | PSV GPU 2D 库，含 PGF/TTF 字体。对应：SDL 之外的贴帧/叠字备选。 |
+| [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | LGPL-3.0 | PSV OpenGL 包装。对应：GPU 贴帧与缩放质量。 |
+| [TheOfficialFloW/VitaShell](https://github.com/TheOfficialFloW/VitaShell) | GPL-3.0 | PSV 文件管理器。对应：ux0 目录约定、系统字体 PGF 用法。 |
+| [Rinnegatamante/vitaQuake](https://github.com/Rinnegatamante/vitaQuake) | GPL-3.0 | Quake PSV 移植。对应：老引擎在 PSV 的输入/性能取舍。 |
+| [vitasdk/samples](https://github.com/vitasdk/samples) | NONE | VitaSDK 官方示例。对应：触屏/按键/音频最小示例核对。 |
+| [ps2dev/gsKit](https://github.com/ps2dev/gsKit) | NOASSERTION | PS2 GS 绘图库。对应：不用 SDL 时的贴帧/纹理格式。 |
+| [ps2dev/ps2sdk](https://github.com/ps2dev/ps2sdk) | NOASSERTION | PS2 SDK 本体。对应：IOP 驱动、mass 存储、audsrv。 |
+| [ps2homebrew/Open-PS2-Loader](https://github.com/ps2homebrew/Open-PS2-Loader) | AFL-3.0 | PS2 游戏/应用加载器。对应：ELF 启动与设备驱动加载顺序。 |
+| [ps2homebrew/wLaunchELF](https://github.com/ps2homebrew/wLaunchELF) | NOASSERTION | ELF 加载器/文件浏览器。对应：用户侧启动方式与路径约定。 |
+| [ps2max32/neutrino](https://github.com/ps2max32/neutrino) | AFL-3.0 | PS2 设备模拟加载器。对应：mass/硬盘后端差异。 |
+| [ps2dev/ps2-packer](https://github.com/ps2dev/ps2-packer) | GPL-2.0 | ELF 打包压缩。对应：PS2 包体积。 |
