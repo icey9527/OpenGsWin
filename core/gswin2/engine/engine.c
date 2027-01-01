@@ -7577,13 +7577,20 @@ s->img.width, s->img.height, 0);
    半透明/加色 sprite 的合成结果，再画即重复叠加 */
 for (i = 0; i < 8; i++) {
 sprite *s = &eng->sprites[i];
-if (lower && !preserve && eng->effect_hold != 7 && s->has && s->visible && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
+if (lower && !preserve && eng->effect_hold != 7 && s->has && (s->visible || (i == 0 && (eng->flicker_mode & 1) && !(eng->flicker_mode & 2))) && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 const ogs2_image *simg = s->has_disp ? &s->disp : &s->img;
 int sdx = s->has_disp ? s->disp_dst_x : s->dst_x;
 int sdy = s->has_disp ? s->disp_dst_y : s->dst_y;
 int ssx = s->has_disp ? s->disp_src_x : s->src_x;
 int ssy = s->has_disp ? s->disp_src_y : s->src_y;
-if (i == 7 && eng->flicker_mode != 0) {
+if (i == 0 && (eng->flicker_mode & 1) && !(eng->flicker_mode & 2)) {
+/* 后台闪烁（FUN_00402fd0 p2&1）：先 mode0 不透明重贴 slot0
+   surface（OP 蛋本体 OP_01），再 slot7 加色光晕；只画 slot7
+   低 alpha 会只剩暗圈（B站原版 OP 对照 BV1kR2hzfE7p）。 */
+ogs2_fb_blit_rect_global_alpha(&eng->fb, simg, s->dst_x, s->dst_y,
+0, 0, s->img.width, s->img.height, 255);
+}
+else if (i == 7 && eng->flicker_mode != 0) {
 /* ANIM type1 闪烁：slot7 仅全局加算（原版 mode2，忽略像素
    alpha），dst=slot0 dst 矩形、src=(0,0,slot0面宽,面高)
    （FUN_00402fd0 local_38/param+0x1a8）；SPRITE(0) 更新

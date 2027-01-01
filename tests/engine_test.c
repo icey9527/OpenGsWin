@@ -3185,7 +3185,8 @@ static void test_effect_gpt(void)
         CHECK(((px_at(fb, 400, 100) >> 5) & 63) >= 58);
         ogs2_engine_free(e);
     }
-    {   /* H6: 闪烁加色在 slot0 dst (400,200), 不在 BG 原点 */
+    {   /* H6: 后台闪烁先不透明重贴 slot0 白@(400,200) 再 slot7
+           加色 (FUN_00402fd0 p2&1, OP 蛋本体), 不在 BG 原点 */
         ogs2_engine *e = ogs2_engine_new();
         const ogs2_fb *fb;
         int g;
@@ -3194,7 +3195,7 @@ static void test_effect_gpt(void)
         for (k = 0; k < 10; k++) ogs2_engine_update(e, 20);
         fb = ogs2_engine_frame(e);
         g = (px_at(fb, 450, 250) >> 5) & 63;
-        CHECK(g >= 1 && g <= 7);
+        CHECK(g >= 58);
         CHECK(px_at(fb, 50, 50) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_free(e);
     }
