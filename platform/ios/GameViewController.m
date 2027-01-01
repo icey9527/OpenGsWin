@@ -26,9 +26,9 @@
    GsWin5：真接 core/gswin5 后端（99 opcode 事件接线）——资源根
    本层 DataPack5 全收，含入口脚本（ini entry，缺省 SysEntry，
    原版 FUN_00419082）最高优先者作脚本包、其余作资源包，
-   update/tap/cancel/wheel/hover/音频/帧缓冲全走后端；存档为
-   进程内快照（脚本 SAVE_SLOT + 折叠快存/快读），原版
-   data%03d.sav 段互转未实现，不落盘、不冒充。_engine 在
+   update/tap/cancel/wheel/hover/音频/帧缓冲全走后端；存档
+   序列化为原版容器 SAVE/data%03d.sav 落盘（带标记档完整
+   恢复，原版 PC 档部分恢复，见 docs/gswin5.md）。_engine 在
    GsWin5 时只作壳层设置（缩放/编码/音量）载体，不推进。 */
 
 #define OGS2_IOS_AUDIO_BUFFERS 3
@@ -136,6 +136,10 @@
 - (void)rescanGames;
 - (int)launchGsWin5:(const ogs_launcher_entry *)entry;
 - (void)teardownBackend5;
+- (NSString *)gswin5SaveDir;
+- (void)gswin5WriteSysFiles;
+- (void)gswin5LoadSysFiles;
+- (int)gswin5SaveSlot:(int)slot isLoad:(int)isLoad;
 - (void)renderAudio:(int16_t *)out frames:(size_t)frames;
 - (void)hideMenuPanel;
 - (void)clearCtrl;
@@ -800,14 +804,114 @@ static int ios_launch_gswin5(void *user, const ogs_launcher_entry *entry)
     return [(GameViewController *)user launchGsWin5:entry];
 }
 
-/* GsWin5 存读回调：后端进程内快照已完成，这里只记诊断。
-   原版 data%03d.sav 段与 VM 状态互转未实现，不写假档。 */
+/* GsWin5 存读回调：后端快照序列化为原版容器
+   SAVE/data%03d.sav 落盘/读回（段布局见 docs/gswin5.md，
+   原版 PC 档可部分恢复，带标记档完整恢复）。 */
 static int gswin5_save_cb(void *user, int slot, int is_load)
 {
-    [(GameViewController *)user diagLog:[NSString stringWithFormat:
-        @"GsWin5 %s槽 %d（进程内快照，未落盘；原版段互转未实现）",
-        is_load ? "读" : "存", slot]];
-    return 1;
+    return [(GameViewController *)user gswin5SaveSlot:slot
+                                               isLoad:is_load];
+}
+
+/* GsWin5 存档目录：与 MSRF 同规则（多游戏 saves/<dir>/SAVE，
+   平铺 Documents/SAVE），与原版 PC 的 SAVE 文件夹对应。 */
+- (NSString *)gswin5SaveDir
+{
+    NSString *dir = _saveSubdir
+        ? [[self saveDirPath] stringByAppendingPathComponent:@"SAVE"]
+        : [_docsDir stringByAppendingPathComponent:@"SAVE"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+    return dir;
+}
+
+- (void)gswin5WriteSysFiles
+{
+    static NSString *const names[3] = {
+        @"SysFlag.dat", @"SysEnv.dat", @"SysMsgFlag.dat"
+    };
+    int i;
+    if (!_gswin5Active || !_backend5 || !_docsDir)
+        return;
+    for (i = 0; i < 3; i++) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        ogs2_err err = i == 0
+            ? ogs5_backend_sysflag_bytes(_backend5->impl, &buf, &len)
+            : i == 1 ? ogs5_backend_sysenv_bytes(_backend5->impl,
+                                                 &buf, &len)
+                     : ogs5_backend_msgflag_bytes(_backend5->impl,
+                                                  &buf, &len);
+        if (err != OGS2_OK || !buf)
+            continue;
+        [[NSData dataWithBytes:buf length:len]
+            writeToFile:[[self gswin5SaveDir]
+                stringByAppendingPathComponent:names[i]]
+             atomically:YES];
+        free(buf);
+    }
+}
+
+- (void)gswin5LoadSysFiles
+{
+    static NSString *const names[3] = {
+        @"SysFlag.dat", @"SysEnv.dat", @"SysMsgFlag.dat"
+    };
+    int i;
+    if (!_backend5 || !_docsDir)
+        return;
+    for (i = 0; i < 3; i++) {
+        NSData *d = [NSData dataWithContentsOfFile:
+            [[self gswin5SaveDir]
+                stringByAppendingPathComponent:names[i]]];
+        if (!d)
+            continue;
+        if (i == 0)
+            ogs5_backend_sysflag_load(_backend5->impl, [d bytes],
+                                      [d length]);
+        else if (i == 1)
+            ogs5_backend_sysenv_load(_backend5->impl, [d bytes],
+                                     [d length]);
+        else
+            ogs5_backend_msgflag_load(_backend5->impl, [d bytes],
+                                      [d length]);
+    }
+}
+
+- (int)gswin5SaveSlot:(int)slot isLoad:(int)isLoad
+{
+    NSString *path;
+    if (!_backend5 || !_docsDir || slot < 0 || slot >= 128)
+        return 0;
+    path = [[self gswin5SaveDir] stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"data%03d.sav", slot]];
+    if (!isLoad) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        BOOL ok;
+        if (ogs5_backend_save_bytes(_backend5->impl, slot,
+                                    &buf, &len) != OGS2_OK)
+            return 0;
+        ok = [[NSData dataWithBytes:buf length:len]
+                 writeToFile:path atomically:YES];
+        free(buf);
+        [self gswin5WriteSysFiles];
+        [self diagLog:[NSString stringWithFormat:
+            @"GsWin5 存槽 %d %@ %@", slot, ok ? @"OK" : @"失败", path]];
+        return ok;
+    }
+    {
+        NSData *d = [NSData dataWithContentsOfFile:path];
+        ogs2_err err;
+        if (!d)
+            return 0;
+        err = ogs5_backend_load_bytes(_backend5->impl, slot,
+                                      [d bytes], [d length]);
+        [self diagLog:[NSString stringWithFormat:
+            @"GsWin5 读槽 %d %@ %@", slot,
+            err == OGS2_OK ? @"OK" : @"失败", path]];
+        return err == OGS2_OK;
+    }
 }
 
 - (void)clearCtrl
@@ -867,6 +971,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         ? entry->entry_script : "SysEntry";
     if (_started && !_gswin5Active)
         [self saveSystem]; /* 上一 GsWin2 游戏先落盘再拆 */
+    if (_started && _gswin5Active)
+        [self gswin5WriteSysFiles];
     [self stopAudio];
     [self teardownBackend5];
     ogs2_engine_free(_engine);
@@ -1009,6 +1115,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     ogs5_backend_set_volume(_backend5->impl,
         ogs2_engine_settings(_engine)->volume);
     ogs5_backend_set_save_cb(_backend5->impl, gswin5_save_cb, self);
+    [self gswin5LoadSysFiles];
     _lastGen = 0;
     _launcherActive = NO;
     [_launcherView setHidden:YES];
@@ -1016,7 +1123,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [self hideMenuPanel];
     [_launcherReason release];
     _launcherReason = nil;
-    [self diagLog:@"GsWin5 启动成功（存档为进程内快照，未落盘）"];
+    [self diagLog:@"GsWin5 启动成功（存档 SAVE/data%03d.sav 落盘）"];
     [self startAudio];
     return 1;
 }
@@ -1028,6 +1135,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     NSMutableArray *roots = [NSMutableArray array];
     if (_started && !_gswin5Active)
         [self saveSystem]; /* 上一游戏先落盘再拆 */
+    if (_started && _gswin5Active)
+        [self gswin5WriteSysFiles];
     [self stopAudio]; /* 引擎指针换新前先销毁队列，回调不悬空 */
     [self teardownBackend5];
     ogs2_engine_free(_engine);
@@ -1223,6 +1332,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         return; /* _games 未扫，buildLauncherUI 无数据可建 */
     if (_started && !_gswin5Active)
         [self saveSystem];
+    if (_started && _gswin5Active)
+        [self gswin5WriteSysFiles];
     [self stopAudio];
     [self hideMenuPanel];
     _started = NO;
@@ -1705,9 +1816,13 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)saveSystem
 {
     size_t size = 0;
-    if (!_engine || !_docsDir || !_started || _gswin5Active)
-        return; /* 启动失败不写默认档；GsWin5 无 System.sav 概念，
-                   不把 GsWin2 格式写进外传存档目录 */
+    if (!_engine || !_docsDir || !_started)
+        return; /* 启动失败不写默认档 */
+    if (_gswin5Active) {
+        [self gswin5WriteSysFiles]; /* SysFlag/SysEnv/SysMsgFlag */
+        [self saveShellCfg];
+        return;
+    }
     ogs2_engine_msrf_flush(_engine); /* 已读分表同步落盘 */
     if (ogs2_engine_system_save(_engine, NULL, 0, &size) != OGS2_OK)
         return;
@@ -2770,8 +2885,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         [self hideMenuPanel];
         if (_gswin5Active && (cmd == 13 || cmd == 14))
             [self flashMessage:cmd == 13
-                ? @"已快存（仅本次运行，未落盘）"
-                : @"已快读（进程内快照）"];
+                ? @"已快存（SAVE/data127.sav）"
+                : @"已快读"];
     } else {
         [self commandFailed:[self commandName:cmd]];
     }
@@ -2889,8 +3004,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     NSData *data;
     NSString *dir, *path;
     if (_gswin5Active) {
-        [self flashMessage:@"GsWin5 存档为进程内快照：用游戏内"
-                           @"存档画面或折叠菜单快存（未落盘）"];
+        if ([self gswin5SaveSlot:slot isLoad:0]) {
+            [self flashMessage:[NSString stringWithFormat:
+                                    @"已存档到槽位 %d", slot + 1]];
+            [self hideMenuPanel];
+        } else
+            [self flashMessage:[NSString stringWithFormat:
+                                    @"存档失败（槽位 %d）", slot + 1]];
+        [self refreshMenuTitles];
         return;
     }
     if (ogs2_engine_save(_engine, NULL, 0, &need) != OGS2_OK || need == 0) {
@@ -2930,8 +3051,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     int slot = (int)[btn tag];
     NSData *data;
     if (_gswin5Active) {
-        [self flashMessage:@"GsWin5 读档为进程内快照：用游戏内"
-                           @"读档画面或折叠菜单快读（未落盘）"];
+        if ([self gswin5SaveSlot:slot isLoad:1]) {
+            [self flashMessage:[NSString stringWithFormat:
+                                    @"已读取槽位 %d", slot + 1]];
+            [self hideMenuPanel];
+        } else
+            [self flashMessage:[NSString stringWithFormat:
+                                    @"槽位 %d 为空或读档失败", slot + 1]];
+        [self refreshMenuTitles];
         return;
     }
     data = [self saveDataForSlot:slot];
