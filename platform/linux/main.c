@@ -686,12 +686,12 @@ static const char *enc_name(ogs2_text_encoding enc)
            : enc == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932";
 }
 
-#define MENU_ITEMS 7
+#define MENU_ITEMS 8
 static void draw_menu(shell *sh, uint16_t *fb)
 {
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
     char line[96];
-    int i, x = 240, y = 150, w = 320, h = 308;
+    int i, x = 240, y = 140, w = 320, h = 342;
     fill_rect(fb, x, y, w, h, ogs2_rgb565(16, 16, 48));
     fill_rect(fb, x, y, w, 2, ogs2_rgb565(255, 255, 255));
     fill_rect(fb, x, y + h - 2, w, 2, ogs2_rgb565(255, 255, 255));
@@ -710,6 +710,7 @@ static void draw_menu(shell *sh, uint16_t *fb)
                          ogs2_engine_auto_mode(sh->eng) ? "On" : "Off"); break;
         case 5: snprintf(line, sizeof(line), "Skip (K): %s",
                          ogs2_engine_skip_mode(sh->eng) ? "On" : "Off"); break;
+        case 6: snprintf(line, sizeof(line), "Gallery (F7/X)"); break;
         default: snprintf(line, sizeof(line), "Quit"); break;
         }
         if (i == sh->menu_sel)
@@ -745,6 +746,10 @@ static int menu_adjust(shell *sh, int dir)
         break;
     case 4: ogs2_engine_toggle_auto(sh->eng); break;
     case 5: ogs2_engine_toggle_skip(sh->eng); break;
+    case 6: /* 鉴赏 SYSG400：掌机无 F7，菜单/X 键进入 */
+        sh->menu_open = 0;
+        ogs2_engine_command(sh->eng, 10);
+        break;
     default:
         if (dir != 0)
             return 1;
@@ -1294,6 +1299,24 @@ int main(int argc, char **argv)
                     break;
                 case SDL_CONTROLLER_BUTTON_START:
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
+                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 10);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_Y: /* 回想 backlog */
+                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 5);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* 滚轮上 */
+                    if (!sh.menu_open)
+                        ogs2_engine_wheel(sh.eng, -1, 400, 300);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* 滚轮下 */
+                    if (!sh.menu_open)
+                        ogs2_engine_wheel(sh.eng, 1, 400, 300);
+                    sh.force_draw = 1;
                     break;
                 default: break;
                 }

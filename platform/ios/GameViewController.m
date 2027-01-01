@@ -2307,7 +2307,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 240, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 712)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 754)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithWhite:0.1 alpha:0.9]];
         { /* 折叠菜单顶部显示 build hash，真机核对装的是哪一版 */
@@ -2366,15 +2366,16 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
                 @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
                 @"快进(K)", @"回标题(T)", @"快存(S)", @"快读(L)",
-                @"上一选择肢", @"退出游戏", nil];
-            SEL acts[12] = { @selector(cmdSave), @selector(cmdLoad),
+                @"上一选择肢", @"鉴赏(F7)", @"退出游戏", nil];
+            SEL acts[13] = { @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
                 @selector(cmdHide), @selector(cmdAuto),
                 @selector(cmdSkip), @selector(cmdTitle),
                 @selector(cmdQuickSave), @selector(cmdQuickLoad),
-                @selector(cmdPrevChoice), @selector(cmdExit) };
+                @selector(cmdPrevChoice), @selector(cmdGallery),
+                @selector(cmdExit) };
             int ci;
-            for (ci = 0; ci < 12; ci++) {
+            for (ci = 0; ci < 13; ci++) {
                 UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
@@ -2386,7 +2387,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             }
             UIButton *hold = [UIButton buttonWithType:UIButtonTypeRoundedRect];
             [hold setTitle:@"按住快进(Ctrl)" forState:UIControlStateNormal];
-            [hold setFrame:CGRectMake(10, 582, 220, 36)];
+            [hold setFrame:CGRectMake(10, 624, 220, 36)];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
             [hold addTarget:self action:@selector(ctrlUp)
@@ -2395,10 +2396,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"返回游戏列表" y:624
+        btn = [self menuButton:@"返回游戏列表" y:666
                         action:@selector(returnToLauncher)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"" y:666 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"" y:708 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
@@ -2420,6 +2421,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     case 5:  return @"回想";
     case 6:  return @"隐藏窗口";
     case 7:  return @"重播logo";
+    case 10: return @"鉴赏";
     case 11: return @"退出游戏";
     case 12: return @"上一选择肢";
     case 13: return @"快存";
@@ -2508,6 +2510,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)cmdQuickSave { [self runCommand:13]; }
 - (void)cmdQuickLoad { [self runCommand:14]; }
 - (void)cmdPrevChoice { [self runCommand:12]; }
+- (void)cmdGallery { [self runCommand:10]; } /* SYSG400 鉴赏，触屏此前无入口 */
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
 {
