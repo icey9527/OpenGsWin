@@ -2,13 +2,14 @@ cmake_minimum_required(VERSION 3.10)
 
 # OpenGsWin PSV（PS Vita）版：VitaSDK + SDL2，复用 Linux/PortMaster 壳
 # （platform/linux/main.c，__vita__ 分支）。构建：
-#   vdpm install sdl2
+#   vdpm install sdl2 sdl2_ttf freetype
 #   cmake -B build/psv -S platform/psv \
 #     -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
 #   cmake --build build/psv   # 产出 OpenGsWin.vpk
-# font.atlas（CP936 子集图集）由 CI 用 make_font_atlas.py 生成后
-# 放在本目录旁的 build/psv/font.atlas 打进 vpk；本地构建缺它也能
-# 出包（正文需游戏目录自备 font.atlas）。
+# font.ttc（全量思源黑体 Noto Sans CJK，OFL）+ OFL.txt 由 CI
+# 放进 build/psv/ 打进 vpk，SDL2_ttf 原生分辨率叠字；
+# font.atlas（CP936 子集）为 TTF 打开失败时的回退。本地构建
+# 缺字体也能出包（正文需游戏目录自备 font.atlas）。
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   if(DEFINED ENV{VITASDK})
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake"
@@ -57,6 +58,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
   $ENV{VITASDK}/arm-vita-eabi/include/SDL2)
 target_compile_options(${PROJECT_NAME} PRIVATE -O2 -std=c99 -Wall -Wextra)
 target_link_libraries(${PROJECT_NAME}
+  SDL2_ttf
+  freetype
   SDL2
   SceDisplay_stub
   SceGxm_stub
@@ -81,6 +84,15 @@ set(VPK_FILES
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png
        sce_sys/livearea/contents/startup.png)
+if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/font.ttc)
+  list(APPEND VPK_FILES FILE ${CMAKE_CURRENT_BINARY_DIR}/font.ttc font.ttc)
+  if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/OFL.txt)
+    list(APPEND VPK_FILES FILE ${CMAKE_CURRENT_BINARY_DIR}/OFL.txt OFL.txt)
+  endif()
+else()
+  message(WARNING "缺 font.ttc：vpk 无内置全量黑体，"
+                  "正文回退 font.atlas 子集图集")
+endif()
 if(EXISTS ${CMAKE_CURRENT_BINARY_DIR}/font.atlas)
   list(APPEND VPK_FILES FILE ${CMAKE_CURRENT_BINARY_DIR}/font.atlas font.atlas)
 else()

@@ -10,8 +10,9 @@
    存档 ux0:data/OpenGsWin/saves/；无 mmap，pak 走核心文件
    后端按条目读（GRP.pak 约 300MB 不整包进内存）；按键 ×确认
    ○取消 □鉴赏 △回想 Start/Select 系统菜单 L/R 滚轮，触屏
-   同移动端映射；正文图集优先游戏目录 font.atlas，否则 vpk
-   内置 app0:font.atlas（CP936 子集，CI 生成）。
+   同移动端映射；正文 vpk 内置全量思源黑体 app0:font.ttc（OFL），
+   SDL2_ttf/FreeType 原生分辨率叠字；TTF 打开失败回退
+   app0:font.atlas（CP936 子集，CI 生成）。
    输入：手柄/键盘为主（A 确认、B 取消、方向键选择、Start 菜单），
    鼠标/触摸点按保留。资源根（低->高优先）：
    ~/.local/share/opengswin/game/、exe 同目录 game/、exe 同目录与
@@ -153,6 +154,9 @@ typedef struct {
 } shell;
 
 static void shell_settings_save(shell *sh);
+#ifdef __vita__
+static int vita_font_open(int px); /* 定义见贴帧前 TTF 叠字段 */
+#endif
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
 static void audio_cb(void *user, Uint8 *stream, int len)
@@ -882,8 +886,14 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
             free(adata);
     }
 #endif
+#ifdef __vita__
+    /* TTF 叠字可用时不设图集防双写；打开失败回退子集图集 */
+    if (!vita_font_open(22) && sh->atlas.data)
+        ogs2_engine_set_atlas(sh->eng, &sh->atlas);
+#else
     if (sh->atlas.data)
         ogs2_engine_set_atlas(sh->eng, &sh->atlas);
+#endif
     system_load(sh);
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(sh->eng)->encoding = entry->encoding;
@@ -1444,6 +1454,372 @@ static void draw_launcher(shell *sh)
                   ogs2_rgb565(150, 150, 170), 1);
 }
 
+#ifdef __vita__
+/* PSV 原生分辨率 TTF 叠字：vpk 内置全量思源黑体（Noto Sans CJK
+   SC，OFL，随包附 OFL.txt），FreeType（SDL2_ttf）按贴屏后像素
+   渲染 MSG/名字/#B/说明文/选择肢/backlog，避开 24px 子集图集
+   画进 800x600 再缩放的糊字。TTF 打开成功时不给核心设图集
+   （防双写）；失败回退旧 app0:font.atlas 子集图集路径。
+   布局镜像核心 draw_text_run_alpha / Win 壳 draw_game_text_gdi。 */
+#include <SDL_ttf.h>
+#include "../psv/codepage_map.h"
+
+static TTF_Font *vita_font;
+static int vita_font_tried;
+static int vita_font_px;
+
+typedef struct {
+    uint32_t uni;
+    SDL_Texture *tex;
+    int w, h, minx, miny;
+} vita_glyph;
+#define VITA_GLYPH_CACHE 4096
+static vita_glyph vita_glyphs[VITA_GLYPH_CACHE];
+
+static int vita_font_open(int px)
+{
+    if (vita_font && vita_font_px == px)
+        return 1;
+    if (!vita_font_tried) {
+        vita_font_tried = 1;
+        if (TTF_Init() != 0)
+            return 0;
+    }
+    if (vita_font) {
+        int i;
+        for (i = 0; i < VITA_GLYPH_CACHE; i++) {
+            if (vita_glyphs[i].tex)
+                SDL_DestroyTexture(vita_glyphs[i].tex);
+            vita_glyphs[i].tex = NULL;
+            vita_glyphs[i].uni = 0;
+        }
+        TTF_CloseFont(vita_font);
+        vita_font = NULL;
+    }
+    /* app0:font.ttc 为 NotoSansCJK-Regular.ttc，索引 2 = SC */
+    vita_font = TTF_OpenFontIndex("app0:font.ttc", px, 2);
+    if (!vita_font)
+        vita_font = TTF_OpenFont("app0:font.ttf", px);
+    vita_font_px = px;
+    return vita_font != NULL;
+}
+
+static uint32_t vita_key_to_uni(ogs2_text_encoding enc, uint32_t key)
+{
+    const uint32_t *map;
+    size_t n, lo = 0, hi;
+    if (enc == OGS2_ENCODING_UTF8)
+        return key;
+    if (key < 0x80)
+        return key;
+    if (key < 0x100) { /* CP932 半角片假名 / CP936 0x80 欧元 */
+        if (enc == OGS2_ENCODING_CP932 && key >= 0xA1 && key <= 0xDF)
+            return 0xFF61 + (key - 0xA1);
+        if (enc == OGS2_ENCODING_CP936 && key == 0x80)
+            return 0x20AC;
+        return 0xFFFD;
+    }
+    if (key == 0xA1D3 && enc == OGS2_ENCODING_CP936)
+        return 0x266A; /* ∮ 占位还原 ♪，与 Win/iOS 壳一致 */
+    map = enc == OGS2_ENCODING_CP936 ? ogs_psv_cp936_map
+                                      : ogs_psv_cp932_map;
+    n = enc == OGS2_ENCODING_CP936 ? OGS_PSV_CP936_MAP_COUNT
+                                    : OGS_PSV_CP932_MAP_COUNT;
+    hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        uint32_t k = map[mid] >> 16;
+        if (k < key)
+            lo = mid + 1;
+        else if (k > key)
+            hi = mid;
+        else
+            return map[mid] & 0xFFFF;
+    }
+    return 0xFFFD;
+}
+
+static void vita_draw_glyph(SDL_Renderer *ren, uint32_t uni, int px,
+                            int py, SDL_Color color, int alpha)
+{
+    vita_glyph *g = &vita_glyphs[(uni * 2654435761u) % VITA_GLYPH_CACHE];
+    SDL_Rect dst;
+    if (uni == ' ' || uni == 0)
+        return;
+    if (!g->tex || g->uni != uni) {
+        SDL_Surface *surf;
+        SDL_Color white = {255, 255, 255, 255};
+        int minx = 0, maxx = 0, miny = 0, maxy = 0, adv = 0;
+        if (g->tex)
+            SDL_DestroyTexture(g->tex);
+        g->tex = NULL;
+        g->uni = uni;
+        surf = TTF_RenderGlyph_Blended(vita_font, (Uint16)uni, white);
+        if (!surf)
+            return;
+        g->tex = SDL_CreateTextureFromSurface(ren, surf);
+        g->w = surf->w;
+        g->h = surf->h;
+        SDL_FreeSurface(surf);
+        if (!g->tex)
+            return;
+        SDL_SetTextureBlendMode(g->tex, SDL_BLENDMODE_BLEND);
+        if (TTF_GlyphMetrics(vita_font, (Uint16)uni, &minx, &maxx,
+                             &miny, &maxy, &adv) == 0) {
+            g->minx = minx;
+            g->miny = TTF_FontAscent(vita_font) - maxy;
+        } else {
+            g->minx = 0;
+            g->miny = 0;
+        }
+    }
+    SDL_SetTextureColorMod(g->tex, color.r, color.g, color.b);
+    SDL_SetTextureAlphaMod(g->tex, (Uint8)(alpha < 0 ? 0 :
+                                           alpha > 255 ? 255 : alpha));
+    dst.x = px + g->minx;
+    dst.y = py + g->miny;
+    dst.w = g->w;
+    dst.h = g->h;
+    SDL_RenderCopy(ren, g->tex, NULL, &dst);
+}
+
+/* 画一段文本：几何同核心（步进全角24/半角12、行高26、单位换行
+   41/43 禁则、每页4行可选截断），坐标逻辑->贴屏像素。 */
+static void vita_draw_run(SDL_Renderer *ren, const SDL_Rect *dst,
+                          double scale, ogs2_text_encoding enc,
+                          const uint8_t *text, size_t len, size_t start,
+                          size_t shown, int x0, int y0, SDL_Color color,
+                          int alpha, int shadow, int no_line_cap,
+                          int single_line)
+{
+    size_t pos = 0, count = 0;
+    int cx = 0, cy = 0, units = 0;
+    if (!text)
+        return;
+    while (pos < len && count < shown) {
+        size_t adv = 1;
+        uint32_t key = ogs2_text_decode_next(enc, text + pos,
+                                             len - pos, &adv);
+        pos += adv ? adv : 1;
+        if (pos < len && ogs2_text_is_control(key, text[pos])) {
+            pos++;
+            continue;
+        }
+        count++;
+        if (count <= start)
+            continue;
+        if (key == '\n') {
+            if (single_line)
+                break;
+            cx = 0; units = 0; cy++;
+            continue;
+        }
+        if (key == '\r')
+            continue;
+        {
+            int half = key < 0x80;
+            int step = half ? 12 : 24;
+            int px, py;
+            if (units >= 41 &&
+                !(units < 43 &&
+                  (half || ogs2_text_is_kinsoku(enc, key)))) {
+                if (single_line)
+                    break;
+                cx = 0; units = 0; cy++;
+            }
+            if (cy >= 4 && !no_line_cap)
+                break;
+            px = dst->x + (int)((x0 + cx) * scale);
+            py = dst->y + (int)((y0 + cy * OGS2_MSG_LINE_H) * scale);
+            if (shadow && alpha >= 255) {
+                SDL_Color sh = {32, 32, 32, 255};
+                int off = (int)(2 * scale + 0.5);
+                if (off < 1) off = 1;
+                vita_draw_glyph(ren, vita_key_to_uni(enc, key),
+                                px + off, py + off, sh, 255);
+            }
+            vita_draw_glyph(ren, vita_key_to_uni(enc, key), px, py,
+                            color, alpha);
+            cx += step;
+            units += half ? 1 : 2;
+        }
+    }
+}
+
+static SDL_Color vita_argb_dim(uint32_t argb, int keep)
+{
+    SDL_Color c;
+    c.r = (Uint8)(((argb >> 16) & 255) * keep / 256);
+    c.g = (Uint8)(((argb >> 8) & 255) * keep / 256);
+    c.b = (Uint8)((argb & 255) * keep / 256);
+    c.a = 255;
+    return c;
+}
+
+static int vita_overlay_active(shell *sh)
+{
+    return vita_font != NULL && sh->started && !sh->menu_open &&
+           !sh->launcher_active;
+}
+
+static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
+                                const SDL_Rect *dst)
+{
+    ogs2_engine *eng = sh->eng;
+    ogs2_text_encoding enc = ogs2_engine_settings(eng)->encoding;
+    int shadow = ogs2_engine_settings(eng)->text_shadow;
+    double scale = (double)dst->h / OGS2_LOGICAL_H;
+    int px = (int)(OGS2_MSG_FONT_PX * scale + 0.5);
+    if (px < 8)
+        px = 8;
+    if (!vita_font_open(px))
+        return;
+    if (ogs2_engine_msg_visible(eng)) {
+        size_t len, len2, name_len;
+        const uint8_t *text = ogs2_engine_msg_text(eng, &len);
+        const uint8_t *text2 = ogs2_engine_msg_text2(eng, &len2);
+        const uint8_t *name = ogs2_engine_msg_name(eng, &name_len);
+        int x0 = ogs2_engine_msg_text_x(eng);
+        int keep = ogs2_engine_confirm_active(eng) ? 96
+                   : ogs2_engine_backlog_active(eng) ? 128 : 256;
+        SDL_Color color = vita_argb_dim(ogs2_engine_msg_color(eng), keep);
+        int body_y = OGS2_MSG_TEXT_Y;
+        if (name) {
+            uint8_t buf[160];
+            size_t n = 0;
+            if (name_len + 8 < sizeof(buf)) {
+                if (enc == OGS2_ENCODING_UTF8) {
+                    memcpy(buf, "\xE3\x80\x90", 3); n = 3;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    memcpy(buf + n, "\xE3\x80\x91", 3); n += 3;
+                } else if (enc == OGS2_ENCODING_CP936) {
+                    buf[n++] = 0xA1; buf[n++] = 0xBE;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    buf[n++] = 0xA1; buf[n++] = 0xBF;
+                } else {
+                    buf[n++] = 0x81; buf[n++] = 0x79;
+                    memcpy(buf + n, name, name_len); n += name_len;
+                    buf[n++] = 0x81; buf[n++] = 0x7A;
+                }
+                vita_draw_run(ren, dst, scale, enc, buf, n, 0,
+                              (size_t)-1, x0, OGS2_MSG_TEXT_Y, color,
+                              255, shadow, 0, 0);
+            }
+            body_y += OGS2_MSG_LINE_H;
+        }
+        vita_draw_run(ren, dst, scale, enc, text, len,
+                      ogs2_engine_msg_page_start(eng),
+                      ogs2_engine_msg_shown1(eng), x0, body_y, color,
+                      255, shadow, 0, 0);
+        if (text2)
+            vita_draw_run(ren, dst, scale, enc, text2, len2, 0,
+                          ogs2_engine_msg_shown2(eng), x0, 508,
+                          vita_argb_dim(ogs2_engine_msg_color2(eng),
+                                        keep),
+                          255, shadow, 0, 0);
+    }
+    {
+        size_t desc_len = 0;
+        const uint8_t *desc = ogs2_engine_menu_desc(eng, &desc_len);
+        if (desc) {
+            int dx = 235, dy = 500;
+            SDL_Color white = {250, 250, 250, 255};
+            ogs2_engine_menu_desc_pos(eng, &dx, &dy);
+            vita_draw_run(ren, dst, scale, enc, desc, desc_len, 0,
+                          (size_t)-1, dx, dy, white, 255, shadow, 1, 1);
+        }
+    }
+    if (ogs2_engine_title_active(eng) == 0 &&
+        !ogs2_engine_book_active(eng)) {
+        uint32_t i, count = ogs2_engine_choice_count(eng);
+        for (i = 0; i < count; i++) {
+            int rx, ry, rw, rh, factor, alpha, dw, dh, tx, ty, cx, cy;
+            const uint8_t *text;
+            size_t len, pos = 0, vlen = 0, vp = 0;
+            SDL_Color color;
+            if (ogs2_engine_choice_text(eng, i, &text, &len) != OGS2_OK)
+                continue;
+            ogs2_engine_choice_rect(eng, i, &rx, &ry, &rw, &rh);
+            factor = ogs2_engine_choice_factor(eng, i);
+            if (factor <= 0)
+                continue;
+            alpha = factor > 255 ? 255 : factor;
+            if (ogs2_engine_backlog_active(eng))
+                alpha /= 2;
+            while (vp < len) {
+                size_t adv = 1;
+                uint32_t k = ogs2_text_decode_next(enc, text + vp,
+                                                   len - vp, &adv);
+                vp += adv ? adv : 1;
+                if (vp < len && ogs2_text_is_control(k, text[vp])) {
+                    vp++;
+                    continue;
+                }
+                if (k == '\n' || k == '\r')
+                    continue;
+                vlen += adv ? adv : 1;
+            }
+            dw = rw * factor / 256; if (dw < 1) dw = 1;
+            dh = rh * factor / 256; if (dh < 1) dh = 1;
+            tx = (rw - 24 * (int)vlen / 2) / 2;
+            ty = (rh - 24) / 2;
+            cx = rx + (rw - dw) / 2 + tx * factor / 256;
+            cy = ry + (rh - dh) / 2 + ty * factor / 256;
+            color.r = color.g = color.b = 242;
+            color.a = 255;
+            while (pos < len) {
+                size_t adv = 1;
+                uint32_t key = ogs2_text_decode_next(enc, text + pos,
+                                                     len - pos, &adv);
+                int step, px2, py2;
+                pos += adv ? adv : 1;
+                if (pos < len && ogs2_text_is_control(key, text[pos])) {
+                    pos++;
+                    continue;
+                }
+                if (key == '\n' || key == '\r')
+                    continue;
+                step = (key < 0x80 ? 12 : 24) * factor / 256;
+                if (step < 1)
+                    step = 1;
+                px2 = dst->x + (int)(cx * scale);
+                py2 = dst->y + (int)(cy * scale);
+                if (shadow && alpha >= 255) {
+                    SDL_Color shc = {32, 32, 32, 255};
+                    int off = (int)(2 * scale + 0.5);
+                    if (off < 1) off = 1;
+                    vita_draw_glyph(ren, vita_key_to_uni(enc, key),
+                                    px2 + off, py2 + off, shc, 255);
+                }
+                vita_draw_glyph(ren, vita_key_to_uni(enc, key), px2,
+                                py2, color, alpha);
+                cx += step;
+            }
+        }
+    }
+    if (ogs2_engine_backlog_active(eng)) {
+        int i;
+        for (i = 0; i < 3; i++) {
+            const uint8_t *text;
+            size_t len;
+            int bx, by, bw, bh;
+            SDL_Color color;
+            if (!ogs2_engine_backlog_entry(eng, i, &text, &len))
+                continue;
+            ogs2_engine_backlog_rect(eng, i, &bx, &by, &bw, &bh);
+            if (i == ogs2_engine_backlog_hover(eng)) {
+                color.r = 255; color.g = 98; color.b = 98;
+            } else {
+                color.r = color.g = color.b = 255;
+            }
+            color.a = 255;
+            vita_draw_run(ren, dst, scale, enc, text, len, 0,
+                          (size_t)-1, bx, by, color, 255, 0, 1, 0);
+        }
+    }
+}
+#endif /* __vita__ */
+
 /* 贴一帧：PS2 GS 纹理只认 ABGR1555/8888，RGB565 先逐像素
    转 1555（R5G5B5+A1，绿丢 1 位）；其余平台直贴。 */
 static void present_frame(shell *sh, SDL_Renderer *ren, SDL_Texture *tex,
@@ -1468,6 +1844,10 @@ static void present_frame(shell *sh, SDL_Renderer *ren, SDL_Texture *tex,
     SDL_RenderClear(ren);
     SDL_UpdateTexture(tex, NULL, src, OGS2_LOGICAL_W * 2);
     SDL_RenderCopy(ren, tex, NULL, dst);
+#ifdef __vita__
+    if (vita_overlay_active(sh))
+        vita_draw_game_text(sh, ren, dst);
+#endif
     SDL_RenderPresent(ren);
 }
 
