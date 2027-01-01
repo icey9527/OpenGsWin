@@ -1973,6 +1973,45 @@ static void draw_game_text(NSRect dst, double scale)
     }
 }
 
+
+/* GsWin5 无 font.atlas 时原生叠字（此前被排除，正文全无字）。 */
+static void draw_gs5_text(NSRect dst, double scale)
+{
+    shell *sh = g_sh;
+    ogs5_backend_state bst;
+    int shadow = ogs2_engine_settings(sh->eng)->text_shadow;
+    int i;
+    if (!sh->be5) return;
+    ogs5_backend_get_state(sh->be5->impl, &bst);
+    if (bst.backlog_active) {
+        for (i = 0; i < 5; i++) {
+            char text[512];
+            if (ogs5_backend_backlog_entry(sh->be5->impl, i, text,
+                                          sizeof(text), NULL, 0))
+                draw_run(dst, scale, (const uint8_t *)text, strlen(text),
+                         0, (size_t)-1, 64, 56 + i * 102,
+                         rgb_color(250,250,250), shadow);
+        }
+        return;
+    }
+    if (bst.wait_kind == OGS5_WAIT_SEL) {
+        int count = 0, bh = 36, y0;
+        char text[512];
+        while (ogs5_backend_sel_text(sh->be5->impl, count, text,
+                                     sizeof(text))) count++;
+        y0 = (600 - count * (bh + 8)) / 2;
+        for (i = 0; i < count; i++)
+            if (ogs5_backend_sel_text(sh->be5->impl, i, text, sizeof(text)))
+                draw_run(dst, scale, (const uint8_t *)text, strlen(text),
+                         0, (size_t)-1, 220, y0 + i * (bh + 8) + 6,
+                         rgb_color(250,250,250), shadow);
+    }
+    if (bst.msg_text[0] && bst.wait_kind == OGS5_WAIT_MSG)
+        draw_run(dst, scale, (const uint8_t *)bst.msg_text,
+                 strlen(bst.msg_text), 0, (size_t)-1, 52, 448,
+                 rgb_color(250,250,250), shadow);
+}
+
 /* 启动列表游戏名（ini 名字多为 UTF-8，失败回退 CP936） */
 static void draw_launcher_text(NSRect dst, double scale)
 {
@@ -2436,11 +2475,11 @@ static int handle_key(shell *sh, unsigned short key, unichar ch,
     if (g_sh->launcher_active) {
         if (!g_sh->atlas.data)
             draw_launcher_text(dst, scale);
-    } else if (g_sh->started && !g_sh->atlas.data &&
-               !g_sh->gswin5_active) {
-        /* GsWin5 跳过原生叠加：后端帧内已有图集文字（无图集时
-           为占位方块），叠加依赖 ogs2_engine_msg_* 不适用 */
-        draw_game_text(dst, scale);
+    } else if (g_sh->started && !g_sh->atlas.data) {
+        if (g_sh->gswin5_active)
+            draw_gs5_text(dst, scale);
+        else
+            draw_game_text(dst, scale);
     }
     if (g_sh->menu_open && g_sh->started)
         draw_panel(dst, scale);

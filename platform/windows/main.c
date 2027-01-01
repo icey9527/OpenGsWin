@@ -1927,6 +1927,46 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
     }
 }
 
+
+/* GsWin5 无 font.atlas 时 GDI 叠字（此前被排除，正文全无字）：
+   几何与后端/PSV 一致，正文 52,448、选择肢 220、回想 64,56+k*102。 */
+static void draw_gs5_text_gdi(HDC hdc, const RECT *dst, double scale)
+{
+    shell *sh = g_sh;
+    ogs5_backend_state bst;
+    int shadow = ogs2_engine_settings(sh->eng)->text_shadow;
+    int i;
+    if (!sh->be5) return;
+    ogs5_backend_get_state(sh->be5->impl, &bst);
+    if (bst.backlog_active) {
+        for (i = 0; i < 5; i++) {
+            char text[512];
+            if (ogs5_backend_backlog_entry(sh->be5->impl, i, text,
+                                          sizeof(text), NULL, 0))
+                draw_run_gdi(hdc, dst, scale, (const uint8_t *)text,
+                             strlen(text), 0, (size_t)-1, 64,
+                             56 + i * 102, RGB(250,250,250), shadow);
+        }
+        return;
+    }
+    if (bst.wait_kind == OGS5_WAIT_SEL) {
+        int count = 0, bh = 36, y0;
+        char text[512];
+        while (ogs5_backend_sel_text(sh->be5->impl, count, text,
+                                     sizeof(text))) count++;
+        y0 = (600 - count * (bh + 8)) / 2;
+        for (i = 0; i < count; i++)
+            if (ogs5_backend_sel_text(sh->be5->impl, i, text, sizeof(text)))
+                draw_run_gdi(hdc, dst, scale, (const uint8_t *)text,
+                             strlen(text), 0, (size_t)-1, 220,
+                             y0 + i * (bh + 8) + 6, RGB(250,250,250), shadow);
+    }
+    if (bst.msg_text[0] && bst.wait_kind == OGS5_WAIT_MSG)
+        draw_run_gdi(hdc, dst, scale, (const uint8_t *)bst.msg_text,
+                     strlen(bst.msg_text), 0, (size_t)-1, 52, 448,
+                     RGB(250,250,250), shadow);
+}
+
 /* 启动列表游戏名（ini 名字多为 UTF-8，失败回退 CP936） */
 static void draw_launcher_text_gdi(HDC hdc, const RECT *dst, double scale)
 {
@@ -2234,10 +2274,11 @@ static void paint(HWND hwnd)
         if (g_sh->launcher_active) {
             if (!g_sh->atlas.data)
                 draw_launcher_text_gdi(mem, &dst, scale);
-        } else if (g_sh->started && !g_sh->atlas.data &&
-                   !g_sh->gswin5_active) {
-            /* GsWin5 文字在后端帧内（图集/占位），不叠 GsWin2 几何 */
-            draw_game_text_gdi(mem, &dst, scale);
+        } else if (g_sh->started && !g_sh->atlas.data) {
+            if (g_sh->gswin5_active)
+                draw_gs5_text_gdi(mem, &dst, scale);
+            else
+                draw_game_text_gdi(mem, &dst, scale);
         }
         if (g_sh->menu_open && g_sh->started)
             draw_panel_gdi(mem, &dst, scale);
