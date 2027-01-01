@@ -23,3 +23,9 @@
 - 命令门控中 logo 判定为 TITLE 且 G[70]==0 且菜单未出；其余谓词为状态组合，未逐条对原版菜单栏灰显表。
 - iOS 选择肢标签只同步 alpha，未同步缩放变换（核心帧已缩放）。
 - 存档格式未变：chip drawn/dead 由 states/flags 恢复推导，默认说明文不入存档。
+
+## 2027-01-01 AUTO/SKIP 专项
+- 逐函数对伪C：btn1(750,488)/btn2(750,515) 17x17、src=(0/17,25+17*state)、开SSE003/关SSE002；A/K加速键（FUN_0040fc40 case3/2）原版无SE，移植toggle无SE一致；auto独立this+0xc不进G50，skip开G50|1、关清0xF00F（FUN_00402510/00402920）；auto定时只按有/无语音表{400,1000,3000}/{600,1500,3500}不等语音播完（FUN_004041a0 case0x67/68/6b），104固定2600ms；skip1瞬显等点击、真快进Ctrl；PAUSE中开auto不转定时与原版一致。
+- 修：UI音受cfg25 SE开关（FUN_00424050入口查0x19，原移植绕过）；小键盘0锁存强制越过未读（flags bit12，FUN_004041a0：边沿置位、再按/确认清，MSG快进+未读不停+PAUSE旁路），Linux KP0/Windows VK_NUMPAD0接线，tap确认清锁存；Linux折叠菜单/Windows Tab面板补自动阅读(A)/跳过(K)项显示开关态；桌面失焦清Ctrl防粘连（SDL FOCUS_LOST/WM_KILLFOCUS）。
+- 实跑真包截图 your_files/OpenGsWin/shots-buttons-20270101/（normal/btn hover/auto on/advancing/skip on/advancing/tap停/cmd）。
+- 未确证：窗口按钮悬停音（原版无记录，移植无声）、冷却跨钮冻结、字节16极性、skip时等待光标（移植照闪）。

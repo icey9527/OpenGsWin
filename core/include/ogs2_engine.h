@@ -155,6 +155,9 @@ ogs2_err ogs2_engine_get_str_var(const ogs2_engine *eng, int32_t index,
 int ogs2_engine_toggle_auto(ogs2_engine *eng);
 int ogs2_engine_toggle_skip(ogs2_engine *eng);
 void ogs2_engine_set_ctrl_skip(ogs2_engine *eng, int on);
+/* 小键盘0锁存强制越过未读（原版 flags bit12）：再按或确认解除 */
+void ogs2_engine_toggle_force_unread(ogs2_engine *eng);
+int ogs2_engine_force_unread(const ogs2_engine *eng);
 /* 合成当前帧到内部帧缓冲并返回（800x600 RGB565）。
    画面无变化时直接返回上一帧（零合成成本）。 */
 const ogs2_fb *ogs2_engine_frame(ogs2_engine *eng);

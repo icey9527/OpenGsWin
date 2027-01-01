@@ -374,7 +374,8 @@ struct ogs2_engine {
     char player_name_m[17]; /* #M 展开（原版 this+0x6b0） */
     int window_hidden; /* 右键/Esc 隐藏对话框 */
     int title_save_mode; /* TITLE_A 作存档画面(F1) */
-    int ctrl_skip; /* Ctrl 按住快进 */
+    int ctrl_skip; /* Ctrl 按住快进（原版 flags bit8） */
+    int force_unread; /* 小键盘0锁存强制越过未读（flags bit12） */
     int64_t onkey_start_ms;
     int64_t onkey_idle_ms;
     int last_hover_x, last_hover_y; /* ONKEY kind2 鼠标位移判定 */
@@ -1567,7 +1568,7 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->choice_exiting = 0; eng->choice_hover = -1;
     eng->msg_page_start = eng->msg_page_end = 0;
     eng->win_btn_cooldown_until = 0; eng->win_btn_hover = 0;
-    eng->ctrl_skip = 0; eng->title_confirm_slot = -1;
+    eng->ctrl_skip = 0; eng->force_unread = 0; eng->title_confirm_slot = -1;
     eng->title_hover = -1; eng->title_staged_valid = 0;
     eng->ptr_valid = 0;
     for (i = 0; i < 8; i++) {
@@ -1662,10 +1663,13 @@ static void play_audio(ogs2_engine *eng, ogs2_audio_kind kind,
     play_audio_chan(eng, kind, 0, name, name_len, loop, 0, 0, 0);
 }
 
-/* UI 音：独立通道 5，绕 skip 抑制（关 skip 的 SSE002 必响）。 */
+/* UI 音：独立通道 5，绕 skip 抑制（关 skip 的 SSE002 必响）；
+   但受 cfg25 SE 开关控制（原版 FUN_00424050 入口查 0x19）。 */
 static void play_ui_se(ogs2_engine *eng, const char *name)
 {
     ogs2_pak_entry entry;
+    if (!eng->settings.se_enabled)
+        return;
     if (find_entry(eng, OGS2_PAK_SE, name, &entry) == OGS2_OK) {
         ogs2_audio_play_chan(eng->audio, OGS2_AUDIO_SE,
                              OGS2_AUDIO_UI_SE_CHAN, entry.data, entry.size,
@@ -3991,7 +3995,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return; /* 转场阻塞 VM（原版 e34=0） */
         }
     }
-    if (eng->waiting_msg && eng->ctrl_skip && !eng->backlog_active &&
+    if (eng->waiting_msg && (eng->ctrl_skip || eng->force_unread) && !eng->backlog_active &&
         !eng->window_hidden && !eng->waiting_title && !eng->waiting_book &&
         !eng->waiting_menu && !eng->waiting_choice && !eng->sysg400_active) { /* Ctrl 按住快速推进（原版 flag 0x100） */
         msg_finish(eng);
@@ -4057,7 +4061,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
         return;
     }
-    if (eng->waiting_pause && (eng->skip_mode || eng->ctrl_skip)) { eng->waiting_pause = 0; eng->pause_ms = -1; }
+    if (eng->waiting_pause && (eng->skip_mode || eng->ctrl_skip || eng->force_unread)) { eng->waiting_pause = 0; eng->pause_ms = -1; }
     if (eng->waiting_pause && eng->pause_ms >= 0) {
         eng->pause_ms -= (int32_t)dt_ms;
         if (eng->pause_ms > 0)
@@ -4207,6 +4211,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                    （字节12=switches[1]）开时，未读停住；高速 skip
                    不停。到达不标记，推进完成才标记（msg_finish）。 */
                 if (eng->skip_mode == 1 && eng->settings.switches[1] &&
+                    !eng->force_unread &&
                     !read_test(eng, ev.text_index))
                     stop_skip_mode(eng);
                 if (eng->skip_mode == 2) {
@@ -4265,8 +4270,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 set_status(eng, "ended");
                 return;
             }
-            if (ev.opcode == 89) { /* PAUSE：auto时1000ms，skip/Ctrl跳过 */
-                if (eng->skip_mode || eng->ctrl_skip)
+            if (ev.opcode == 89) { /* PAUSE：auto时1000ms，skip/Ctrl/小键盘0跳过 */
+                if (eng->skip_mode || eng->ctrl_skip || eng->force_unread)
                     continue;
                 eng->waiting_pause = 1;
                 eng->pause_ms = eng->auto_mode ? 1000 : -1;
@@ -5303,6 +5308,7 @@ void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
 if (!eng || eng->done)
 return;
+eng->force_unread = 0; /* 确认键清小键盘0锁存（原版 0x201） */
 eng->frame_dirty = 1;
 if (!eng->waiting_title && !eng->confirm_kind)
     eng->onkey_idle_ms = eng->elapsed_ms;
@@ -5668,6 +5674,11 @@ int ogs2_engine_toggle_skip(ogs2_engine *eng)
     return 1;
 }
 void ogs2_engine_set_ctrl_skip(ogs2_engine *eng,int on){ if(eng) eng->ctrl_skip=on; }
+/* 小键盘0边沿锁存/解除（原版 FUN_004041a0 flags bit12） */
+void ogs2_engine_toggle_force_unread(ogs2_engine *eng)
+{ if (eng) { eng->force_unread = !eng->force_unread; eng->frame_dirty = 1; } }
+int ogs2_engine_force_unread(const ogs2_engine *eng)
+{ return eng ? eng->force_unread : 0; }
 /* 折叠菜单命令：1存档 2读档 3设置 4回标题确认 5回想 6隐藏 7重播logo
    8自动 9快进 10鉴赏 11退出确认。返回 0=被挡（壳层不关面板）。
    原版顶部菜单五项（FUN_0040dc10/40e000：存/读/设置/回标题/退出）

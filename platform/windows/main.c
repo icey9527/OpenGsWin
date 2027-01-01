@@ -37,12 +37,12 @@
 
 /* Tab 设置面板几何（逻辑坐标，绘制与鼠标命中共用） */
 #define PANEL_X 210
-#define PANEL_Y 126
+#define PANEL_Y 90
 #define PANEL_W 380
 #define PANEL_TITLE_H 46
 #define PANEL_ROW_H 34
 #define PANEL_FOOT_H 34
-#define MENU_ITEMS 8
+#define MENU_ITEMS 10
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
 typedef struct {
@@ -787,7 +787,9 @@ static int menu_adjust(shell *sh, int dir)
     case 5:
         st->text_shadow = !st->text_shadow;
         break;
-    case 6: /* 原版游戏设置（TITLE_B）：打开成功才关面板，
+    case 6: ogs2_engine_toggle_auto(sh->eng); break;
+    case 7: ogs2_engine_toggle_skip(sh->eng); break;
+    case 8: /* 原版游戏设置（TITLE_B）：打开成功才关面板，
                被原版谓词挡下（转场/选择中等）保持面板不误关 */
         if (ogs2_engine_command(sh->eng, 3))
             sh->menu_open = 0;
@@ -1426,7 +1428,8 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
     static const WCHAR *labels[MENU_ITEMS] = {
         L"文字编码", L"文字速度", L"画面缩放", L"全屏",
-        L"主音量", L"文字阴影", L"原版游戏设置", L"退出游戏"
+        L"主音量", L"文字阴影", L"自动阅读（A）", L"跳过（K）",
+        L"原版游戏设置", L"退出游戏"
     };
     WCHAR values[MENU_ITEMS][32];
     RECT pr;
@@ -1467,8 +1470,12 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     swprintf(values[3], 32, L"%ls", sh->fullscreen ? L"开" : L"关");
     swprintf(values[4], 32, L"%d", st->volume);
     swprintf(values[5], 32, L"%ls", st->text_shadow ? L"开" : L"关");
-    swprintf(values[6], 32, L"F3");
-    swprintf(values[7], 32, L"");
+    swprintf(values[6], 32, L"%ls",
+             ogs2_engine_auto_mode(sh->eng) ? L"开" : L"关");
+    swprintf(values[7], 32, L"%ls",
+             ogs2_engine_skip_mode(sh->eng) ? L"开" : L"关");
+    swprintf(values[8], 32, L"F3");
+    swprintf(values[9], 32, L"");
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         RECT rr;
@@ -1498,7 +1505,7 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
         if (values[i][0]) {
             /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
             WCHAR vbuf[40];
-            if (i < 6)
+            if (i < 8)
                 swprintf(vbuf, 40, L"◀ %ls ▶", values[i]);
             else
                 swprintf(vbuf, 40, L"%ls", values[i]);
@@ -1749,6 +1756,7 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
     case VK_F1: ogs2_engine_command(sh->eng, 1); break;
     case VK_F2: ogs2_engine_command(sh->eng, 2); break;
     case VK_F3: ogs2_engine_command(sh->eng, 3); break;
+    case VK_NUMPAD0: ogs2_engine_toggle_force_unread(sh->eng); break;
     case 'A': ogs2_engine_toggle_auto(sh->eng); break;
     case 'K': ogs2_engine_toggle_skip(sh->eng); break;
     case 'S':
@@ -1815,6 +1823,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DestroyWindow(hwnd);
         return 0;
     }
+    case WM_KILLFOCUS:
+        if (sh)
+            ogs2_engine_set_ctrl_skip(sh->eng, 0);
+        return 0;
     case WM_KEYUP:
     case WM_SYSKEYUP:
         if (sh && (wp == VK_CONTROL || wp == VK_LCONTROL ||

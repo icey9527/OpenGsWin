@@ -686,12 +686,12 @@ static const char *enc_name(ogs2_text_encoding enc)
            : enc == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932";
 }
 
-#define MENU_ITEMS 5
+#define MENU_ITEMS 7
 static void draw_menu(shell *sh, uint16_t *fb)
 {
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
     char line[96];
-    int i, x = 240, y = 170, w = 320, h = 240;
+    int i, x = 240, y = 150, w = 320, h = 308;
     fill_rect(fb, x, y, w, h, ogs2_rgb565(16, 16, 48));
     fill_rect(fb, x, y, w, 2, ogs2_rgb565(255, 255, 255));
     fill_rect(fb, x, y + h - 2, w, 2, ogs2_rgb565(255, 255, 255));
@@ -706,6 +706,10 @@ static void draw_menu(shell *sh, uint16_t *fb)
         case 2: snprintf(line, sizeof(line), "Scale: %s",
                          st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer"); break;
         case 3: snprintf(line, sizeof(line), "Volume: %d", st->volume); break;
+        case 4: snprintf(line, sizeof(line), "Auto (A): %s",
+                         ogs2_engine_auto_mode(sh->eng) ? "On" : "Off"); break;
+        case 5: snprintf(line, sizeof(line), "Skip (K): %s",
+                         ogs2_engine_skip_mode(sh->eng) ? "On" : "Off"); break;
         default: snprintf(line, sizeof(line), "Quit"); break;
         }
         if (i == sh->menu_sel)
@@ -739,6 +743,8 @@ static int menu_adjust(shell *sh, int dir)
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
         break;
+    case 4: ogs2_engine_toggle_auto(sh->eng); break;
+    case 5: ogs2_engine_toggle_skip(sh->eng); break;
     default:
         if (dir != 0)
             return 1;
@@ -1222,6 +1228,7 @@ int main(int argc, char **argv)
                         ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
                     sh.force_draw = 1;
                     break;
+                case SDLK_KP_0: ogs2_engine_toggle_force_unread(sh.eng); break;
                 case SDLK_a: ogs2_engine_toggle_auto(sh.eng); break;
                 case SDLK_k: ogs2_engine_toggle_skip(sh.eng); break;
                 case SDLK_s:
@@ -1243,6 +1250,10 @@ int main(int argc, char **argv)
                     break;
                 default: break;
                 }
+                break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
                 break;
             case SDL_KEYUP:
                 if (ev.key.keysym.sym == SDLK_LCTRL ||
