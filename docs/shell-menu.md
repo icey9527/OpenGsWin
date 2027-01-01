@@ -8,7 +8,18 @@
 ## 项目（桌面 Tab / Linux·PortMaster / 手机折叠菜单）
 
 编码、文字速度、画面缩放、全屏（桌面）、主音量、自动、跳过、
-存档画面、读档画面、回想、隐藏窗口、回标题、鉴赏、原版游戏设置、退出。
+存档画面、读档画面、回想、隐藏窗口、回标题、鉴赏、原版游戏设置、
+菜单语言、退出。
+
+## 菜单语言（桌面三端已接）
+
+默认中文，菜单语言项左右切换中文/日文/英文，即时生效，标题/标签/
+值/页脚随语言（字符串表 core/include/ogs_shell_cfg.h）。存存档目录
+旁 opengswin.cfg 的 menu_language=zh|ja|en，与编码/缩放/全屏同文件；
+兼容读旧 opengswin.ini（逐键兜底、cfg 优先），写一律 cfg。
+Linux/PortMaster 无系统字体，菜单中日文用嵌入子集位图字形
+（platform/linux/font_menu_cjk.h，tools/make_menu_font.py 从
+Noto Sans CJK 生成 20x20 1bpp），英文走原 ASCII 字形。
 手机另有：按住快进、快存/快读、返回游戏列表（触屏无键盘）。
 
 ## 已删（无用/重复/诊断）

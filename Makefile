@@ -73,14 +73,19 @@ build/launcher_test: tests/launcher_test.c libopengswin2.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
+build/shell_cfg_test: tests/shell_cfg_test.c platform/linux/font_menu_cjk.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -lm -o $@
+
 build/gswin5_test: tests/gswin5_test.c libopengswin2.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) $< -L. -lopengswin2 $(LDFLAGS) -lm -o $@
 
 # 用法：make test PAK=/path/to/SCR.pak（PAK 可省略，只跑合成测试）
-test: build/arch_test build/gswin5_test build/launcher_test build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test build/orig_save_test
+test: build/arch_test build/gswin5_test build/launcher_test build/shell_cfg_test build/render_test build/headless_test build/vm_test build/engine_test build/audio_test build/save_test build/orig_save_test
 	./build/arch_test
 	./build/launcher_test
+	./build/shell_cfg_test
 	./build/gswin5_test $(PAK5)
 	./build/render_test
 	./build/audio_test
