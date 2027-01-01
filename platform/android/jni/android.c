@@ -1,16 +1,21 @@
 /* OpenGsWin 安卓壳 JNI 桥：核心与 iOS/Linux 共用，壳层只做
    资源根扫描、存档落盘、触摸原语转发、帧/文字叠加数据、PCM 拉取。
    触摸映射与 iOS 一致：点按=确认、长按/双指=取消、上滑=滚轮上
-   回想、下滑=滚轮下推进（手势判定在 Java 层，语义在此转发）。 */
+   回想、下滑=滚轮下推进（手势判定在 Java 层，语义在此转发）。
+   启动优化：窗口由 Java 层先出，本层只做 pak 先读头判 magic、
+   mmap 按需分页（索引预取、数据不预读），font.atlas 保持 read_file。 */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1 /* madvise/MADV_*（bionic/glibc） */
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -21,7 +26,9 @@
 #define MAX_PAKS 64
 #define MAX_ROOTS 8
 
-typedef struct { uint8_t *data; size_t size; } blob;
+/* pak 数据：mapped=1 为 mmap 只读映射（按需分页，不整包进内存），
+   mapped=0 为 mmap 失败时 read_file 的堆缓冲。释放一律 blob_release。 */
+typedef struct { uint8_t *data; size_t size; int mapped; } blob;
 
 typedef struct {
     ogs2_engine *eng;
@@ -68,6 +75,99 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+static void blob_release(blob *b)
+{
+    if (!b || !b->data) return;
+    if (b->mapped) munmap(b->data, b->size);
+    else free(b->data);
+    b->data = NULL;
+    b->size = 0;
+    b->mapped = 0;
+}
+
+static uint32_t pak_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* pak 加载（慢磁盘/低内存）：只读 0x1C 头判 magic，非 pak 直接跳过、
+   不读数据区；是 pak 则 mmap 只读映射，条目用到哪页才分页进来，
+   不整包预读。MADV_SEQUENTIAL 提示按序流式访问（脚本/资源多按序
+   推进），索引区（头后紧跟，add_pak 立即要读）单独 WILLNEED 预取，
+   数据区不 WILLNEED。mmap 失败（特殊文件系统等）回退 read_file，
+   mapped=0，释放走 free。返回 1 表示 out 已持有数据。 */
+static int load_pak(const char *path, blob *out)
+{
+    uint8_t head[0x1C];
+    struct stat st;
+    size_t size, got = 0;
+    int fd, repacked, flags = MAP_PRIVATE;
+    void *map;
+    out->data = NULL;
+    out->size = 0;
+    out->mapped = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x1C) {
+        close(fd);
+        return 0;
+    }
+    while (got < sizeof(head)) {
+        ssize_t n = read(fd, head + got, sizeof(head) - got);
+        if (n <= 0) { close(fd); return 0; }
+        got += (size_t)n;
+    }
+    if (memcmp(head, "GswSys PACK 2.0", 15) == 0) repacked = 0;
+    else if (memcmp(head, "OGS2 PACK 1.0", 13) == 0) repacked = 1;
+    else { close(fd); return 0; } /* 只认 PAK，散文件/存档跳过 */
+    size = (size_t)st.st_size;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    map = mmap(NULL, size, PROT_READ, flags, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        out->data = read_file(path, &out->size);
+        return out->data != NULL;
+    }
+    out->data = (uint8_t *)map;
+    out->size = size;
+    out->mapped = 1;
+#ifdef MADV_SEQUENTIAL
+    madvise(map, size, MADV_SEQUENTIAL);
+#endif
+#ifdef MADV_WILLNEED
+    {
+        /* 索引长：原版压缩索引长在头 0x10（0=明文 count*0x28），
+           重打包明文 count*0x30；条目数在 0x14，数据区偏移在 0x18。
+           全部钳到文件大小内，坏头不越界预取。 */
+        unsigned long long index_len;
+        size_t index_end = 0x1C, page;
+        uint32_t data_off = pak_rd32(head + 0x18);
+        long ps = sysconf(_SC_PAGESIZE);
+        if (repacked)
+            index_len = (unsigned long long)pak_rd32(head + 0x14) * 0x30u;
+        else if (pak_rd32(head + 0x10))
+            index_len = pak_rd32(head + 0x10);
+        else
+            index_len = (unsigned long long)pak_rd32(head + 0x14) * 0x28u;
+        if (index_len > (unsigned long long)(size - index_end))
+            index_end = size;
+        else
+            index_end += (size_t)index_len;
+        if (data_off >= 0x1C && (size_t)data_off < index_end)
+            index_end = (size_t)data_off;
+        page = ps > 0 ? (size_t)ps : 4096;
+        index_end = (index_end + page - 1) / page * page;
+        if (index_end > size) index_end = size;
+        if (index_end > 0) madvise(map, index_end, MADV_WILLNEED);
+    }
+#endif
+    (void)repacked;
+    return 1;
 }
 
 static int write_file(const char *path, const uint8_t *data, size_t size)
@@ -294,32 +394,35 @@ static void load_dir(const char *dir)
     if (!d) return;
     while ((e = readdir(d)) != NULL) {
         char path[PATH_MAX];
-        struct stat st;
-        uint8_t *data;
-        size_t size = 0;
+        blob pak;
         if (e->d_name[0] == '.') continue;
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        data = read_file(path, &size);
-        if (!data) continue;
         if (strcmp(e->d_name, "font.atlas") == 0) {
-            if (sh.atlas.data || ogs2_atlas_load(data, size, &sh.atlas) != OGS2_OK)
+            /* 图集保持 read_file；已有图集先到先用，后面的不读。
+               atlas_load 内部拷贝一份，原缓冲读完即释放不双份占内存。 */
+            struct stat st;
+            uint8_t *data;
+            size_t size = 0;
+            if (sh.atlas.data) continue;
+            if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            data = read_file(path, &size);
+            if (data) {
+                ogs2_atlas_load(data, size, &sh.atlas);
                 free(data);
+            }
             continue;
         }
-        if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
-            memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
-            sh.pak_count >= MAX_PAKS) { free(data); continue; }
+        if (sh.pak_count >= MAX_PAKS) continue;
+        /* 先读头判 magic，非 pak 跳过；pak mmap 按需分页 */
+        if (!load_pak(path, &pak)) continue;
         {
             ogs2_pak_kind kind = kind_for_name(e->d_name);
-            if (ogs2_engine_add_pak(sh.eng, kind, data, size) !=
-                OGS2_OK) { free(data); continue; }
+            if (ogs2_engine_add_pak(sh.eng, kind, pak.data, pak.size) !=
+                OGS2_OK) { blob_release(&pak); continue; }
             if (kind == OGS2_PAK_CHS)
                 sh.has_chs = 1;
         }
-        sh.paks[sh.pak_count].data = data;
-        sh.paks[sh.pak_count].size = size;
-        sh.pak_count++;
+        sh.paks[sh.pak_count++] = pak;
     }
     closedir(d);
 }
@@ -393,11 +496,13 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
     int i;
     (void)user;
-    for (i = 0; i < sh.pak_count; i++) free(sh.paks[i].data);
+    /* 先释放引擎（其 pak 视图指向映射区），再 munmap/free 各 pak */
+    ogs2_engine_free(sh.eng);
+    sh.eng = NULL;
+    for (i = 0; i < sh.pak_count; i++) blob_release(&sh.paks[i]);
     sh.pak_count = 0;
     ogs2_atlas_free(&sh.atlas);
     memset(&sh.atlas, 0, sizeof(sh.atlas));
-    ogs2_engine_free(sh.eng);
     sh.eng = ogs2_engine_new();
     if (!sh.eng) return 0;
     ogs2_engine_set_touch_mode(sh.eng, 1); /* backlog 单指下滑/点空白退出等 */

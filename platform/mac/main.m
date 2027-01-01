@@ -9,6 +9,9 @@
    一个游戏（game.ini 指定名/封面/引擎/入口/编码，见
    docs/launcher.md）；旧平铺 pak 探测为一项。只有一个游戏时
    直接启动，多游戏显示启动列表。chs.pak 覆盖由核心保证。
+   启动优化：先出窗（Loading 帧）再扫描/启动，--list-games 不出窗；
+   pak 先读头判 magic、mmap 按需分页（索引预取、数据不预读），
+   font.atlas 保持 read_file。
    存档在 .app 同目录 saves/（原版格式，与 PC 原版互通）；
    同目录不可写（如装在 /Applications）时退到
    ~/Library/Application Support/OpenGsWin/saves/。
@@ -24,11 +27,13 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,9 +55,12 @@
 #define MENU_ITEMS 16 /* 14=菜单语言 15=退出 */
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
+/* pak 数据：mapped=1 为 mmap 只读映射（按需分页，不整包进内存），
+   mapped=0 为 mmap 失败时 read_file 的堆缓冲。释放一律 blob_release。 */
 typedef struct {
     uint8_t *data;
     size_t size;
+    int mapped;
 } blob;
 
 typedef struct {
@@ -149,6 +157,114 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+static void blob_release(blob *b)
+{
+    if (!b || !b->data)
+        return;
+    if (b->mapped)
+        munmap(b->data, b->size);
+    else
+        free(b->data);
+    b->data = NULL;
+    b->size = 0;
+    b->mapped = 0;
+}
+
+static uint32_t pak_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* pak 加载（慢磁盘/低内存）：只读 0x1C 头判 magic，非 pak 直接跳过、
+   不读数据区；是 pak 则 mmap 只读映射，条目用到哪页才分页进来，
+   不整包预读。MADV_SEQUENTIAL 提示按序流式访问（脚本/资源多按序
+   推进），索引区（头后紧跟，add_pak 立即要读）单独 WILLNEED 预取，
+   数据区不 WILLNEED。mmap 失败（特殊文件系统等）回退 read_file，
+   mapped=0，释放走 free。返回 1 表示 out 已持有数据。 */
+static int load_pak(const char *path, blob *out)
+{
+    uint8_t head[0x1C];
+    struct stat st;
+    size_t size, got = 0;
+    int fd, repacked, flags = MAP_PRIVATE;
+    void *map;
+    out->data = NULL;
+    out->size = 0;
+    out->mapped = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0x1C) {
+        close(fd);
+        return 0;
+    }
+    while (got < sizeof(head)) {
+        ssize_t n = read(fd, head + got, sizeof(head) - got);
+        if (n <= 0) {
+            close(fd);
+            return 0;
+        }
+        got += (size_t)n;
+    }
+    if (memcmp(head, "GswSys PACK 2.0", 15) == 0)
+        repacked = 0;
+    else if (memcmp(head, "OGS2 PACK 1.0", 13) == 0)
+        repacked = 1;
+    else {
+        close(fd);
+        return 0; /* 只认 PAK，散文件/存档跳过 */
+    }
+    size = (size_t)st.st_size;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    map = mmap(NULL, size, PROT_READ, flags, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        out->data = read_file(path, &out->size);
+        return out->data != NULL;
+    }
+    out->data = (uint8_t *)map;
+    out->size = size;
+    out->mapped = 1;
+#ifdef MADV_SEQUENTIAL
+    madvise(map, size, MADV_SEQUENTIAL);
+#endif
+#ifdef MADV_WILLNEED
+    {
+        /* 索引长：原版压缩索引长在头 0x10（0=明文 count*0x28），
+           重打包明文 count*0x30；条目数在 0x14，数据区偏移在 0x18。
+           全部钳到文件大小内，坏头不越界预取。 */
+        unsigned long long index_len;
+        size_t index_end = 0x1C, page;
+        uint32_t data_off = pak_rd32(head + 0x18);
+        long ps = sysconf(_SC_PAGESIZE);
+        if (repacked)
+            index_len = (unsigned long long)pak_rd32(head + 0x14) * 0x30u;
+        else if (pak_rd32(head + 0x10))
+            index_len = pak_rd32(head + 0x10);
+        else
+            index_len = (unsigned long long)pak_rd32(head + 0x14) * 0x28u;
+        if (index_len > (unsigned long long)(size - index_end))
+            index_end = size;
+        else
+            index_end += (size_t)index_len;
+        if (data_off >= 0x1C && (size_t)data_off < index_end)
+            index_end = (size_t)data_off;
+        page = ps > 0 ? (size_t)ps : 4096;
+        index_end = (index_end + page - 1) / page * page;
+        if (index_end > size)
+            index_end = size;
+        if (index_end > 0)
+            madvise(map, index_end, MADV_WILLNEED);
+    }
+#endif
+    (void)repacked;
+    return 1;
 }
 
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
@@ -337,44 +453,46 @@ static void load_dir(shell *sh, const char *dir)
         return;
     while ((e = readdir(d)) != NULL) {
         char path[PATH_MAX];
-        struct stat st;
-        uint8_t *data;
-        size_t size = 0;
+        blob pak;
         ogs2_pak_kind kind;
         if (e->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
-        data = read_file(path, &size);
-        if (!data)
-            continue;
         if (strcmp(e->d_name, "font.atlas") == 0) {
-            if (sh->atlas.data ||
-                ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+            /* 图集保持 read_file；已有图集先到先用，后面的不读。
+               atlas_load 内部拷贝一份，原缓冲读完即释放不双份占内存。 */
+            struct stat st;
+            uint8_t *data;
+            size_t size = 0;
+            if (sh->atlas.data)
+                continue;
+            if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            data = read_file(path, &size);
+            if (data) {
+                ogs2_atlas_load(data, size, &sh->atlas);
                 free(data);
-            continue; /* atlas 持有 data，退出时释放 */
-        }
-        if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
-            memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
-            sh->pak_count >= MAX_PAKS) {
-            free(data);
-            continue; /* 只认 PAK，散文件/存档跳过 */
-        }
-        kind = kind_for_name(e->d_name);
-        if (ogs2_engine_add_pak(sh->eng, kind, data, size) != OGS2_OK) {
-            free(data);
+            }
             continue;
         }
-        sh->paks[sh->pak_count].data = data;
-        sh->paks[sh->pak_count].size = size;
-        sh->pak_count++;
+        if (sh->pak_count >= MAX_PAKS)
+            continue;
+        /* 先读头判 magic，非 pak 跳过；pak mmap 按需分页 */
+        if (!load_pak(path, &pak))
+            continue;
+        kind = kind_for_name(e->d_name);
+        if (ogs2_engine_add_pak(sh->eng, kind, pak.data, pak.size) !=
+            OGS2_OK) {
+            blob_release(&pak);
+            continue;
+        }
+        sh->paks[sh->pak_count++] = pak;
         if (kind == OGS2_PAK_SCR || kind == OGS2_PAK_CHS)
             sh->have_scr = 1;
         if (kind == OGS2_PAK_CHS)
             sh->has_chs = 1;
-        fprintf(stderr, "pak %s kind=%d size=%lu\n", path, (int)kind,
-                (unsigned long)size);
+        fprintf(stderr, "pak %s kind=%d size=%lu%s\n", path, (int)kind,
+                (unsigned long)pak.size, pak.mapped ? " mmap" : "");
     }
     closedir(d);
 }
@@ -643,15 +761,17 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     shell *sh = (shell *)user;
     int i;
     audio_pause(sh);
+    /* 先释放引擎（其 pak 视图指向映射区），再 munmap/free 各 pak */
+    ogs2_engine_free(sh->eng);
+    sh->eng = NULL;
     for (i = 0; i < sh->pak_count; i++)
-        free(sh->paks[i].data);
+        blob_release(&sh->paks[i]);
     sh->pak_count = 0;
     sh->have_scr = 0;
     sh->has_chs = 0;
     sh->encoding_manual = 0;
     ogs2_atlas_free(&sh->atlas);
     memset(&sh->atlas, 0, sizeof(sh->atlas));
-    ogs2_engine_free(sh->eng);
     sh->eng = ogs2_engine_new();
     if (!sh->eng) {
         audio_resume(sh);
@@ -699,7 +819,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     }
     sh->launcher_active = 0;
     /* 窗口标题走 ini 游戏名（原版标题是游戏名），不是 OpenGsWin。
-       自动启动在建窗前：先存 pending，建窗后补设。 */
+       窗口已先出：存 pending 并直接改标题。 */
     if (entry->name[0]) {
         NSString *title = decode_ini_name(entry->name);
         if (title) {
@@ -793,8 +913,8 @@ static void load_launcher_atlas(shell *sh, const char **roots, int nroots)
         snprintf(path, sizeof(path), "%s/font.atlas", roots[i]);
         data = read_file(path, &size);
         if (data) {
-            if (ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
-                free(data);
+            ogs2_atlas_load(data, size, &sh->atlas); /* 内部拷贝 */
+            free(data);
         }
     }
     for (i = 0; i < sh->games->count && !sh->atlas.data; i++)
@@ -805,8 +925,10 @@ static void load_launcher_atlas(shell *sh, const char **roots, int nroots)
             snprintf(path, sizeof(path), "%s/font.atlas",
                      sh->games->entries[i].roots[j]);
             data = read_file(path, &size);
-            if (data && ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+            if (data) {
+                ogs2_atlas_load(data, size, &sh->atlas); /* 内部拷贝 */
                 free(data);
+            }
             if (sh->atlas.data)
                 break;
         }
@@ -2144,7 +2266,8 @@ static uint64_t now_ms(void)
     free(sh->load_buf);
     ogs2_engine_free(sh->eng);
     for (i = 0; i < sh->pak_count; i++)
-        free(sh->paks[i].data);
+        blob_release(&sh->paks[i]);
+    sh->pak_count = 0;
     ogs2_atlas_free(&sh->atlas);
     for (i = 0; i < OGS_LAUNCHER_MAX_GAMES; i++)
         ogs2_image_free(&sh->covers[i]);
@@ -2248,10 +2371,10 @@ int main(int argc, char **argv)
     long max_frames = -1;
     int i, in_bundle = 0;
     NSString *bundle_path, *exe_path;
-    OGSAppDelegate *delegate;
-    NSWindow *window;
-    OGSView *view;
-    NSTimer *timer;
+    OGSAppDelegate *delegate = nil;
+    NSWindow *window = nil;
+    OGSView *view = nil;
+    NSTimer *timer = nil;
 
     memset(&sh, 0, sizeof(sh));
     g_sh = &sh;
@@ -2325,6 +2448,89 @@ int main(int argc, char **argv)
         roots[nroots] = roots_buf[nroots];
         nroots++;
     }
+    /* 先出窗再 scan/launch（慢磁盘/单核不黑屏等扫描）：
+       --list-games 是命令行模式，不出窗。fb 先分配并备 Loading 帧，
+       drawRect 只贴 fb_copy，此时 started/launcher 均为 0 安全。 */
+    if (!list_games) {
+        sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        if (!sh.fb_copy || !sh.fb_prev)
+            return 1;
+        memset(sh.fb_copy, 0, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        sh.force_draw = 1;
+        snprintf(sh.status, sizeof(sh.status), "Loading...");
+        fill_rect(sh.fb_copy, 0, 0, OGS2_LOGICAL_W,
+                  OGS2_LOGICAL_H, ogs2_rgb565(24, 24, 64));
+        draw_text(sh.fb_copy, 60, 60, "OpenGsWin",
+                  ogs2_rgb565(255, 255, 0), 3);
+        draw_text(sh.fb_copy, 60, 130, sh.status,
+                  ogs2_rgb565(255, 255, 255), 2);
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        delegate = [[OGSAppDelegate alloc] init];
+        [delegate setMaxFrames:max_frames];
+        [NSApp setDelegate:delegate];
+
+        /* 菜单栏：应用菜单（关于/退出）+ 窗口菜单（最小化/全屏） */
+        {
+            NSMenu *main_menu = [[NSMenu alloc] init];
+            NSMenuItem *app_item = [[NSMenuItem alloc] init];
+            NSMenu *app_menu = [[NSMenu alloc] init];
+            NSMenuItem *win_item = [[NSMenuItem alloc] init];
+            NSMenu *win_menu = [[NSMenu alloc] initWithTitle:@"窗口"];
+            [app_menu addItemWithTitle:@"关于 OpenGsWin"
+                                action:@selector(orderFrontStandardAboutPanel:)
+                         keyEquivalent:@""];
+            [app_menu addItem:[NSMenuItem separatorItem]];
+            [app_menu addItemWithTitle:@"退出 OpenGsWin"
+                                action:@selector(terminate:)
+                         keyEquivalent:@"q"];
+            [app_item setSubmenu:app_menu];
+            [main_menu addItem:app_item];
+            [win_menu addItemWithTitle:@"最小化"
+                                action:@selector(performMiniaturize:)
+                         keyEquivalent:@"m"];
+            [win_menu addItemWithTitle:@"全屏"
+                                action:@selector(toggleFullScreen:)
+                         keyEquivalent:@"f"];
+            [[win_menu itemWithTitle:@"全屏"]
+                setKeyEquivalentModifierMask:NSEventModifierFlagControl |
+                                             NSEventModifierFlagCommand];
+            [win_item setSubmenu:win_menu];
+            [main_menu addItem:win_item];
+            [NSApp setMainMenu:main_menu];
+            [NSApp setWindowsMenu:win_menu];
+        }
+
+        window = [[NSWindow alloc]
+            initWithContentRect:NSMakeRect(0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H)
+                      styleMask:NSWindowStyleMaskTitled |
+                                NSWindowStyleMaskClosable |
+                                NSWindowStyleMaskMiniaturizable |
+                                NSWindowStyleMaskResizable
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        [window setTitle:g_pending_title ? g_pending_title : @"OpenGsWin"];
+        [window setMinSize:NSMakeSize(400, 300)];
+        [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+        [window setDelegate:delegate];
+        [window center];
+        view = [[OGSView alloc]
+            initWithFrame:NSMakeRect(0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H)];
+        [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+        [window setContentView:view];
+        g_window = window;
+        g_view = view;
+        [window makeKeyAndOrderFront:nil];
+        [window makeFirstResponder:view];
+        [NSApp activateIgnoringOtherApps:YES];
+        /* 同步画出 Loading 帧再 scan/launch：慢磁盘扫描期间窗口已可见，
+           不等 runloop 首轮。输入事件排队，run 后才处理。 */
+        [view setNeedsDisplay:YES];
+        [window displayIfNeeded];
+    }
+
     sh.games = (ogs_launcher_list *)calloc(1, sizeof(*sh.games));
     if (!sh.games)
         return 1;
@@ -2406,13 +2612,6 @@ int main(int argc, char **argv)
                 ogs2_engine_status(sh.eng));
     }
 
-    sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    if (!sh.fb_copy || !sh.fb_prev)
-        return 1;
-    memset(sh.fb_copy, 0, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.force_draw = 1;
     /* 首帧先备好再显示，避免首显黑底 */
     if (sh.launcher_active)
         draw_launcher(&sh);
@@ -2422,65 +2621,7 @@ int main(int argc, char **argv)
                OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
     }
 
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    delegate = [[OGSAppDelegate alloc] init];
-    [delegate setMaxFrames:max_frames];
-    [NSApp setDelegate:delegate];
-
-    /* 菜单栏：应用菜单（关于/退出）+ 窗口菜单（最小化/全屏） */
-    {
-        NSMenu *main_menu = [[NSMenu alloc] init];
-        NSMenuItem *app_item = [[NSMenuItem alloc] init];
-        NSMenu *app_menu = [[NSMenu alloc] init];
-        NSMenuItem *win_item = [[NSMenuItem alloc] init];
-        NSMenu *win_menu = [[NSMenu alloc] initWithTitle:@"窗口"];
-        [app_menu addItemWithTitle:@"关于 OpenGsWin"
-                            action:@selector(orderFrontStandardAboutPanel:)
-                     keyEquivalent:@""];
-        [app_menu addItem:[NSMenuItem separatorItem]];
-        [app_menu addItemWithTitle:@"退出 OpenGsWin"
-                            action:@selector(terminate:)
-                     keyEquivalent:@"q"];
-        [app_item setSubmenu:app_menu];
-        [main_menu addItem:app_item];
-        [win_menu addItemWithTitle:@"最小化"
-                            action:@selector(performMiniaturize:)
-                     keyEquivalent:@"m"];
-        [win_menu addItemWithTitle:@"全屏"
-                            action:@selector(toggleFullScreen:)
-                     keyEquivalent:@"f"];
-        [[win_menu itemWithTitle:@"全屏"]
-            setKeyEquivalentModifierMask:NSEventModifierFlagControl |
-                                         NSEventModifierFlagCommand];
-        [win_item setSubmenu:win_menu];
-        [main_menu addItem:win_item];
-        [NSApp setMainMenu:main_menu];
-        [NSApp setWindowsMenu:win_menu];
-    }
-
-    window = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H)
-                  styleMask:NSWindowStyleMaskTitled |
-                            NSWindowStyleMaskClosable |
-                            NSWindowStyleMaskMiniaturizable |
-                            NSWindowStyleMaskResizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    [window setTitle:g_pending_title ? g_pending_title : @"OpenGsWin"];
-    [window setMinSize:NSMakeSize(400, 300)];
-    [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-    [window setDelegate:delegate];
-    [window center];
-    view = [[OGSView alloc]
-        initWithFrame:NSMakeRect(0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H)];
-    [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-    [window setContentView:view];
-    g_window = window;
-    g_view = view;
-    [window makeKeyAndOrderFront:nil];
-    [window makeFirstResponder:view];
-    [NSApp activateIgnoringOtherApps:YES];
+    [g_view setNeedsDisplay:YES];
     apply_saved_fullscreen(&sh);
 
     audio_init(&sh);

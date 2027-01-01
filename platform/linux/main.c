@@ -8,10 +8,15 @@
    直接启动，多游戏显示启动列表。chs.pak 覆盖由核心保证。
    设置：Start/Tab 打开系统菜单（默认中文，可切日文/英文，
    编码/缩放/全屏/菜单语言存 save_dir/opengswin.cfg，兼容读
-   旧 opengswin.ini）；菜单 CJK 用嵌入子集字形，英文走 ASCII。 */
+   旧 opengswin.ini）；菜单 CJK 用嵌入子集字形，英文走 ASCII。
+   启动（低内存/慢磁盘）：先出窗显示加载画面并泵事件，再扫描
+   启动（--list-games 不出窗）；pak 只读文件头判 magic 后 mmap
+   按需分页（索引区预读、条目用到才 fault），不整包读入内存。 */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1 /* madvise/MADV_*（glibc） */
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +31,8 @@
 #endif
 #define ogs_mkdir(p) mkdir(p)
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
 #define ogs_mkdir(p) mkdir(p, 0777)
 #endif
 
@@ -42,7 +49,24 @@
 typedef struct {
     uint8_t *data;
     size_t size;
+    int mapped; /* 1=mmap 映射（munmap 释放），0=malloc（free） */
 } blob;
+
+/* pak 数据释放的唯一出口：映射走 munmap，堆内存走 free。 */
+static void blob_release(blob *b)
+{
+    if (!b->data)
+        return;
+#ifndef _WIN32
+    if (b->mapped)
+        munmap(b->data, b->size);
+    else
+#endif
+        free(b->data);
+    b->data = NULL;
+    b->size = 0;
+    b->mapped = 0;
+}
 
 typedef struct {
     ogs2_engine *eng;
@@ -145,6 +169,126 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+/* pak 头 0x1C：magic + 索引压缩长 u32@0x10 + 条目数 u32@0x14
+   + 数据区偏移 u32@0x18（与 core pak.c 同布局）。只读头判
+   magic，非 pak 直接跳过——散文件再大也不整读。 */
+#define PAK_HEADER_SIZE 0x1C
+static int pak_header_is_pak(const uint8_t *head)
+{
+    return memcmp(head, "GswSys PACK 2.0", 15) == 0 ||
+           memcmp(head, "OGS2 PACK 1.0", 13) == 0;
+}
+
+#ifndef _WIN32
+static uint32_t pak_rd32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* 索引区末端（头+索引，pak_open 马上要顺序读并拷出）：原版
+   索引压缩长非 0 用它、为 0 明文 count*0x28；重打包明文
+   count*0x30。钳到数据区偏移与文件大小内，坏头不预读数据区。 */
+static size_t pak_index_end(const uint8_t *head, size_t size)
+{
+    uint64_t end;
+    uint32_t data_off = pak_rd32le(head + 0x18);
+    if (memcmp(head, "OGS2 PACK 1.0", 13) == 0)
+        end = PAK_HEADER_SIZE + (uint64_t)pak_rd32le(head + 0x14) * 0x30u;
+    else if (pak_rd32le(head + 0x10))
+        end = PAK_HEADER_SIZE + pak_rd32le(head + 0x10);
+    else
+        end = PAK_HEADER_SIZE + (uint64_t)pak_rd32le(head + 0x14) * 0x28u;
+    if (end > size)
+        end = size;
+    if (data_off >= PAK_HEADER_SIZE && data_off < end)
+        end = data_off;
+    return (size_t)end;
+}
+#endif /* !_WIN32 */
+
+/* 打开一个 pak：先读头判 magic，是 pak 才 mmap(PROT_READ,
+   MAP_PRIVATE) 按需分页——不整包读入、不占堆，条目用到哪页
+   fault 哪页，内存紧时内核可直接回收干净页。mmap 失败（如
+   不支持映射的文件系统）退回整读。size 为 stat 大小（>=头）。
+   成功填 *out 并返回 1；非 pak/失败返回 0。Windows 无 mmap，
+   同样先判头再整读。 */
+static int pak_map(const char *path, size_t size, blob *out)
+{
+    uint8_t head[PAK_HEADER_SIZE];
+    out->data = NULL;
+    out->size = 0;
+    out->mapped = 0;
+#ifdef _WIN32
+    {
+        FILE *f = fopen(path, "rb");
+        size_t got = 0;
+        if (!f)
+            return 0;
+        if (fread(head, 1, sizeof(head), f) != sizeof(head) ||
+            !pak_header_is_pak(head)) {
+            fclose(f);
+            return 0;
+        }
+        fclose(f);
+        out->data = read_file(path, &got);
+        if (!out->data || got != size) {
+            free(out->data);
+            out->data = NULL;
+            return 0;
+        }
+        out->size = size;
+        return 1;
+    }
+#else
+    {
+        int fd = open(path, O_RDONLY);
+        size_t got = 0;
+        void *map;
+        if (fd < 0)
+            return 0;
+        while (got < sizeof(head)) {
+            ssize_t n = read(fd, head + got, sizeof(head) - got);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            got += (size_t)n;
+        }
+        if (got != sizeof(head) || !pak_header_is_pak(head)) {
+            close(fd);
+            return 0;
+        }
+        map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd); /* 映射独立持有文件，fd 可立即关 */
+        if (map == MAP_FAILED) {
+            size_t read_size = 0;
+            out->data = read_file(path, &read_size);
+            if (!out->data || read_size != size) {
+                free(out->data);
+                out->data = NULL;
+                return 0;
+            }
+            out->size = size;
+            return 1;
+        }
+        /* 按序流式：整包 SEQUENTIAL（条目顺序读时内核预读、
+           读过即弃，低内存）；WILLNEED 只给马上要拷出的索引
+           区按序预读，数据区不预读，条目用到才分页。 */
+#ifdef MADV_SEQUENTIAL
+        madvise(map, size, MADV_SEQUENTIAL);
+#endif
+#ifdef MADV_WILLNEED
+        madvise(map, pak_index_end(head, size), MADV_WILLNEED);
+#endif
+        out->data = (uint8_t *)map;
+        out->size = size;
+        out->mapped = 1;
+        return 1;
+    }
+#endif
 }
 
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
@@ -334,36 +478,41 @@ static void load_dir(shell *sh, const char *dir)
     while ((e = readdir(d)) != NULL) {
         char path[PATH_MAX];
         struct stat st;
-        uint8_t *data;
-        size_t size = 0;
+        blob pak;
+        size_t size;
         ogs2_pak_kind kind;
         if (e->d_name[0] == '.')
             continue;
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
             continue;
-        data = read_file(path, &size);
-        if (!data)
-            continue;
         if (strcmp(e->d_name, "font.atlas") == 0) {
-            if (sh->atlas.data ||
-                ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+            uint8_t *data;
+            size_t atlas_size = 0;
+            if (sh->atlas.data)
+                continue; /* 已有图集，后到根的不再读 */
+            data = read_file(path, &atlas_size);
+            if (data &&
+                ogs2_atlas_load(data, atlas_size, &sh->atlas) != OGS2_OK)
                 free(data);
             continue; /* atlas 持有 data，退出时释放 */
         }
-        if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
-            memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
-            sh->pak_count >= MAX_PAKS) {
-            free(data);
-            continue; /* 只认 PAK，散文件/存档跳过 */
-        }
+        /* 只认 PAK：先 stat 挡小文件/超大文件（32 位 size_t
+           装不下的不截断），再由 pak_map 读头判 magic 后 mmap，
+           散文件/存档只读 0x1C 字节头即跳过。 */
+        if (sh->pak_count >= MAX_PAKS || st.st_size < PAK_HEADER_SIZE)
+            continue;
+        size = (size_t)st.st_size;
+        if ((off_t)size != st.st_size)
+            continue;
+        if (!pak_map(path, size, &pak))
+            continue;
         kind = kind_for_name(e->d_name);
-        if (ogs2_engine_add_pak(sh->eng, kind, data, size) != OGS2_OK) {
-            free(data);
+        if (ogs2_engine_add_pak(sh->eng, kind, pak.data, size) != OGS2_OK) {
+            blob_release(&pak);
             continue;
         }
-        sh->paks[sh->pak_count].data = data;
-        sh->paks[sh->pak_count].size = size;
+        sh->paks[sh->pak_count] = pak;
         sh->pak_count++;
         if (kind == OGS2_PAK_SCR || kind == OGS2_PAK_CHS)
             sh->have_scr = 1;
@@ -606,7 +755,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     if (sh->audio_dev > 0)
         SDL_PauseAudioDevice(sh->audio_dev, 1);
     for (i = 0; i < sh->pak_count; i++)
-        free(sh->paks[i].data);
+        blob_release(&sh->paks[i]); /* mmap 的 munmap，勿 free */
     sh->pak_count = 0;
     sh->have_scr = 0;
     sh->has_chs = 0;
@@ -1144,6 +1293,51 @@ static void draw_launcher(shell *sh)
                   ogs2_rgb565(150, 150, 170), 1);
 }
 
+/* 加载画面：扫描/启动前先出窗贴一帧（与无游戏画面同配色），
+   慢磁盘上也不黑屏无响应。fb_copy 须已分配。 */
+static void present_loading(shell *sh, SDL_Renderer *ren,
+                            SDL_Texture *tex, SDL_Window *win)
+{
+    int win_w, win_h;
+    double scale;
+    SDL_Rect dst;
+    fill_rect(sh->fb_copy, 0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H,
+              ogs2_rgb565(24, 24, 64));
+    draw_text(sh->fb_copy, 60, 60, "OpenGsWin",
+              ogs2_rgb565(255, 255, 0), 3);
+    draw_text(sh->fb_copy, 60, 130, "Loading...",
+              ogs2_rgb565(255, 255, 255), 2);
+    SDL_GetWindowSize(win, &win_w, &win_h);
+    scale = win_w * OGS2_LOGICAL_H < win_h * OGS2_LOGICAL_W
+                ? (double)win_w / OGS2_LOGICAL_W
+                : (double)win_h / OGS2_LOGICAL_H;
+    dst.w = (int)(OGS2_LOGICAL_W * scale);
+    dst.h = (int)(OGS2_LOGICAL_H * scale);
+    dst.x = (win_w - dst.w) / 2;
+    dst.y = (win_h - dst.h) / 2;
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    SDL_RenderClear(ren);
+    SDL_UpdateTexture(tex, NULL, sh->fb_copy, OGS2_LOGICAL_W * 2);
+    SDL_RenderCopy(ren, tex, NULL, &dst);
+    SDL_RenderPresent(ren);
+    memcpy(sh->fb_prev, sh->fb_copy, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+}
+
+/* 加载期泵事件：让窗口完成映射/重绘、不被系统判无响应；
+   期间的按键/点按丢弃（免得进游戏后重放），只记住关窗请求，
+   加载完走正常清理退出。无窗（--list-games）直接返回 0。 */
+static int pump_loading_events(SDL_Window *win)
+{
+    SDL_Event ev;
+    int quit = 0;
+    if (!win)
+        return 0;
+    while (SDL_PollEvent(&ev))
+        if (ev.type == SDL_QUIT)
+            quit = 1;
+    return quit;
+}
+
 int main(int argc, char **argv)
 {
     shell sh;
@@ -1160,6 +1354,7 @@ int main(int argc, char **argv)
     int list_games = 0;
     long max_frames = -1;
     int i, running = 1;
+    int loading_quit = 0; /* 加载期关窗：加载完走正常清理退出 */
     Uint32 last;
 
     memset(&sh, 0, sizeof(sh));
@@ -1212,8 +1407,71 @@ int main(int argc, char **argv)
     if (!sh.games)
         return 1;
     ogs_launcher_list_init(sh.games);
-    for (i = 0; i < nroots - (game_dir_arg ? 1 : 0); i++)
+
+    /* 先出窗再扫描/启动：慢磁盘扫 game.ini、mmap pak、解封面
+       期间窗口已显示加载画面并泵事件，不黑屏无响应。只初始化
+       VIDEO，音频/手柄子系统等加载完再开（探测慢、不挡出窗）。
+       --list-games 是命令行模式，不出窗、不碰 SDL。 */
+    if (!list_games) {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+            return 1;
+        }
+#ifndef _WIN32
+        SDL_ShowCursor(SDL_DISABLE);
+#endif
+        win = SDL_CreateWindow("OpenGsWin", SDL_WINDOWPOS_CENTERED,
+                               SDL_WINDOWPOS_CENTERED, OGS2_LOGICAL_W,
+                               OGS2_LOGICAL_H,
+#ifdef _WIN32
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
+#else
+                               SDL_WINDOW_FULLSCREEN_DESKTOP |
+                                   SDL_WINDOW_SHOWN);
+#endif
+        if (!win) {
+            fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+            SDL_Quit();
+            return 1;
+        }
+        sh.win = win;
+#ifndef _WIN32
+        sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
+#endif
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+        if (!ren)
+            ren = SDL_CreateRenderer(win, -1, 0);
+        if (!ren) {
+            fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
+            SDL_DestroyWindow(win);
+            SDL_Quit();
+            return 1;
+        }
+        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB565,
+                                SDL_TEXTUREACCESS_STREAMING,
+                                OGS2_LOGICAL_W, OGS2_LOGICAL_H);
+        sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        if (!tex || !sh.fb_copy || !sh.fb_prev) {
+            if (!tex)
+                fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
+            SDL_DestroyTexture(tex);
+            SDL_DestroyRenderer(ren);
+            SDL_DestroyWindow(win);
+            SDL_Quit();
+            return 1;
+        }
+        memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+        sh.force_draw = 1;
+        SDL_ShowWindow(win);
+        present_loading(&sh, ren, tex, win);
+        loading_quit = pump_loading_events(win);
+    }
+
+    for (i = 0; i < nroots - (game_dir_arg ? 1 : 0); i++) {
         scan_root(&sh, roots[i]);
+        loading_quit |= pump_loading_events(win);
+    }
     /* exe 同目录平铺 pak（原版游戏文件夹形态），game/ 兼容保留；
        优先级高于 game/，低于显式 --game-dir */
     scan_flat(&sh, dir);
@@ -1224,6 +1482,7 @@ int main(int argc, char **argv)
     }
     if (game_dir_arg)
         scan_root(&sh, roots[nroots - 1]);
+    loading_quit |= pump_loading_events(win);
     ogs_launcher_finalize(sh.games);
     if (sh.games->error_count)
         fprintf(stderr, "launcher: %d bad game.ini skipped, last: %s\n",
@@ -1247,6 +1506,7 @@ int main(int argc, char **argv)
     }
 
     load_covers(&sh);
+    loading_quit |= pump_loading_events(win);
     load_launcher_atlas(&sh, roots, nroots);
     ogs_launcher_ui_init(&sh.ui, sh.games, OGS2_LOGICAL_W, OGS2_LOGICAL_H);
     if (game_id_arg) {
@@ -1255,6 +1515,10 @@ int main(int argc, char **argv)
         if (!e) {
             fprintf(stderr, "no such game id: %s (see --list-games)\n",
                     game_id_arg);
+            SDL_DestroyTexture(tex);
+            SDL_DestroyRenderer(ren);
+            SDL_DestroyWindow(win);
+            SDL_Quit();
             return 2;
         }
         launch_entry(&sh, e);
@@ -1285,79 +1549,47 @@ int main(int argc, char **argv)
                 ogs2_engine_status(sh.eng));
     }
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
-        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        return 1;
-    }
-    {
-        SDL_AudioSpec want, have;
-        SDL_AudioDeviceID dev;
-        memset(&want, 0, sizeof(want));
-        want.freq = OGS2_AUDIO_RATE;
-        want.format = AUDIO_S16SYS;
-        want.channels = 2;
-        want.samples = 1024;
-        want.callback = audio_cb;
-        want.userdata = &sh;
-        dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-        sh.audio_dev = dev;
-        if (dev > 0) {
-            ogs2_engine_apply_volume(sh.eng);
-            SDL_PauseAudioDevice(dev, 0);
-        } else {
-            fprintf(stderr, "SDL_OpenAudioDevice: %s (no sound)\n",
+    /* 窗口/渲染器/纹理/帧缓冲已在扫描前建好（先出窗）；这里
+       补开音频/手柄子系统。加载期关了窗则跳过主循环，走下方
+       正常清理（已启动的游戏照常 system_save）。 */
+    loading_quit |= pump_loading_events(win);
+    if (loading_quit)
+        running = 0;
+    if (running) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO |
+                              SDL_INIT_GAMECONTROLLER) != 0)
+            fprintf(stderr, "SDL_InitSubSystem: %s (no sound/pad)\n",
                     SDL_GetError());
+        {
+            SDL_AudioSpec want, have;
+            SDL_AudioDeviceID dev;
+            memset(&want, 0, sizeof(want));
+            want.freq = OGS2_AUDIO_RATE;
+            want.format = AUDIO_S16SYS;
+            want.channels = 2;
+            want.samples = 1024;
+            want.callback = audio_cb;
+            want.userdata = &sh;
+            dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+            sh.audio_dev = dev;
+            if (dev > 0) {
+                ogs2_engine_apply_volume(sh.eng);
+                SDL_PauseAudioDevice(dev, 0);
+            } else {
+                fprintf(stderr, "SDL_OpenAudioDevice: %s (no sound)\n",
+                        SDL_GetError());
+            }
         }
-    }
-#ifndef _WIN32
-    SDL_ShowCursor(SDL_DISABLE);
-#endif
-    win = SDL_CreateWindow("OpenGsWin", SDL_WINDOWPOS_CENTERED,
-                           SDL_WINDOWPOS_CENTERED, OGS2_LOGICAL_W,
-                           OGS2_LOGICAL_H,
-#ifdef _WIN32
-                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
-#else
-                           SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_SHOWN);
-#endif
-    if (!win) {
-        fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
-        return 1;
-    }
-    sh.win = win;
-#ifndef _WIN32
-    sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
-#endif
-    if (sh.started)
-        apply_saved_fullscreen(&sh);
-    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-    if (!ren)
-        ren = SDL_CreateRenderer(win, -1, 0);
-    if (!ren) {
-        fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
-        return 1;
-    }
-    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB565,
-                            SDL_TEXTUREACCESS_STREAMING,
-                            OGS2_LOGICAL_W, OGS2_LOGICAL_H);
-    if (!tex) {
-        fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
-        return 1;
-    }
-    for (i = 0; i < SDL_NumJoysticks(); i++) {
-        if (SDL_IsGameController(i)) {
-            pad = SDL_GameControllerOpen(i);
-            if (pad)
-                break;
+        for (i = 0; i < SDL_NumJoysticks(); i++) {
+            if (SDL_IsGameController(i)) {
+                pad = SDL_GameControllerOpen(i);
+                if (pad)
+                    break;
+            }
         }
+        if (sh.started)
+            apply_saved_fullscreen(&sh);
     }
-
-    sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    if (!sh.fb_copy || !sh.fb_prev)
-        return 1;
-    memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.force_draw = 1;
     last = SDL_GetTicks();
 
     while (running) {
@@ -1809,7 +2041,7 @@ int main(int argc, char **argv)
     free(sh.load_buf);
     ogs2_engine_free(sh.eng);
     for (i = 0; i < sh.pak_count; i++)
-        free(sh.paks[i].data);
+        blob_release(&sh.paks[i]); /* mmap 的 munmap，勿 free */
     ogs2_atlas_free(&sh.atlas);
     for (i = 0; i < OGS_LAUNCHER_MAX_GAMES; i++)
         ogs2_image_free(&sh.covers[i]);

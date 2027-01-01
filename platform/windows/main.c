@@ -49,6 +49,8 @@
 typedef struct {
     uint8_t *data;
     size_t size;
+    HANDLE file; /* mmap 时持有，NULL=堆内存 */
+    HANDLE map;
 } blob;
 
 typedef struct {
@@ -86,6 +88,7 @@ typedef struct {
     int saved_fullscreen;       /* opengswin.cfg 持久化的全屏偏好 */
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
+    int loading; /* 先出窗后加载期间挡输入 */
     int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
 } shell;
 
@@ -169,6 +172,50 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+/* pak 内存映射（千禧年老游戏思路：低内存/慢磁盘/单核）：
+   不再把几百 MB 整包读进 RAM，先读头判 magic，命中才映射，
+   条目用到哪页系统才读哪页；映射失败回退整读。 */
+static void blob_free(blob *b)
+{
+    if (b->map) {
+        UnmapViewOfFile(b->data);
+        CloseHandle(b->map);
+        CloseHandle(b->file);
+    } else
+        free(b->data);
+    b->data = NULL; b->size = 0; b->file = NULL; b->map = NULL;
+}
+static int blob_map_pak(const char *path, blob *b)
+{
+    uint8_t head[0x1C];
+    FILE *f = fopen(path, "rb");
+    LARGE_INTEGER sz;
+    memset(b, 0, sizeof(*b));
+    if (!f) return 0;
+    if (fread(head, 1, sizeof(head), f) != sizeof(head) ||
+        (memcmp(head, "GswSys PACK 2.0", 15) != 0 &&
+         memcmp(head, "OGS2 PACK 1.0", 13) != 0)) {
+        fclose(f);
+        return 0; /* 非 pak：只读了 28 字节就跳过 */
+    }
+    fclose(f);
+    b->file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL); /* 按序流式读，慢磁盘少寻道 */
+    if (b->file != INVALID_HANDLE_VALUE &&
+        GetFileSizeEx(b->file, &sz) && sz.QuadPart > 0) {
+        b->map = CreateFileMappingA(b->file, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (b->map) {
+            b->data = (uint8_t *)MapViewOfFile(b->map, FILE_MAP_READ, 0, 0, 0);
+            if (b->data) { b->size = (size_t)sz.QuadPart; return 1; }
+            CloseHandle(b->map); b->map = NULL;
+        }
+        CloseHandle(b->file); b->file = NULL;
+    } else if (b->file == INVALID_HANDLE_VALUE)
+        b->file = NULL;
+    b->data = read_file(path, &b->size); /* 老系统/特殊文件系统回退 */
+    return b->data != NULL;
 }
 
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
@@ -361,43 +408,34 @@ static void load_dir(shell *sh, const char *dir)
     do {
         char path[PATH_MAX];
         struct stat st;
-        uint8_t *data;
-        size_t size = 0;
+        blob b;
         ogs2_pak_kind kind;
         if (fd.cFileName[0] == '.')
             continue;
         snprintf(path, sizeof(path), "%s/%s", dir, fd.cFileName);
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
             continue;
-        data = read_file(path, &size);
-        if (!data)
-            continue;
         if (strcmp(fd.cFileName, "font.atlas") == 0) {
-            if (sh->atlas.data ||
-                ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
+            size_t size = 0;
+            uint8_t *data = sh->atlas.data ? NULL : read_file(path, &size);
+            if (data && ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
                 free(data);
             continue; /* atlas 持有 data，退出时释放 */
         }
-        if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
-            memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
-            sh->pak_count >= MAX_PAKS) {
-            free(data);
-            continue; /* 只认 PAK，散文件/存档跳过 */
-        }
+        if (sh->pak_count >= MAX_PAKS || !blob_map_pak(path, &b))
+            continue; /* 只认 PAK，散文件/存档只读头就跳过 */
         kind = kind_for_name(fd.cFileName);
-        if (ogs2_engine_add_pak(sh->eng, kind, data, size) != OGS2_OK) {
-            free(data);
+        if (ogs2_engine_add_pak(sh->eng, kind, b.data, b.size) != OGS2_OK) {
+            blob_free(&b);
             continue;
         }
-        sh->paks[sh->pak_count].data = data;
-        sh->paks[sh->pak_count].size = size;
-        sh->pak_count++;
+        sh->paks[sh->pak_count++] = b;
         if (kind == OGS2_PAK_SCR || kind == OGS2_PAK_CHS)
             sh->have_scr = 1;
         if (kind == OGS2_PAK_CHS)
             sh->has_chs = 1;
         fprintf(stderr, "pak %s kind=%d size=%lu\n", path, (int)kind,
-                (unsigned long)size);
+                (unsigned long)b.size);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 }
@@ -610,7 +648,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     int i;
     audio_pause(sh);
     for (i = 0; i < sh->pak_count; i++)
-        free(sh->paks[i].data);
+        blob_free(&sh->paks[i]);
     sh->pak_count = 0;
     sh->have_scr = 0;
     sh->has_chs = 0;
@@ -1973,6 +2011,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     shell *sh = g_sh;
     int lx, ly;
+    if (sh && sh->loading && msg != WM_PAINT && msg != WM_ERASEBKGND &&
+        msg != WM_SIZE && msg != WM_CLOSE && msg != WM_DESTROY)
+        return 0; /* 加载中只画黑窗/可关窗，输入不进空引擎 */
     switch (msg) {
     case WM_PAINT:
         paint(hwnd);
@@ -2177,6 +2218,70 @@ int main(int argc, char **argv)
         roots[nroots] = roots_buf[nroots];
         nroots++;
     }
+    /* 先出窗（千禧年老游戏思路）：双击立刻有窗口，黑窗+泵消息，
+       再慢慢扫目录/映射 pak；--list-games 是命令行模式不出窗。 */
+    sh.fb_copy = (uint16_t *)calloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H, 2);
+    sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+    if (!sh.fb_copy || !sh.fb_prev)
+        return 1;
+    memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+    sh.force_draw = 1;
+    if (!list_games) {
+        MSG msg;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = wnd_proc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hIcon = make_app_icon();
+        if (!wc.hIcon)
+            wc.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = "OpenGsWin";
+        if (!RegisterClassA(&wc)) {
+            fprintf(stderr, "RegisterClass failed\n");
+            return 1;
+        }
+        /* 顶部只有系统标准标题栏，无菜单栏（Tab 覆盖层替代；原版
+           有菜单栏资源 102/103 + 固定边框 0xCA0000，咱们保留可拖拽
+           缩放的 WS_THICKFRAME）。客户区精确 800x600：DPI 感知后用
+           AdjustWindowRectExForDpi 按当前 DPI 算边框/标题栏高，
+           不被系统虚拟化放大。窗口居中同原版。 */
+        wr.left = wr.top = 0;
+        wr.right = OGS2_LOGICAL_W;
+        wr.bottom = OGS2_LOGICAL_H;
+        {
+            HMODULE user32 = GetModuleHandleA("user32.dll");
+            typedef BOOL (WINAPI *adj_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+            typedef UINT (WINAPI *get_dpi_fn)(void);
+            adj_dpi_fn adj_dpi = user32 ? (adj_dpi_fn)(void *)
+                GetProcAddress(user32, "AdjustWindowRectExForDpi") : NULL;
+            get_dpi_fn get_dpi = user32 ? (get_dpi_fn)(void *)
+                GetProcAddress(user32, "GetDpiForSystem") : NULL;
+            if (!adj_dpi || !adj_dpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0,
+                                     get_dpi ? get_dpi() : 96))
+                AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
+        }
+        g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin",
+                                 WS_OVERLAPPEDWINDOW,
+                                 (GetSystemMetrics(SM_CXSCREEN) -
+                                  (wr.right - wr.left)) / 2,
+                                 (GetSystemMetrics(SM_CYSCREEN) -
+                                  (wr.bottom - wr.top)) / 2,
+                                 wr.right - wr.left,
+                                 wr.bottom - wr.top, NULL, NULL,
+                                 wc.hInstance, NULL);
+        if (!g_hwnd) {
+            fprintf(stderr, "CreateWindow failed\n");
+            return 1;
+        }
+        sh.loading = 1;
+        ShowWindow(g_hwnd, SW_SHOW);
+        UpdateWindow(g_hwnd);
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
     sh.games = (ogs_launcher_list *)calloc(1, sizeof(*sh.games));
     if (!sh.games)
         return 1;
@@ -2275,60 +2380,6 @@ int main(int argc, char **argv)
                 ogs2_engine_status(sh.eng));
     }
 
-    memset(&wc, 0, sizeof(wc));
-    wc.lpfnWndProc = wnd_proc;
-    wc.hInstance = GetModuleHandleA(NULL);
-    wc.hIcon = make_app_icon();
-    if (!wc.hIcon)
-        wc.hIcon = LoadIconA(NULL, IDI_APPLICATION);
-    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    wc.lpszClassName = "OpenGsWin";
-    if (!RegisterClassA(&wc)) {
-        fprintf(stderr, "RegisterClass failed\n");
-        return 1;
-    }
-    /* 顶部只有系统标准标题栏，无菜单栏（Tab 覆盖层替代；原版
-       有菜单栏资源 102/103 + 固定边框 0xCA0000，咱们保留可拖拽
-       缩放的 WS_THICKFRAME）。客户区精确 800x600：DPI 感知后用
-       AdjustWindowRectExForDpi 按当前 DPI 算边框/标题栏高，
-       不被系统虚拟化放大。窗口居中同原版。 */
-    wr.left = wr.top = 0;
-    wr.right = OGS2_LOGICAL_W;
-    wr.bottom = OGS2_LOGICAL_H;
-    {
-        HMODULE user32 = GetModuleHandleA("user32.dll");
-        typedef BOOL (WINAPI *adj_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
-        typedef UINT (WINAPI *get_dpi_fn)(void);
-        adj_dpi_fn adj_dpi = user32 ? (adj_dpi_fn)(void *)
-            GetProcAddress(user32, "AdjustWindowRectExForDpi") : NULL;
-        get_dpi_fn get_dpi = user32 ? (get_dpi_fn)(void *)
-            GetProcAddress(user32, "GetDpiForSystem") : NULL;
-        if (!adj_dpi || !adj_dpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0,
-                                 get_dpi ? get_dpi() : 96))
-            AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
-    }
-    g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin",
-                             WS_OVERLAPPEDWINDOW,
-                             (GetSystemMetrics(SM_CXSCREEN) -
-                              (wr.right - wr.left)) / 2,
-                             (GetSystemMetrics(SM_CYSCREEN) -
-                              (wr.bottom - wr.top)) / 2,
-                             wr.right - wr.left,
-                             wr.bottom - wr.top, NULL, NULL,
-                             wc.hInstance, NULL);
-    if (!g_hwnd) {
-        fprintf(stderr, "CreateWindow failed\n");
-        return 1;
-    }
-
-    sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.fb_prev = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    if (!sh.fb_copy || !sh.fb_prev)
-        return 1;
-    memset(sh.fb_copy, 0, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    memset(sh.fb_prev, 0xA5, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
-    sh.force_draw = 1;
     if (g_pending_title[0])
         SetWindowTextW(g_hwnd, g_pending_title);
     /* 首帧先备好再显示，避免首显黑底/先叠字（GPT 检查） */
@@ -2338,6 +2389,13 @@ int main(int argc, char **argv)
         const ogs2_fb *fb0 = ogs2_engine_frame(sh.eng);
         memcpy(sh.fb_copy, fb0->px,
                OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
+    }
+    sh.loading = 0;
+    if (!g_running) { /* 加载中关了窗 */
+        ogs2_engine_free(sh.eng);
+        for (i = 0; i < sh.pak_count; i++)
+            blob_free(&sh.paks[i]);
+        return 0;
     }
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
@@ -2435,7 +2493,7 @@ int main(int argc, char **argv)
     free(sh.load_buf);
     ogs2_engine_free(sh.eng);
     for (i = 0; i < sh.pak_count; i++)
-        free(sh.paks[i].data);
+        blob_free(&sh.paks[i]);
     ogs2_atlas_free(&sh.atlas);
     for (i = 0; i < OGS_LAUNCHER_MAX_GAMES; i++)
         ogs2_image_free(&sh.covers[i]);

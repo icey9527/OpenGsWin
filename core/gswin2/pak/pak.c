@@ -22,6 +22,60 @@ static const char ogs2_pak_magic[] = "GswSys PACK 2.0"; /* 15 字节 */
 static const char ogs2_repack_magic[] = "OGS2 PACK 1.0";
 #define OGS2_REPACK_ENTRY_SIZE 0x30u
 
+
+/* 名字哈希（核心共用，全端受益）：原线性扫近千条/次，启动与
+   运行期每图/每音都查；打开时按索引顺序建开放寻址表，
+   重名只留首条（与线性查找语义一致），表约 count*8 字节。 */
+static uint32_t pak_name_hash(const uint8_t *name, size_t max_len)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
+    for (i = 0; i < max_len && name[i]; i++) {
+        uint8_t c = name[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 'a' - 'A');
+        h = (h ^ c) * 16777619u;
+    }
+    return h;
+}
+static int pak_name_eq_fwd(const uint8_t *stored, const char *name);
+static void pak_build_hash(ogs2_pak *pak)
+{
+    size_t cap = 16, stride;
+    uint32_t i;
+    while (cap < (size_t)pak->count * 2)
+        cap *= 2;
+    pak->name_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!pak->name_hash)
+        return; /* 低内存分配失败回退线性查找 */
+    stride = pak->repacked ? OGS2_REPACK_ENTRY_SIZE : OGS2_PAK_ENTRY_SIZE;
+    for (i = 0; i < pak->count; i++) {
+        const uint8_t *e = pak->index + (size_t)i * stride;
+        size_t slot = pak_name_hash(e, OGS2_PAK_NAME_SIZE) & (cap - 1);
+        int dup = 0;
+        while (pak->name_hash[slot]) {
+            const uint8_t *o = pak->index +
+                (size_t)(pak->name_hash[slot] - 1) * stride;
+            char tmp[OGS2_PAK_NAME_SIZE + 1];
+            size_t n = 0;
+            while (n < OGS2_PAK_NAME_SIZE && e[n]) { tmp[n] = (char)e[n]; n++; }
+            tmp[n] = '\0';
+            if (pak_name_eq_fwd(o, tmp)) { dup = 1; break; }
+            slot = (slot + 1) & (cap - 1);
+        }
+        if (!dup)
+            pak->name_hash[slot] = i + 1;
+    }
+    /* cap 存进表外不可见处：用 cache_cap 无关字段不合适，
+       改由 count 推导（查找时同样算法） */
+}
+static size_t pak_hash_cap(uint32_t count)
+{
+    size_t cap = 16;
+    while (cap < (size_t)count * 2)
+        cap *= 2;
+    return cap;
+}
+
 static ogs2_err repack_open(const uint8_t *data, size_t size, ogs2_pak *pak)
 {
     uint32_t count = ogs2_rd32(data + 0x14);
@@ -55,6 +109,7 @@ static ogs2_err repack_open(const uint8_t *data, size_t size, ogs2_pak *pak)
     pak->data_off = data_off;
     pak->repacked = 1;
     pak->cache_index = 0xFFFFFFFFu;
+    pak_build_hash(pak);
     return OGS2_OK;
 }
 
@@ -131,6 +186,7 @@ ogs2_err ogs2_pak_open(const uint8_t *data, size_t size, ogs2_pak *pak)
     pak->count = count;
     pak->data_off = data_off;
     pak->index = index;
+    pak_build_hash(pak);
     return OGS2_OK;
 
 fail:
@@ -146,6 +202,7 @@ void ogs2_pak_close(ogs2_pak *pak)
         return;
     free(pak->index);
     free(pak->cache);
+    free(pak->name_hash);
     memset(pak, 0, sizeof(*pak));
 }
 
@@ -206,7 +263,7 @@ ogs2_err ogs2_pak_entry_at(const ogs2_pak *pak, uint32_t index,
     return OGS2_OK;
 }
 
-static int ogs2_pak_name_eq(const uint8_t *stored, const char *name)
+static int pak_name_eq_fwd(const uint8_t *stored, const char *name)
 {
     for (size_t pos = 0; pos < OGS2_PAK_NAME_SIZE; pos++) {
         uint8_t ca = stored[pos], cb = (uint8_t)name[pos];
@@ -231,8 +288,20 @@ ogs2_err ogs2_pak_find(const ogs2_pak *pak, const char *name,
     if (pak->count && !pak->index)
         return OGS2_ERR_INVAL;
     stride = pak->repacked ? OGS2_REPACK_ENTRY_SIZE : OGS2_PAK_ENTRY_SIZE;
+    if (pak->name_hash) {
+        size_t cap = pak_hash_cap(pak->count);
+        size_t slot = pak_name_hash((const uint8_t *)name,
+                                    OGS2_PAK_NAME_SIZE) & (cap - 1);
+        while (pak->name_hash[slot]) {
+            uint32_t index = pak->name_hash[slot] - 1;
+            if (pak_name_eq_fwd(pak->index + (size_t)index * stride, name))
+                return ogs2_pak_entry_at(pak, index, entry);
+            slot = (slot + 1) & (cap - 1);
+        }
+        return OGS2_ERR_RANGE;
+    }
     for (uint32_t index = 0; index < pak->count; index++) {
-        if (ogs2_pak_name_eq(pak->index + (size_t)index * stride, name))
+        if (pak_name_eq_fwd(pak->index + (size_t)index * stride, name))
             return ogs2_pak_entry_at(pak, index, entry);
     }
     return OGS2_ERR_RANGE;

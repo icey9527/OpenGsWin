@@ -23,6 +23,8 @@ typedef struct ogs2_pak {
     uint8_t *cache; /* 重打包单条目解压缓存 */
     size_t cache_cap;
     uint32_t cache_index; /* UINT32_MAX=空 */
+    uint32_t *name_hash;  /* 名字哈希表（条目号+1，0=空），查找 O(1)；
+                             打开时按序建表，全端共用；NULL=线性查找 */
 } ogs2_pak;
 
 typedef struct ogs2_pak_entry {
