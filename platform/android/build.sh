@@ -7,7 +7,13 @@ cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 [ -n "$SDK" ] || { echo "ANDROID_HOME not set" >&2; exit 1; }
-NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)
+# 新 NDK 已删 API19 目标：挑含 armv7a-linux-androideabi19-clang 的
+NDK=""
+for d in $(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V); do
+    if ls "$d"/toolchains/llvm/prebuilt/*/bin/armv7a-linux-androideabi19-clang >/dev/null 2>&1; then
+        NDK=$d; break
+    fi
+done
 BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)
 PLATFORM=$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1)
 [ -n "$NDK" ] && [ -n "$BT" ] && [ -n "$PLATFORM" ] || {
