@@ -8,6 +8,7 @@
 #include "ogs2_engine.h"
 #include "ogs_launcher.h"
 #include "ogs_gswin5.h"
+#include "ogs_shell_cfg.h"
 
 /* iOS 壳：手动内存管理，不用 ARC/AutoLayout/Swift。
    资源根（低->高优先）：bundle game/、Documents 根平铺 pak、
@@ -57,6 +58,12 @@
     CFTimeInterval _flashUntil;
     UIView *_menuPanel;
     NSMutableArray *_menuButtons;
+    NSMutableArray *_menuCmdButtons;
+    UILabel *_menuTitleLabel;
+    UIButton *_menuHoldBtn;
+    UIButton *_menuListBtn;
+    UIButton *_menuExitBtn;
+    int _menuLang; /* 壳菜单语言 zh/ja/en，存 Documents/opengswin.cfg */
     NSMutableArray *_saveSlotButtons;
     NSMutableArray *_loadSlotButtons;
     NSMutableArray *_choiceButtons;
@@ -1279,6 +1286,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     _choiceLabels = [[NSMutableArray alloc] init];
     _backlogLabels = [[NSMutableArray alloc] init];
     _menuButtons = [[NSMutableArray alloc] init];
+    _menuCmdButtons = [[NSMutableArray alloc] init];
     _saveSlotButtons = [[NSMutableArray alloc] init];
     _loadSlotButtons = [[NSMutableArray alloc] init];
     _rgba = (uint32_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 4);
@@ -1289,6 +1297,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                                                 NSUserDomainMask, YES)
                objectAtIndex:0];
     _docsDir = [docs retain];
+    [self loadShellCfg];
     _bundleGameDir = [[[[NSBundle mainBundle] resourcePath]
                           stringByAppendingPathComponent:@"game"] retain];
     /* 扫描游戏：bundle game/ -> Documents 根平铺 -> Documents/game/
@@ -2291,25 +2300,93 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     return btn;
 }
 
+- (NSString *)menuStr:(int)item
+{
+    return [NSString stringWithUTF8String:ogs_menu_str(_menuLang, item)];
+}
+- (void)loadShellCfg
+{
+    NSString *path = [_docsDir stringByAppendingPathComponent:
+        @"opengswin.cfg"];
+    NSString *text = [NSString stringWithContentsOfFile:path
+        encoding:NSUTF8StringEncoding error:NULL];
+    char buf[16];
+    _menuLang = OGS_MENU_LANG_ZH;
+    if (text && ogs_cfg_get([text UTF8String], "menu_language",
+                            buf, sizeof(buf)))
+        _menuLang = ogs_menu_lang_from_code(buf);
+}
+- (void)saveShellCfg
+{
+    NSString *path = [_docsDir stringByAppendingPathComponent:
+        @"opengswin.cfg"];
+    NSString *text = [NSString stringWithFormat:
+        @"# OpenGsWin shell settings\nmenu_language=%s\n",
+        ogs_menu_lang_code(_menuLang)];
+    [text writeToFile:path atomically:YES
+             encoding:NSUTF8StringEncoding error:NULL];
+}
+- (void)menuLanguage
+{
+    _menuLang = (_menuLang + 1) % 3;
+    [self saveShellCfg];
+    [self refreshMenuTitles];
+}
+
 - (void)refreshMenuTitles
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
     NSArray *titles = [NSArray arrayWithObjects:
-        [NSString stringWithFormat:@"编码: %@",
+        [NSString stringWithFormat:@"%@: %@",
+            [self menuStr:OGS_MI_ENCODING],
             s->encoding == OGS2_ENCODING_CP932 ? @"CP932" :
             s->encoding == OGS2_ENCODING_CP936 ? @"CP936" : @"UTF-8"],
-        [NSString stringWithFormat:@"文字速度: %d ms/字",
+        [NSString stringWithFormat:@"%@: %d ms",
+            [self menuStr:OGS_MI_SPEED],
             (int[]){0, 20, 40, 60}[s->text_speed_level < 0 ? 0 :
                 s->text_speed_level > 3 ? 3 : s->text_speed_level]],
-        [NSString stringWithFormat:@"缩放: %@",
-            s->scale == OGS2_SCALE_INTEGER ? @"整数倍" : @"等比铺满"],
-        [NSString stringWithFormat:@"音量: %d", s->volume],
-        @"关闭", nil];
+        [NSString stringWithFormat:@"%@: %@",
+            [self menuStr:OGS_MI_SCALE],
+            [NSString stringWithUTF8String:
+                s->scale == OGS2_SCALE_INTEGER
+                    ? ogs_menu_integer[_menuLang]
+                    : ogs_menu_fit[_menuLang]]],
+        [NSString stringWithFormat:@"%@: %d",
+            [self menuStr:OGS_MI_VOLUME], s->volume],
+        [NSString stringWithFormat:@"%@: %@",
+            [self menuStr:OGS_MI_LANGUAGE],
+            [NSString stringWithUTF8String:
+                ogs_menu_lang_name[_menuLang]]],
+        _menuLang == OGS_MENU_LANG_JA ? @"閉じる" :
+        _menuLang == OGS_MENU_LANG_EN ? @"Close" : @"关闭", nil];
     NSUInteger i;
     for (i = 0; i < [titles count] && i < [_menuButtons count]; i++)
         [[_menuButtons objectAtIndex:i]
             setTitle:[titles objectAtIndex:i]
             forState:UIControlStateNormal];
+    {
+        static const int cmdItems[11] = {
+            OGS_MI_AUTO, OGS_MI_SKIP, OGS_MI_SAVE, OGS_MI_LOAD,
+            OGS_MI_GAME_SETTINGS, OGS_MI_BACKLOG, OGS_MI_HIDE,
+            OGS_MI_TITLE, OGS_MI_QUICK_SAVE, OGS_MI_QUICK_LOAD,
+            OGS_MI_GALLERY };
+        for (i = 0; i < [_menuCmdButtons count] && i < 11; i++)
+            [[_menuCmdButtons objectAtIndex:i]
+                setTitle:[self menuStr:cmdItems[i]]
+                forState:UIControlStateNormal];
+        if (_menuTitleLabel)
+            [_menuTitleLabel setText:[NSString stringWithUTF8String:
+                ogs_menu_title[_menuLang]]];
+        if (_menuHoldBtn)
+            [_menuHoldBtn setTitle:[self menuStr:OGS_MI_HOLD_FF]
+                          forState:UIControlStateNormal];
+        if (_menuListBtn)
+            [_menuListBtn setTitle:[self menuStr:OGS_MI_GAME_LIST]
+                          forState:UIControlStateNormal];
+        if (_menuExitBtn)
+            [_menuExitBtn setTitle:[self menuStr:OGS_MI_QUIT]
+                          forState:UIControlStateNormal];
+    }
     for (i = 0; i < [_saveSlotButtons count]; i++) {
         /* 存在判定与读档同源（含旧平铺迁移位置），不显示假空槽；
            GsWin5 无落盘槽位，标题用 —，点按说明快照现状 */
@@ -2334,11 +2411,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (created) {
         UIButton *btn;
         CGFloat panelH = [[self view] bounds].size.height - 50;
-        if (panelH > 520) panelH = 520;
+        if (panelH > 628) panelH = 628;
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 260, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 520)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 628)];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.94]];
         [[_menuPanel layer] setCornerRadius:10];
@@ -2349,13 +2426,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         { /* 标题 + build（小字，真机核对版本） */
             UILabel *title = [[UILabel alloc]
                 initWithFrame:CGRectMake(14, 8, 150, 24)];
-            [title setText:@"系统菜单"];
+            _menuTitleLabel = title;
+            [title setText:[NSString stringWithUTF8String:
+                ogs_menu_title[_menuLang]]];
             [title setTextColor:[UIColor colorWithRed:0.91 green:0.86
                                                   blue:0.75 alpha:1]];
             [title setBackgroundColor:[UIColor clearColor]];
             [title setFont:[UIFont systemFontOfSize:17]];
             [_menuPanel addSubview:title];
-            [title release];
             UILabel *buildLabel = [[UILabel alloc]
                 initWithFrame:CGRectMake(150, 12, 100, 20)];
             [buildLabel setText:[self buildHash]];
@@ -2375,6 +2453,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         btn = [self menuButton:@"" y:124 action:@selector(menuScale)];
         [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
         btn = [self menuButton:@"" y:166 action:@selector(menuVolume)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:208 action:@selector(menuLanguage)];
         [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
         /* 常用命令两列：只留有用项。删：重播logo/首运行重置
            （诊断）、上一选择肢、4 槽存读按钮（与存档画面重复）。 */
@@ -2397,15 +2477,17 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
                 [cb setFrame:CGRectMake(10 + (ci % 2) * 125,
-                                        214 + (ci / 2) * 42, 115, 36)];
+                                        256 + (ci / 2) * 42, 115, 36)];
                 [self styleShellButton:cb];
                 [cb addTarget:self action:acts[ci]
              forControlEvents:UIControlEventTouchUpInside];
                 [_menuPanel addSubview:cb];
+                [_menuCmdButtons addObject:cb];
             }
             UIButton *hold = [UIButton buttonWithType:UIButtonTypeCustom];
             [hold setTitle:@"按住快进" forState:UIControlStateNormal];
-            [hold setFrame:CGRectMake(10, 466, 240, 36)];
+            _menuHoldBtn = hold;
+            [hold setFrame:CGRectMake(10, 508, 240, 36)];
             [self styleShellButton:hold];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
@@ -2415,15 +2497,17 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"返回游戏列表" y:508
+        btn = [self menuButton:@"" y:550
                         action:@selector(returnToLauncher)];
-        [btn setFrame:CGRectMake(10, 508, 115, 36)];
+        _menuListBtn = btn;
+        [btn setFrame:CGRectMake(10, 550, 115, 36)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"退出游戏" y:508
+        btn = [self menuButton:@"" y:550
                         action:@selector(cmdExit)];
-        [btn setFrame:CGRectMake(135, 508, 115, 36)];
+        _menuExitBtn = btn;
+        [btn setFrame:CGRectMake(135, 550, 115, 36)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"" y:550 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"" y:592 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];

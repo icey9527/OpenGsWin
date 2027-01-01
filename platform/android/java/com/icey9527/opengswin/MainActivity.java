@@ -23,6 +23,8 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,11 +75,49 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     /* 折叠菜单 */
     private boolean menuOpen;
-    private static final String[] MENU_LABELS = {
-        "编码", "文字速度", "缩放", "音量", "自动阅读", "跳过",
-        "存档画面", "读档画面", "原版设置", "回想", "隐藏窗口",
-        "回标题", "游戏列表/重新扫描", "关闭菜单"
+    /* 壳菜单语言 zh/ja/en，默认中文，存 opengswin.cfg */
+    private int menuLang = 0;
+    private File cfgFile;
+    private static final String[][] MENU_LABELS = {
+        { "文字编码", "文字速度", "画面缩放", "主音量", "自动阅读",
+          "跳过", "存档画面", "读档画面", "原版游戏设置", "回想",
+          "隐藏窗口", "回标题", "游戏列表/重新扫描", "菜单语言",
+          "关闭菜单" },
+        { "文字コード", "文字速度", "画面スケール", "主音量", "オート",
+          "スキップ", "セーブ画面", "ロード画面", "原版ゲーム設定",
+          "バックログ", "ウィンドウ非表示", "タイトルへ",
+          "ゲーム一覧/再スキャン", "メニュー言語", "閉じる" },
+        { "Encoding", "Text speed", "Scale", "Volume", "Auto",
+          "Skip", "Save", "Load", "Game settings", "Backlog",
+          "Hide window", "Title", "Game list / rescan",
+          "Menu language", "Close" }
     };
+    private static final String[] LANG_NAMES = {"中文", "日本語", "English"};
+    private static final String[] LANG_CODES = {"zh", "ja", "en"};
+    private void loadShellCfg() {
+        try {
+            FileInputStream in = new FileInputStream(cfgFile);
+            byte[] buf = new byte[4096];
+            int n = in.read(buf); in.close();
+            String text = new String(buf, 0, Math.max(0, n), "UTF-8");
+            for (String line : text.split("\n")) {
+                String t = line.trim();
+                if (t.startsWith("menu_language=")) {
+                    String v = t.substring(14).trim();
+                    for (int i = 0; i < 3; i++)
+                        if (LANG_CODES[i].equals(v)) menuLang = i;
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+    private void saveShellCfg() {
+        try {
+            FileOutputStream out = new FileOutputStream(cfgFile);
+            out.write(("# OpenGsWin shell settings\nmenu_language="
+                + LANG_CODES[menuLang] + "\n").getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {}
+    }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -105,6 +145,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         List<String> roots = new ArrayList<String>();
         List<String> flats = new ArrayList<String>();
         File extFiles = getExternalFilesDir(null);
+        cfgFile = new File(extFiles != null ? extFiles : getFilesDir(),
+                           "opengswin.cfg");
+        loadShellCfg();
         String ext = Environment.getExternalStorageDirectory().getAbsolutePath();
         if (extFiles != null) roots.add(new File(extFiles, "game").getAbsolutePath());
         roots.add(ext + "/Documents/OpenGsWin/game");
@@ -357,7 +400,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         float w = Math.min(viewW * 0.72f, 460f * getResources()
                              .getDisplayMetrics().density);
         float itemH = 44f * getResources().getDisplayMetrics().density;
-        float h = itemH * MENU_LABELS.length + 16;
+        float h = itemH * MENU_LABELS[menuLang].length + 16;
         if (h > viewH - 16) h = viewH - 16;
         return new RectF((viewW - w) / 2f, (viewH - h) / 2f,
                          (viewW + w) / 2f, (viewH + h) / 2f);
@@ -372,18 +415,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         c.drawRoundRect(panel, 12, 12, p);
         p.setStyle(Paint.Style.FILL);
         String[] state = nativeMenuState().split("\\|", -1);
-        float itemH = (panel.height() - 16) / MENU_LABELS.length;
+        float itemH = (panel.height() - 16) / MENU_LABELS[menuLang].length;
         p.setTextSize(Math.min(20f * getResources().getDisplayMetrics().density,
                                itemH * 0.55f));
-        for (int i = 0; i < MENU_LABELS.length; i++) {
-            String label = MENU_LABELS[i];
+        for (int i = 0; i < MENU_LABELS[menuLang].length; i++) {
+            String label = MENU_LABELS[menuLang][i];
+            if (i == 13) label += ": " + LANG_NAMES[menuLang];
             if (state.length >= 6) {
                 if (i == 0) label += "：" + state[0];
                 else if (i == 1) label += "：" + state[1];
                 else if (i == 2) label += "：" + state[2];
                 else if (i == 3) label += "：" + state[3];
-                else if (i == 4) label += "：" + ("1".equals(state[4]) ? "开" : "关");
-                else if (i == 5) label += "：" + ("1".equals(state[5]) ? "开" : "关");
+                else if (i == 4 || i == 5) {
+                    boolean on = "1".equals(state[i]);
+                    label += ": " + (menuLang == 2 ? (on ? "On" : "Off")
+                        : menuLang == 1 ? (on ? "オン" : "オフ")
+                        : (on ? "开" : "关"));
+                }
             }
             p.setColor(Color.WHITE);
             c.drawText(label, panel.left + 24,
@@ -393,11 +441,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean menuTap(float x, float y) {
         RectF panel = menuPanelRect();
         if (!panel.contains(x, y)) { menuOpen = false; return true; }
-        float itemH = (panel.height() - 16) / MENU_LABELS.length;
+        float itemH = (panel.height() - 16) / MENU_LABELS[menuLang].length;
         int idx = (int) ((y - panel.top - 8) / itemH);
-        if (idx < 0 || idx >= MENU_LABELS.length) return true;
-        if (idx == MENU_LABELS.length - 1) menuOpen = false;
-        else {
+        if (idx < 0 || idx >= MENU_LABELS[menuLang].length) return true;
+        if (idx == MENU_LABELS[menuLang].length - 1) menuOpen = false;
+        else if (idx == 13) { /* 菜单语言：Java 侧切换存 cfg */
+            menuLang = (menuLang + 1) % 3;
+            saveShellCfg();
+        } else {
             nativeMenu(idx);
             if (idx >= 6) menuOpen = false; /* 系统画面/列表关面板 */
         }
