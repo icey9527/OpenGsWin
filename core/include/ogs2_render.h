@@ -139,6 +139,33 @@ void ogs2_fb_blit_rect_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
                                     int dx, int dy, int dw, int dh,
                                     int sx, int sy, int sw, int sh,
                                     int global_alpha);
+/* 马赛克贴图（原版 mode 0x20000/0x20001，worker 0x430a70->
+   0x4334d0/0x4335c0）：block×block 块取左上像素填充，alpha 为
+   全局混合（0x20000 不透明传 255），block<=1 等价普通贴图。 */
+void ogs2_fb_blit_rect_mosaic_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int sx, int sy,
+                                    int w, int h, int global_alpha,
+                                    int block);
+/* dst = base + src*alpha/256 饱和加算整帧（原版 mode2 查表
+   FUN_00435e60 kind1：dst+src*a/256，EFFECT 24-27）。 */
+void ogs2_fb_add_blend(ogs2_fb *dst, const ogs2_fb *base,
+                       const ogs2_fb *src, int alpha);
+/* dst = base*(1-alpha/256 + alpha*src/65280) 整帧乘法
+   （原版 mode4 查表 kind3，EFFECT 62/63 掩膜面 src）。src 为
+   图（掩膜），尺寸不足处 src 按 255。 */
+void ogs2_fb_multiply_blend(ogs2_fb *dst, const ogs2_fb *base,
+                            const ogs2_image *src, int alpha);
+/* 径向波纹（原版 mode 0x400000/0x400001，worker 0x431aa0->
+   0x4347e0/0x434910，距离/角度表 FUN_0042bf30）：dst 先取
+   base（NULL 则保留 dst），再以 alpha 把 src 按径向位移
+   r'=sin((dist+phase)*freq)*amp 采样混合；src 越界像素不画。
+   alpha>=255 不透明。中心为帧中心。 */
+void ogs2_fb_radial_blend(ogs2_fb *dst, const ogs2_fb *base,
+                          const ogs2_fb *src, int alpha, int amp,
+                          int phase, int freq);
+/* 逐行正弦横移（EFFECT 106 handler 0x423040）：dst 每行取
+   src 同行横移 cur*sin((cur%360+2y) 度)，移出部分填黑。 */
+void ogs2_fb_row_wave(ogs2_fb *dst, const ogs2_fb *src, int cur);
 /* dst = src 按 alpha 0..255 与纯色混合（淡入/淡出/压暗）。 */
 void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
                          uint16_t color, int alpha);

@@ -285,6 +285,11 @@ struct ogs2_engine {
     int effect_rect_x, effect_rect_y; /* 转场 dst 矩形（FUN_00420610 this+0x58） */
     int effect_rect_w, effect_rect_h; /* <=0 = 全帧（EFFECT/84/87 段） */
     int effect_accum_ms;
+    int effect_work_cur;      /* 累积型特效已应用到的 cur（target_fb
+                                 作显示面工作缓冲，32/37/42/43/68/69） */
+    int effect_work_valid;
+    int effect_work_jump;     /* 点按跳终帧：原版只以终帧参数画一次，
+                                 不补齐中间累积步（FUN_00421600 +0x18） */
     /* ANIM(244) 状态（handler sub_407770 / update sub_40be70） */
     int anim_active;        /* 阻塞 VM 的动画进行中 */
     int anim_type, anim_p2, anim_p3, anim_p4;
@@ -386,7 +391,6 @@ struct ogs2_engine {
     int backlog_ev;    /* 进入时 EV 背景（条目 x=150，否则 210） */
     int backlog_dedup_next; /* 读档后首条去重（原版 e40/FUN_00414860） */
     int backlog_drag;       /* 滚动条拖动中（原版 FUN_0040ced0/cf60） */
-    int touch_mode;         /* 触屏适配开关（壳层开，桌面关） */
     int backlog_hold_dir;   /* 箭头按住：-1 向旧 +1 向新 0 无 */
     int backlog_hold_accum_ms;
     int backlog_hold_countdown; /* 重复倒计时帧（初值10） */
@@ -2054,6 +2058,26 @@ static int effect_is_shake(int type)
     return type >= 100 && type <= 106;
 }
 
+/* 累积型：handler 每帧在保留的显示面上再贴一层、不恢复快照
+   （32 模糊 alpha、37 马赛克 alpha、42 径向 alpha、43 缩放
+   alpha32、68/69 缩放加算，update handler 汇编确证）。移植以
+   target_fb 作工作缓冲逐 cur 应用，渲染重合成不重复贴。 */
+static int effect_is_cumulative(int type)
+{
+    return type == 32 || type == 37 || type == 42 || type == 43 ||
+           type == 68 || type == 69;
+}
+
+/* 终态显示面 != 新场景、原版保留至下次重绘的类型：23/91 黑、
+   24-27 加算终态、29 模糊128、34 马赛克64、39 径向、累积型、
+   60-69。终帧转 hold6 保留（effect_finish_partial_preserve）。 */
+static int effect_retains_final(int type)
+{
+    return type == 23 || (type >= 24 && type <= 27) || type == 29 ||
+           type == 34 || type == 39 || type == 91 ||
+           (type >= 60 && type <= 69) || effect_is_cumulative(type);
+}
+
 /* 终态保留：11/13/88/89 停黑、15/17 停白、82/83 停压暗160、
    84 停压暗128、20/21/92 掩膜终态；其余终态为新画面全亮不保留。
    BG/新 EFFECT 时清除。hold 只作用于 effect_rect（原版填色/贴图
@@ -2392,7 +2416,17 @@ static void start_effect_rect(ogs2_engine *eng, int type, int flag,
     effect_snapshot_display(eng, was_hold6);
     eng->anim_snap = 0; /* prev_fb 改作转场快照 */
     eng->effect_type = type;
-    eng->effect_retain_final = type >= 60 && type <= 69;
+    eng->effect_retain_final = effect_retains_final(type);
+    eng->effect_work_valid = 0;
+    eng->effect_work_jump = 0;
+    if (effect_is_cumulative(type) && !eng->effect_target_valid) {
+        /* 工作缓冲起点=转场前显示面（快照 prev_fb） */
+        memcpy(eng->target_fb.px, eng->prev_fb.px,
+               (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H *
+                   sizeof(uint16_t));
+        eng->effect_work_cur = cur;
+        eng->effect_work_valid = 1;
+    }
     /* 首帧即推进一帧 (与 ANIM anim_start 同): 原版 update handler
        先 cur+=step 再绘制, cur 初值不单独停一帧; 旧实现首帧停在
        初值且再等满 25ms, 全程多一帧。 */
@@ -2514,8 +2548,9 @@ static void anim_apply(ogs2_engine *eng)
         break;
     case 4:
     case 10:
-        /* type10 原版径向模糊（mode 0x400001）未确证，只做
-           黑底 alpha 淡入/淡出，不冒充径向。 */
+        /* type10 原版径向波纹（FUN_0040be70 case10: 黑填 slot0
+           矩形 + mode0x400001 alpha=t 振幅(256-t)/16 频率6）,
+           合成在 BG 绘制处。 */
         eng->bg_alpha = clamp255(t);
         eng->bg_black = eng->anim_type == 10;
         break;
@@ -4405,26 +4440,6 @@ static void backlog_scroll(ogs2_engine *eng, int dir)
     }
 }
 
-/* backlog 箭头命中：原版上 (760..775,78..93) 下 (760..775,
-   353..368) 仅 16x16，触屏扩张到右列大区（视觉不变）：
-   上 x>=724,y44..116；下 x>=724,y332..404。中间 x>=724
-   为滚动条列，点按不退出防误触拖动区。返回 -1 上 +1 下 0 无。 */
-static int backlog_arrow_hit(const ogs2_engine *eng, int x, int y)
-{
-    if (eng->touch_mode) {
-        if (x >= 724 && x < 800 && y >= 44 && y < 116)
-            return -1;
-        if (x >= 724 && x < 800 && y >= 332 && y < 404)
-            return 1;
-        return 0;
-    }
-    if (x >= 760 && x <= 775 && y >= 78 && y <= 93)
-        return -1;
-    if (x >= 760 && x <= 775 && y >= 353 && y <= 368)
-        return 1;
-    return 0;
-}
-
 static int backlog_arrow_can(const ogs2_engine *eng, int dir)
 {
     if (eng->backlog_count < 3)
@@ -5694,7 +5709,11 @@ void ogs2_engine_press(ogs2_engine *eng, int x, int y)
         return;
     if (eng->backlog_active && !eng->waiting_title &&
         !eng->sysg400_active) {
-        int dir = backlog_arrow_hit(eng, x, y);
+        int dir = 0;
+        if (x >= 760 && x <= 775 && y >= 78 && y <= 93)
+            dir = -1;
+        else if (x >= 760 && x <= 775 && y >= 353 && y <= 368)
+            dir = 1;
         if (dir && backlog_arrow_can(eng, dir)) {
             backlog_scroll(eng, dir); /* 点击边沿先滚一格 */
             eng->backlog_hold_dir = dir;
@@ -5712,10 +5731,7 @@ void ogs2_engine_press(ogs2_engine *eng, int x, int y)
     if (eng->backlog_active && !eng->waiting_title &&
         !eng->sysg400_active && eng->backlog_count > 3) {
         int ty = 316 - eng->backlog_page * 204 / (eng->backlog_count - 3);
-        /* 触屏拇指命中扩张（原版 23x23）：右列 x>=728、上下各扩 14 */
-        if (eng->touch_mode
-                ? (x >= 728 && x < 800 && y >= ty - 16 && y < ty + 37)
-                : (x > 756 && x < 779 && y > ty - 2 && y < ty + 21)) {
+        if (x > 756 && x < 779 && y > ty - 2 && y < ty + 21) {
             eng->backlog_drag = 1;
             eng->backlog_drag_y = y;
             eng->backlog_drag_page = eng->backlog_page;
@@ -5917,9 +5933,6 @@ static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
         (int64_t)y < (int64_t)c->y - 8 ||
         (int64_t)y >= (int64_t)c->y + c->h + 8)
         return 0; /* 触屏命中扩张，alpha 判定仍按原矩形内坐标钳制 */
-    if (eng->touch_mode)
-        return 1; /* 触屏矩形命中：文字 chip 笔画间透明处按下也应
-                     显悬停/说明文（原版 alpha/色键命中手指易落空） */
     if (eng->menu_flags & 0x10000000)
         return 1; /* 矩形命中 */
     if (eng->has_menu_atlas) {
@@ -6283,43 +6296,40 @@ sysg400_close(eng);
 return;
 }
 if (eng->backlog_active) {
-/* 原版 FUN_0040ccxx：上箭头向旧、下箭头向新；条目命中
-   (x0,x0+528)x[64+104i,+104) 且有语音才重播（FUN_0040d500）；
-   左键不退出。触屏适配（呈现不变）：箭头命中扩张，下箭头
-   在最新页点按=退出；滚动条列与无语音条目区点按无动作
-   防误触；其余空白（左/上/下/右下窗口区）单指点按退出，
-   不必长按/双指。双指/长按取消退出保留。 */
+/* 原版 FUN_0040ccxx：上箭头 (760..775,78..93) 向旧、下箭头
+   (760..775,353..368) 向新；条目命中 (x0,x0+528)x[64+104i,+104)
+   且有语音才重播（FUN_0040d500）；左键不退出。 */
 int shown, x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
-int adir = backlog_arrow_hit(eng, x, y);
 if (eng->backlog_tap_suppress &&
 eng->elapsed_ms <= eng->backlog_tap_suppress_until &&
-adir == eng->backlog_tap_suppress) {
+((eng->backlog_tap_suppress < 0 && x >= 760 && x <= 775 &&
+  y >= 78 && y <= 93) ||
+ (eng->backlog_tap_suppress > 0 && x >= 760 && x <= 775 &&
+  y >= 353 && y <= 368))) {
 eng->backlog_tap_suppress = 0; /* press 已滚，tap 不重复 */
 return;
 }
 eng->backlog_tap_suppress = 0;
-if (adir) {
-if (eng->touch_mode && adir > 0 && eng->backlog_page == 0)
-backlog_close(eng); /* 最新页点下箭头区=退出 */
-else
-backlog_scroll(eng, adir);
+if (x >= 760 && x <= 775 && y >= 78 && y <= 93) {
+backlog_scroll(eng, -1);
+return;
+}
+if (x >= 760 && x <= 775 && y >= 353 && y <= 368) {
+backlog_scroll(eng, 1);
 return;
 }
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
 if (bi >= 0 && x > x0 && x < x0 + 528 &&
-    y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104) {
-if (eng->backlog[bi].voice[0]) {
+    y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104 &&
+    eng->backlog[bi].voice[0]) {
 eng->backlog_hover = shown;
 play_audio(eng, OGS2_AUDIO_VOICE,
            (const uint8_t *)eng->backlog[bi].voice,
            strlen(eng->backlog[bi].voice), 0);
+break;
 }
-return; /* 条目区（含无语音）不退出，防瞄语音条目误退 */
 }
-}
-if (eng->touch_mode && !(x >= 724 && y >= 116 && y < 332))
-backlog_close(eng); /* 点空白退出（滚动条列除外） */
 return; /* 左键不退出 backlog（原版） */
 }
 if (eng->waiting_book) {
@@ -6362,6 +6372,7 @@ if (eng->effect_type >= 0) {
    只跳过会让真机点菜单像没反应） */
 { int fin_type = eng->effect_type;
 eng->effect_progress = eng->effect_end;
+eng->effect_work_jump = 1;
 effect_finish_partial_preserve(eng, fin_type, 1); }
 if (eng->pending_menu_hover0 && eng->chip_count > 0) {
 eng->hover_chip = 0;
@@ -6397,6 +6408,7 @@ chip_hit(eng, &eng->chips[i], x, y)) return;
 if (eng->effect_type >= 0) { /* 点按跳过转场 */
 int fin_type = eng->effect_type;
 eng->effect_progress = eng->effect_end;
+eng->effect_work_jump = 1;
 if (eng->effect_flag == 1)
 eng->window_visible = 1;
 effect_finish_partial_preserve(eng, fin_type, 1);
@@ -6505,33 +6517,6 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
         close_title_transition(eng); /* 拖动中取消不留 drag/预览 */
         return;
     }
-    if (eng->touch_mode && (x >= 0 && y >= 0)) {
-        /* 长按=取消落在按钮上多为按住看悬停/说明文：chip/
-           选择肢/窗口按钮上不触发取消（菜单 flags bit0 会
-           误选 chip0、正文会误隐藏窗口）。空白长按/双指
-           取消语义不变；backlog/系统画面/确认框已在上方
-           处理，长按退出保留。 */
-        int i, btn;
-        if (eng->waiting_menu && eng->effect_type < 0)
-            for (i = 0; i < eng->chip_count; i++)
-                if (!eng->chips[i].dead &&
-                    chip_hit(eng, &eng->chips[i], x, y))
-                    return;
-        if (eng->waiting_choice && eng->choice_progress >= 256 &&
-            !eng->choice_exiting) {
-            uint32_t ci, count = ogs2_engine_choice_count(eng);
-            for (ci = 0; ci < count; ci++) {
-                int rx, ry, rw, rh;
-                ogs2_engine_choice_rect(eng, ci, &rx, &ry, &rw, &rh);
-                if (x >= rx - 8 && x < rx + rw + 8 &&
-                    y >= ry - 8 && y < ry + rh + 8)
-                    return;
-            }
-        }
-        btn = win_btn_hit(eng, x, y);
-        if (btn && win_btn_enabled(eng, btn))
-            return;
-    }
     if (eng->waiting_book) return;
     if (eng->window_fade_dir) {
         if (eng->window_fade_dir < 0 && eng->window_hidden) {
@@ -6585,12 +6570,7 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
         return;
     }
     if (eng->backlog_active) {
-        /* 原版最新处滚轮下不退出；触屏下滑（dir>0）到最新
-           再滑一次即退出，单指可退，不必长按/双指。 */
-        if (eng->touch_mode && dir > 0 && eng->backlog_page == 0)
-            backlog_close(eng);
-        else
-            backlog_scroll(eng, dir);
+        backlog_scroll(eng, dir); /* 最新处滚轮下不退出 */
         return;
     }
     if (eng->window_hidden)
@@ -6613,15 +6593,6 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
         eng->waiting_pause = 0;
 }
 int ogs2_engine_backlog_active(const ogs2_engine *eng){ return eng ? eng->backlog_active : 0; }
-void ogs2_engine_set_touch_mode(ogs2_engine *eng, int on)
-{ if (eng) eng->touch_mode = on != 0; }
-int ogs2_engine_touch_mode(const ogs2_engine *eng)
-{ return eng ? eng->touch_mode : 0; }
-int ogs2_engine_backlog_page(const ogs2_engine *eng)
-{ return eng ? eng->backlog_page : 0; }
-int ogs2_engine_dragging(const ogs2_engine *eng)
-{ return eng && (eng->backlog_drag || eng->slider_drag >= 0 ||
-                 eng->slider_hold >= 0); }
 int ogs2_engine_window_hidden(const ogs2_engine *eng){ return eng ? eng->window_hidden : 0; }
 int ogs2_engine_msg_visible(const ogs2_engine *eng){
     return eng && eng->box.visible && eng->box.text && !eng->window_hidden &&
@@ -7375,6 +7346,18 @@ ogs2_fb_fill_rect(&eng->fb, eng->bg_dst_x, eng->bg_dst_y,
 OGS2_LOGICAL_W, OGS2_LOGICAL_H, 0);
 if (lower && !preserve && (eng->waiting_title || eng->waiting_book || eng->book_retained) && eng->has_title_bg)
 ogs2_fb_blit(&eng->fb, &eng->title_bg, 0, 0); /* 系统背景不透明 */
+else if (lower && !preserve && eng->has_bg && eng->anim_active &&
+eng->anim_type == 10) {
+/* ANIM10: 黑底 + BG 面径向波纹 alpha=t 振幅(256-t)/16 频率6,
+   相位逐帧-2 (p2=0 t0->256 相位256-t, p2!=0 t256->0 相位t) */
+int t = eng->anim_t;
+ogs2_fb_clear(&eng->scratch_fb, 0);
+ogs2_fb_blit_rect_global_alpha(&eng->scratch_fb, &eng->bg,
+eng->bg_dst_x, eng->bg_dst_y, eng->bg_src_x, eng->bg_src_y,
+OGS2_LOGICAL_W, OGS2_LOGICAL_H, 255);
+ogs2_fb_radial_blend(&eng->fb, NULL, &eng->scratch_fb,
+clamp255(t), (256 - t) / 16, eng->anim_p2 == 0 ? 256 - t : t, 6);
+}
 else if (lower && !preserve && eng->has_bg)
 /* BG 不透明；ANIM 全局淡变只乘全局 alpha，不乘像素 alpha */
 ogs2_fb_blit_rect_global_alpha(&eng->fb, &eng->bg, eng->bg_dst_x, eng->bg_dst_y,
@@ -7610,106 +7593,297 @@ effect_rect_restore_outside(eng);
 if (eng->effect_type >= 0) {
 int cur = eng->effect_progress;
 int ty = eng->effect_type;
-if (eng->effect_target_valid)
+int rx = eng->effect_rect_w > 0 ? eng->effect_rect_x : 0;
+int ry = eng->effect_rect_h > 0 ? eng->effect_rect_y : 0;
+int rw = eng->effect_rect_w > 0 ? eng->effect_rect_w : OGS2_LOGICAL_W;
+int rh = eng->effect_rect_h > 0 ? eng->effect_rect_h : OGS2_LOGICAL_H;
+if (eng->effect_target_valid && !eng->effect_work_valid)
 memcpy(eng->fb.px, eng->target_fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
 effect_rect_save_outside(eng); /* 矩形外不转 (BG_FADE/EFFECT2 slot3) */
-if (effect_is_shake(ty)) {
-/* 震动 handler 0x421ba0：每帧 cur-- 后偏移=rand()%cur，cur 偶数
-   取负；100/103 横、101/104 纵、102/105 横（跳表 0x421c90
-   [be9,c09,c29] 重复）。106 handler 0x423040 逐行正弦波纹，
-   此处仍整帧横移近似。rand 序列以确定性伪随机替代 CRT rand。 */
+if (effect_is_cumulative(ty) && eng->effect_work_valid) {
+/* 累积型 (32/37/42/43/68/69): target_fb 为显示面工作缓冲,
+   从已应用 cur 逐 step 补到当前 cur (渲染节拍低于步进时
+   中间步不丢); 点按跳终帧只以终帧参数画一次。fb 现为新场景,
+   prev_fb 为快照, 分别作各 handler 的 src 面。 */
+ogs2_image scene_img, snap_img;
+memset(&scene_img, 0, sizeof(scene_img));
+scene_img.width = OGS2_LOGICAL_W; scene_img.height = OGS2_LOGICAL_H;
+scene_img.px = eng->fb.px;
+memset(&snap_img, 0, sizeof(snap_img));
+snap_img.width = OGS2_LOGICAL_W; snap_img.height = OGS2_LOGICAL_H;
+snap_img.px = eng->prev_fb.px;
+if (eng->effect_work_jump) {
+eng->effect_work_cur = cur - eng->effect_step;
+eng->effect_work_jump = 0;
+}
+while (eng->effect_work_cur != cur) {
+int c = eng->effect_work_cur + eng->effect_step;
+if ((eng->effect_step > 0 && c > cur) ||
+    (eng->effect_step < 0 && c < cur))
+c = cur;
+eng->effect_work_cur = c;
+if (ty == 32) {
+/* handler 421fb0: mode0x10001 模糊场景 alpha=2*(128-c) 半径c */
+ogs2_fb_blit_rect_blur_global_alpha(&eng->target_fb, &scene_img,
+rx, ry, rx, ry, rw, rh, clamp255(2 * (128 - c)), c);
+} else if (ty == 37) {
+/* handler 422750: mode0x20001 马赛克场景 alpha=4*(64-c) 块c */
+ogs2_fb_blit_rect_mosaic_alpha(&eng->target_fb, &scene_img,
+rx, ry, rx, ry, rw, rh, clamp255(4 * (64 - c)), c);
+} else if (ty == 42) {
+/* handler 422410: mode0x400001 径向场景 alpha=256-c
+   振幅c/16 相位256-c 频率8 */
+ogs2_fb_radial_blend(&eng->target_fb, NULL, &eng->fb,
+clamp255(256 - c), c / 16, 256 - c, 8);
+} else if (ty == 43) {
+/* handler 422b10: mode1 alpha=32 场景缩放, dst 矩形膨胀
+   横 +-c*1600/256 纵 +-c*900/256, 逐帧累积幽灵 */
+int ex = c * 1600 / 256, ey = c * 900 / 256;
+ogs2_fb_blit_rect_scaled_alpha(&eng->target_fb, &scene_img,
+rx - ex, ry - ey, rw + 2 * ex, rh + 2 * ey,
+rx, ry, rw, rh, 32);
+} else {
+/* 68/69 handler 422130: mode2 加算快照 alpha=c/4 缩放膨胀
+   横 +-c*1600/256 纵 +-c*1200/256 */
+int ex = c * 1600 / 256, ey = c * 1200 / 256;
+ogs2_image snap_rect = snap_img;
+snap_rect.px = eng->prev_fb.px;
+ogs2_fb_blit_scaled_add(&eng->target_fb, &snap_rect,
+rx - ex, ry - ey, rw + 2 * ex, rh + 2 * ey,
+clamp255(c / 4));
+}
+}
+memcpy(eng->fb.px, eng->target_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+} else if (ty == 106) {
+/* handler 423040: 快照逐行正弦横移, 偏移 cur*sin(cur%360+2y) */
+ogs2_fb_row_wave(&eng->fb, &eng->prev_fb, cur > 0 ? cur : 0);
+} else if (effect_is_shake(ty)) {
+/* 震动 handler 421ba0: 每帧 cur-- 后偏移=rand()%cur, cur 偶数
+   取负; 100/103 横、101/104 纵、102/105 横。原版贴快照面
+   (+6c) 偏移, 空缺保留旧显示面; 移植以 prev 快照偏移、
+   空缺黑。rand 以确定性伪随机替代 CRT rand。 */
 int amp = cur > 0 ? cur : 0;
 if (amp > 0) {
 int off = (int)(((uint32_t)(eng->elapsed_ms / 25) * 1103515245u >> 16) %
 (uint32_t)amp);
-int dx = 0, dy = 0;
+int dx = 0, dy = 0, yy, w, h;
 if ((amp & 1) == 0)
 off = -off;
 if (ty == 101 || ty == 104)
 dy = off;
 else
 dx = off;
-ogs2_fb tmp = eng->scene_fb; /* 不覆写 prev_fb 快照（矩形外恢复源） */
-memcpy(tmp.px, eng->fb.px,
-(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
 ogs2_fb_clear(&eng->fb, 0);
-{
-int yy, w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
-int h = OGS2_LOGICAL_H - (dy >= 0 ? dy : -dy);
+w = OGS2_LOGICAL_W - (dx >= 0 ? dx : -dx);
+h = OGS2_LOGICAL_H - (dy >= 0 ? dy : -dy);
 if (w > 0 && h > 0)
 for (yy = 0; yy < h; yy++)
 memcpy(eng->fb.px + (yy + (dy > 0 ? dy : 0)) * OGS2_LOGICAL_W +
 (dx > 0 ? dx : 0),
-tmp.px + (yy + (dy < 0 ? -dy : 0)) * OGS2_LOGICAL_W +
+eng->prev_fb.px + (yy + (dy < 0 ? -dy : 0)) * OGS2_LOGICAL_W +
 (dx < 0 ? -dx : 0),
 (size_t)w * 2);
-}
+} else {
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
 }
 } else if (ty == 10 || ty == 12) {
-/* 黑 -> 新画面：cur 256->0 */
+/* handler 4216a0 mode0x2000000: 场景*(256-cur)/256 黑->新 */
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, clamp255(cur));
 } else if (ty == 11 || ty == 13) {
-/* 旧显示(prev) -> 黑：cur 0->256 */
+/* 快照*(256-cur)/256 旧->黑 */
 ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(cur));
 } else if (ty == 14 || ty == 16) {
-/* 白 -> 新画面 */
+/* handler 421750 mode0x1000000: 白->新 */
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0xFFFF, clamp255(cur));
 } else if (ty == 15 || ty == 17) {
-/* 旧显示(prev) -> 白 */
 ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0xFFFF, clamp255(cur));
 } else if (ty == 88 || ty == 89) {
-/* 旧显示(prev) -> 黑：cur 256->0（88慢89快） */
+/* 快照 cur256->0 旧->黑 */
 ogs2_fb_blend_color(&eng->fb, &eng->prev_fb, 0, clamp255(256 - cur));
-} else if (ty == 20 || ty == 21 || ty == 92) {
-/* 掩膜交叉：软边 opt2 仅 ==0 取 64（负值原样，render 钳制>=1）。
-   dst 与 b 同缓冲逐像素先读后写安全。 */
+} else if (ty == 18 || ty == 19 || (ty >= 48 && ty <= 55)) {
+/* 18/19 handler 421800: 快照不透明 + mode1 alpha=cur 场景;
+   48-55 handler 422a50: 快照 + mode0x121 alpha=cur 场景
+   (场景面逐像素 alpha 全不透明, 等价全局交叉) */
+ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(cur));
+} else if (ty == 20 || ty == 21) {
+/* handler 4218c0: 快照 + mode0x80001 掩膜场景, 软边 opt2 */
 ogs2_fb_mask_blend(&eng->fb, &eng->prev_fb, &eng->fb,
 eng->has_mask ? &eng->mask : NULL, cur < 0 ? 0 : cur > 256 ? 256 : cur,
 eng->effect_opt2 == 0 ? 64 : eng->effect_opt2);
+} else if (ty == 22 || ty == 23) {
+/* 22 handler 4219a0 / 23 handler 421ac0: 40 组竖百叶,
+   每组 20px, 条纹 x=20g+2(cur-g) 宽2 全高逐帧累积;
+   22 贴场景条纹, 23 填黑条纹。并集即组内 [20g, 20g+2k]
+   已揭示 (k=clamp(cur-g,0,10)+1), 以 prev 为底重构。 */
+int g;
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+for (g = 0; g < 40; g++) {
+int k = cur - g, x0, x1, yy;
+if (k < 0)
+continue;
+if (k > 10)
+k = 10;
+x0 = rx + 20 * g;
+x1 = x0 + 2 * (k + 1);
+if (x1 > rx + rw)
+x1 = rx + rw;
+for (yy = ry; yy < ry + rh && yy < OGS2_LOGICAL_H; yy++) {
+if (yy < 0 || x1 <= x0)
+continue;
+if (ty == 22)
+memcpy(eng->fb.px + yy * OGS2_LOGICAL_W + x0,
+eng->scratch_fb.px + yy * OGS2_LOGICAL_W + x0,
+(size_t)(x1 - x0) * 2);
+else
+memset(eng->fb.px + yy * OGS2_LOGICAL_W + x0, 0,
+(size_t)(x1 - x0) * 2);
+}
+}
+} else if (ty >= 24 && ty <= 27) {
+/* handler 4228d0: 快照不透明 + mode2 加算场景 alpha=cur
+   (24/26 cur0->256 加亮闪, 25/27 cur256->0 退回旧面) */
+ogs2_fb_add_blend(&eng->fb, &eng->prev_fb, &eng->fb, cur);
+} else if (ty == 28 || ty == 29) {
+/* handler 421e30: mode0x10000 模糊场景不透明 半径cur
+   (28 cur128->0 变清晰, 29 cur0->128 变模糊) */
+ogs2_image scene_img;
+memset(&scene_img, 0, sizeof(scene_img));
+scene_img.width = OGS2_LOGICAL_W; scene_img.height = OGS2_LOGICAL_H;
+scene_img.px = eng->fb.px;
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+scene_img.px = eng->scratch_fb.px;
+ogs2_fb_blit_rect_blur_global_alpha(&eng->fb, &scene_img,
+rx, ry, rx, ry, rw, rh, 255, cur);
+} else if (ty == 30 || ty == 31) {
+/* 30 handler 421ee0: 快照 + 模糊场景 alpha=2*(128-cur) 半径cur;
+   31 handler 422060: 场景 + 模糊快照 alpha=2*(128-cur) 半径cur */
+ogs2_image src_img;
+memset(&src_img, 0, sizeof(src_img));
+src_img.width = OGS2_LOGICAL_W; src_img.height = OGS2_LOGICAL_H;
+if (ty == 30) {
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+src_img.px = eng->scratch_fb.px;
+} else {
+src_img.px = eng->prev_fb.px;
+}
+ogs2_fb_blit_rect_blur_global_alpha(&eng->fb, &src_img,
+rx, ry, rx, ry, rw, rh, clamp255(2 * (128 - cur)), cur);
+} else if (ty == 33 || ty == 34) {
+/* handler 4225e0: mode0x20000 马赛克场景不透明 块cur */
+ogs2_image scene_img;
+memset(&scene_img, 0, sizeof(scene_img));
+scene_img.width = OGS2_LOGICAL_W; scene_img.height = OGS2_LOGICAL_H;
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+scene_img.px = eng->scratch_fb.px;
+ogs2_fb_blit_rect_mosaic_alpha(&eng->fb, &scene_img,
+rx, ry, rx, ry, rw, rh, 255, cur);
+} else if (ty == 35 || ty == 36) {
+/* 35 handler 422680: 快照 + 马赛克场景 alpha=4*(64-cur) 块cur;
+   36 handler 422800: 场景 + 马赛克快照 alpha=4*(64-cur) 块cur */
+ogs2_image src_img;
+memset(&src_img, 0, sizeof(src_img));
+src_img.width = OGS2_LOGICAL_W; src_img.height = OGS2_LOGICAL_H;
+if (ty == 35) {
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+src_img.px = eng->scratch_fb.px;
+} else {
+src_img.px = eng->prev_fb.px;
+}
+ogs2_fb_blit_rect_mosaic_alpha(&eng->fb, &src_img,
+rx, ry, rx, ry, rw, rh, clamp255(4 * (64 - cur)), cur);
+} else if (ty == 38 || ty == 39) {
+/* handler 422240: mode0x400000 径向场景不透明 振幅cur/16
+   频率8 相位逐帧-2 (38 cur256->0 相位=cur, 39 cur0->256
+   相位=256-cur) */
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+ogs2_fb_radial_blend(&eng->fb, &eng->prev_fb, &eng->scratch_fb,
+255, cur / 16, ty == 38 ? cur : 256 - cur, 8);
+} else if (ty == 40 || ty == 41) {
+/* 40 handler 422320: 快照 + 径向场景 alpha=256-cur 振幅cur/16;
+   41 handler 4224f0: 场景 + 径向快照 alpha=256-cur 振幅cur/16 */
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+if (ty == 40)
+ogs2_fb_radial_blend(&eng->fb, &eng->prev_fb, &eng->scratch_fb,
+clamp255(256 - cur), cur / 16, 256 - cur, 8);
+else
+ogs2_fb_radial_blend(&eng->fb, &eng->scratch_fb, &eng->prev_fb,
+clamp255(256 - cur), cur / 16, 256 - cur, 8);
 } else if (ty == 82 || ty == 83 || ty == 85 || ty == 86) {
-/* 压暗/解除：cur 0<->160，终态亮度 160/255 */
-ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur); /* 黑 alpha 0->160 */
+/* handler 4216a0 mode0x2000000 alpha=cur: 场景*(256-cur)/256,
+   cur0<->160 停压暗保留 96/256 */
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur);
 } else if (ty == 84 || ty == 87) {
-/* 压暗/解除：cur 0<->128，终态亮度 128/255 */
+/* 同上 cur0<->128 停压暗保留 128/256 */
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, cur * (255 - 128) / 128);
-} else if (ty >= 60 && ty <= 67) {
-/* handler 421cb0/421d70/422990: 先不透明贴旧面快照(+6c), 再以
-   mode5(60/61/64/65)/mode4(62/63)/mode2(66/67) alpha=cur 贴
-   slot5 掩膜面(+70), 不转到新场景。mode2=加算确证(闪烁同),
-   mode4/5 像素公式未确证, 暂同加算近似并标注。终态保留显示面。 */
+} else if (ty == 60 || ty == 61 || ty == 64 || ty == 65) {
+/* handler 421cb0 mode5: 查表 kind4 在 FUN_00435e60 无构建
+   分支, LUT 0x4e1c18 恒零, 结果整矩形黑 (原版 bug, 照抄);
+   alpha=cur 为 0 的终帧不画、保留此前黑面, 终态 hold6 黑 */
+memcpy(eng->fb.px, eng->prev_fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+ogs2_fb_fill_rect(&eng->fb, rx, ry, rw, rh, 0);
+} else if (ty == 62 || ty == 63) {
+/* handler 421d70: 快照 + mode4 乘法掩膜面 alpha=cur */
+ogs2_fb_multiply_blend(&eng->fb, &eng->prev_fb,
+eng->has_mask ? &eng->mask : NULL, cur);
+} else if (ty == 66 || ty == 67) {
+/* handler 422990: 快照 + mode2 加算掩膜面 alpha=cur */
 memcpy(eng->fb.px, eng->prev_fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
 if (eng->has_mask)
-ogs2_fb_blit_rect_global_add(&eng->fb, &eng->mask, 0, 0, 0, 0,
-eng->mask.width, eng->mask.height, clamp255(cur));
-} else if (ty == 68 || ty == 69) {
-/* handler 422130: 单贴快照(+6c) mode2 加算 alpha=cur/4, dst 矩形
-   随 cur 膨胀(横 +-cur*1600/256 纵 +-cur*2400/256)。原版在保留
-   显示面上逐帧累积加算; 移植以旧面+单帧加算近似(不缩放不累积),
-   终态保留。69 旧实现 prev->白后跳新面与原版不符, 已改。 */
-ogs2_image snap;
+ogs2_fb_blit_rect_global_add(&eng->fb, &eng->mask, rx, ry, rx, ry,
+rw, rh, clamp255(cur));
+} else if (ty == 90 || ty == 91) {
+/* 90 handler 422c00 / 91 handler 422df0: 40x40 瓷砖斜向波,
+   a=clamp(cur-8row-col,0,20); 90 旧面底+场景瓷砖内缩 a
+   (a 递减瓷砖长满), 91 黑瓷砖+场景瓷砖内缩 a (a 递增
+   瓷砖缩没留黑)。上半行左->右、下半行右->左。 */
+int row, col;
+memcpy(eng->scratch_fb.px, eng->fb.px,
+(size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
 memcpy(eng->fb.px, eng->prev_fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
-memset(&snap, 0, sizeof(snap));
-snap.width = OGS2_LOGICAL_W; snap.height = OGS2_LOGICAL_H;
-snap.px = eng->prev_fb.px;
-ogs2_fb_blit_rect_global_add(&eng->fb, &snap, 0, 0, 0, 0,
-OGS2_LOGICAL_W, OGS2_LOGICAL_H, clamp255(cur / 4));
-} else {
-/* 其余交叉类（18/19/22-43/48-55/90/91）：按量程归一化
-   快照 -> 新画面。38-42 原版模糊、90/91/93 具体变换未确证，
-   时长/量程已按伪C，像素变换以交叉近似并标注。 */
-int span, done, t;
-if (eng->effect_step > 0) { span = eng->effect_end; done = cur; }
-else {
-span = (ty == 28 || ty == 30 || ty == 32) ? 128 :
-(ty == 33 || ty == 35 || ty == 37) ? 64 :
-ty == 90 ? 90 : ty == 93 ? 360 : 256;
-done = span - cur;
+for (row = 0; row < 15; row++) {
+for (col = 0; col < 20; col++) {
+int tx = row < 8 ? 40 * col : OGS2_LOGICAL_W - 40 * (col + 1);
+int tyy = row < 8 ? 40 * row : OGS2_LOGICAL_H - 40 * (row - 7);
+int a = cur - 8 * (row < 8 ? row : row - 8) - col;
+ogs2_image tile;
+if (a < 0)
+a = 0;
+if (a > 20)
+a = 20;
+if (ty == 91 && a > 0)
+ogs2_fb_fill_rect(&eng->fb, tx, tyy, 40, 40, 0);
+if (a >= 20)
+continue;
+memset(&tile, 0, sizeof(tile));
+tile.width = OGS2_LOGICAL_W; tile.height = OGS2_LOGICAL_H;
+tile.px = eng->scratch_fb.px;
+ogs2_fb_blit_rect_scaled_alpha(&eng->fb, &tile,
+tx + a, tyy + a, 40 - 2 * a, 40 - 2 * a,
+tx, tyy, 40, 40, 255);
 }
-t = span > 0 ? done * 255 / span : 255;
-ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(t));
+}
+} else {
+/* 其余 (理论上不达: 量程表内类型已全覆盖) 交叉近似兜底 */
+ogs2_fb_blend(&eng->fb, &eng->prev_fb, &eng->fb, clamp255(cur));
 }
 effect_rect_restore_outside(eng);
 }
@@ -8807,10 +8981,10 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
                 eng->frame_dirty = 1;
             }
             return;
-        } else if (backlog_arrow_hit(eng, x, y) < 0 &&
+        } else if (x >= 760 && x <= 775 && y >= 78 && y <= 93 &&
                    eng->backlog_page < eng->backlog_count - 3) {
             found = 3; /* 上箭头（可向旧才亮，原版 FUN_0040d110 门） */
-        } else if (backlog_arrow_hit(eng, x, y) > 0 &&
+        } else if (x >= 760 && x <= 775 && y >= 353 && y <= 368 &&
                    eng->backlog_page > 0) {
             found = 4; /* 下箭头（可向新才亮） */
         } else {

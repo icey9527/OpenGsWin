@@ -1,6 +1,7 @@
 #include "ogs2_render.h"
 #include "ogs2_lzss.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -832,6 +833,176 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
                     add565(fb->px[(size_t)ty * fb->width + tx],
                            img->px[si], a);
         }
+    }
+}
+
+void ogs2_fb_blit_rect_mosaic_alpha(ogs2_fb *fb, const ogs2_image *img,
+                                    int dx, int dy, int sx, int sy,
+                                    int w, int h, int global_alpha,
+                                    int block)
+{
+    int bx, by;
+    if (!fb || !fb->px || !img || !img->px || w <= 0 || h <= 0 ||
+        global_alpha <= 0)
+        return;
+    if (global_alpha > 255)
+        global_alpha = 255;
+    if (block <= 1) {
+        ogs2_fb_blit_rect_global_alpha(fb, img, dx, dy, sx, sy, w, h,
+                                       global_alpha);
+        return;
+    }
+    if (block > 512)
+        block = 512;
+    /* 原版 worker 以块左上像素填满整块（含边缘残块） */
+    for (by = 0; by < h; by += block) {
+        int bh = block < h - by ? block : h - by;
+        for (bx = 0; bx < w; bx += block) {
+            int bw = block < w - bx ? block : w - bx;
+            int px = sx + bx, py = sy + by, xx, yy;
+            uint16_t src;
+            if (px < 0 || py < 0 || px >= img->width ||
+                py >= img->height)
+                continue;
+            src = img->px[(size_t)py * (size_t)img->width + px];
+            for (yy = 0; yy < bh; yy++) {
+                int ty = dy + by + yy;
+                if (ty < 0 || ty >= fb->height)
+                    continue;
+                for (xx = 0; xx < bw; xx++) {
+                    int tx = dx + bx + xx;
+                    uint16_t *dst;
+                    if (tx < 0 || tx >= fb->width)
+                        continue;
+                    dst = &fb->px[(size_t)ty * (size_t)fb->width + tx];
+                    *dst = global_alpha == 255
+                               ? src
+                               : blend565(*dst, src, global_alpha);
+                }
+            }
+        }
+    }
+}
+
+void ogs2_fb_add_blend(ogs2_fb *dst, const ogs2_fb *base,
+                       const ogs2_fb *src, int alpha)
+{
+    size_t i, n;
+    if (!dst || !base || !src || !dst->px || !base->px || !src->px ||
+        dst->width != base->width || dst->height != base->height ||
+        dst->width != src->width || dst->height != src->height)
+        return;
+    if (alpha < 0)
+        alpha = 0;
+    if (alpha > 256)
+        alpha = 256;
+    n = (size_t)dst->width * (size_t)dst->height;
+    for (i = 0; i < n; i++)
+        dst->px[i] = add565(base->px[i], src->px[i],
+                            alpha > 255 ? 255 : alpha);
+}
+
+void ogs2_fb_multiply_blend(ogs2_fb *dst, const ogs2_fb *base,
+                            const ogs2_image *src, int alpha)
+{
+    int x, y;
+    if (!dst || !base || !dst->px || !base->px ||
+        dst->width != base->width || dst->height != base->height)
+        return;
+    if (alpha < 0)
+        alpha = 0;
+    if (alpha > 256)
+        alpha = 256;
+    for (y = 0; y < dst->height; y++) {
+        for (x = 0; x < dst->width; x++) {
+            size_t i = (size_t)y * (size_t)dst->width + (size_t)x;
+            uint16_t b = base->px[i], s = 0xFFFF;
+            int r, g, bl;
+            if (src && src->px && x < src->width && y < src->height)
+                s = src->px[(size_t)y * (size_t)src->width + (size_t)x];
+            /* mode4 查表：dst*(1-a/256) + dst*src*a/65280，
+               通道在 565 量程内等价缩放 */
+            r = ((b >> 11) & 31) * (256 - alpha) / 256 +
+                ((b >> 11) & 31) * ((s >> 11) & 31) * alpha / (31 * 256);
+            g = ((b >> 5) & 63) * (256 - alpha) / 256 +
+                ((b >> 5) & 63) * ((s >> 5) & 63) * alpha / (63 * 256);
+            bl = (b & 31) * (256 - alpha) / 256 +
+                 (b & 31) * (s & 31) * alpha / (31 * 256);
+            if (r > 31) r = 31;
+            if (g > 63) g = 63;
+            if (bl > 31) bl = 31;
+            dst->px[i] = (uint16_t)((r << 11) | (g << 5) | bl);
+        }
+    }
+}
+
+void ogs2_fb_radial_blend(ogs2_fb *dst, const ogs2_fb *base,
+                          const ogs2_fb *src, int alpha, int amp,
+                          int phase, int freq)
+{
+    int x, y, cx, cy;
+    if (!dst || !src || !dst->px || !src->px ||
+        dst->width != src->width || dst->height != src->height)
+        return;
+    if (base && base->px && base->width == dst->width &&
+        base->height == dst->height && dst->px != base->px)
+        memcpy(dst->px, base->px,
+               (size_t)dst->width * (size_t)dst->height * 2);
+    if (alpha <= 0)
+        return;
+    if (alpha > 255)
+        alpha = 255;
+    cx = dst->width / 2;
+    cy = dst->height / 2;
+    /* 原版距离表 dist=sqrt(dx^2+dy^2)*4096、角度表
+       atan2(-dy,dx)/pi*128+256，位移
+       r'=sin[((dist>>12)+phase)*freq & 0xff]*amp>>12（sin 表
+       256 项/周期、幅值 4096），src 坐标 x+cos*r'、y-sin*r'。
+       此处以浮点等价式逐像素算（仅转场帧），565 量化误差内。 */
+    for (y = 0; y < dst->height; y++) {
+        for (x = 0; x < dst->width; x++) {
+            double dx = (double)(cx - x), dy = (double)(cy - y);
+            double dist = sqrt(dx * dx + dy * dy);
+            double ang = atan2(-dy, dx);
+            int idx = (int)(((int)dist + phase) * freq) & 0xff;
+            double rp = sin(idx * 3.141592653589793 / 128.0) * amp;
+            int sx = x + (int)(cos(ang) * rp);
+            int sy = y - (int)(sin(ang) * rp);
+            uint16_t *d;
+            if (sx < 0 || sy < 0 || sx >= src->width ||
+                sy >= src->height)
+                continue; /* 原版越界不画，保留 base */
+            d = &dst->px[(size_t)y * (size_t)dst->width + (size_t)x];
+            *d = alpha == 255
+                     ? src->px[(size_t)sy * (size_t)src->width + sx]
+                     : blend565(*d,
+                                src->px[(size_t)sy * (size_t)src->width +
+                                        sx],
+                                alpha);
+        }
+    }
+}
+
+void ogs2_fb_row_wave(ogs2_fb *dst, const ogs2_fb *src, int cur)
+{
+    int y;
+    if (!dst || !src || !dst->px || !src->px ||
+        dst->width != src->width || dst->height != src->height)
+        return;
+    /* handler 0x423040：正弦表按 cur 缩放（FUN_00423110），
+       每行偏移 FUN_00423140(cur%360+2y)，src 行贴到
+       dst x=偏移，移出部分原版不贴（显示面保留旧像素）；
+       移植 dst 先取 src 再横移、空缺填黑近似保留面。 */
+    for (y = 0; y < dst->height; y++) {
+        int ang = (cur % 360 + 2 * y) % 360;
+        int off = (int)(sin(ang * 3.141592653589793 / 180.0) * cur);
+        uint16_t *d = dst->px + (size_t)y * (size_t)dst->width;
+        const uint16_t *s = src->px + (size_t)y * (size_t)src->width;
+        int w = dst->width - (off >= 0 ? off : -off);
+        memset(d, 0, (size_t)dst->width * 2);
+        if (w > 0)
+            memcpy(d + (off > 0 ? off : 0), s + (off < 0 ? -off : 0),
+                   (size_t)w * 2);
     }
 }
 

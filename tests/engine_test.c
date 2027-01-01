@@ -1764,10 +1764,10 @@ static void test_anim_effect(void)
     /* A1 82时长20帧+停压暗, 85解除: BG蓝 EFFECT82 PAUSE EFFECT85 */
     OP_BG(0); OP_EFFECT(82, 1); OP_PAUSE(); OP_EFFECT(85, 1); OP_END();
     scw[1] = make_scw(ops, bodies, n, strs, 5, &ls[1]); RESET();
-    /* A2 震动106 / A3 震动100 */
-    OP_BG(0); OP_EFFECT(106, 1); OP_END();
+    /* A2 震动106 / A3 震动100: 先呈现 BG 再震 (快照=旧显示面) */
+    OP_BG(0); OP_PAUSE(); OP_EFFECT(106, 1); OP_END();
     scw[2] = make_scw(ops, bodies, n, strs, 5, &ls[2]); RESET();
-    OP_BG(0); OP_EFFECT(100, 1); OP_END();
+    OP_BG(0); OP_PAUSE(); OP_EFFECT(100, 1); OP_END();
     scw[3] = make_scw(ops, bodies, n, strs, 5, &ls[3]); RESET();
     /* A4 闪烁后台: BG蓝 SPRITE7白 ANIM(1,1) PAUSE */
     OP_BG(0);
@@ -1954,12 +1954,17 @@ static void test_anim_effect(void)
         int maxrun = 0;
         CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
         CHECK(ogs2_engine_start_script(e, i ? "A3" : "A2") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e); /* 呈现蓝面 */
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> EFFECT */
         for (k = 0; k < 40; k++) {
-            int run = 0;
+            int run = 0, runr = 0;
             ogs2_engine_update(e, 25);
             fb = ogs2_engine_frame(e);
             while (run < 800 && px_at(fb, run, 100) == 0) run++;
+            while (runr < 800 && px_at(fb, 799 - runr, 100) == 0) runr++;
             if (run > maxrun) maxrun = run;
+            if (runr > maxrun) maxrun = runr;
         }
         if (i == 0) CHECK(maxrun > 32);  /* 106 振幅128 */
         else CHECK(maxrun <= 32);        /* 100 振幅32 */
@@ -2289,7 +2294,7 @@ static void test_effect_grad(void)
     static const struct { int ty, frames, kind; } cases[18] = {
         {10,64,0},{11,64,1},{12,32,0},{13,32,1},{14,64,2},{15,64,3},
         {16,32,2},{17,32,3},{18,32,4},{19,64,4},{20,32,5},{21,64,5},
-        {26,32,4},{30,32,4},{31,32,4},{69,64,6},{88,64,1},{89,32,1}
+        {26,32,7},{30,32,4},{31,32,4},{69,64,6},{88,64,1},{89,32,1}
     };
     uint32_t ops[16];
     tbuf bodies[16];
@@ -2408,6 +2413,8 @@ static void test_effect_grad(void)
                     eb = 31; break;
             case 4: eg = (int)(63 * f + 0.5);
                     eb = (int)(31 * (1 - f) + 0.5); break;
+            case 7: /* 26 加算: 旧蓝保留 + 新绿*cur/256 */
+                    eg = (int)(63 * f + 0.5); eb = 31; break;
             default: /* 69: 旧蓝面 mode2 加算快照 alpha=cur/4,
                         蓝已饱和 r/g 不升, 终态保留旧面不跳新绿 */
                 er = 0; eg = 0; eb = 31;
@@ -3272,102 +3279,6 @@ static void test_backlog_read(void)
               len == strlen("TWO ALICE and BOB"));
         ogs2_engine_release(e);
         /* 右键取消退出 */
-        ogs2_engine_cancel(e, 400, 300);
-        CHECK(!ogs2_engine_backlog_active(e));
-        ogs2_engine_free(e);
-    }
-    /* 触屏 backlog：单指下滑到最新/点空白退出、箭头与拇指
-       命中扩张、条目/滚动条列不误退、长按取消保留；
-       非触屏保持原版左键/滚轮不退出 */
-    {
-        ogs2_engine *e = ogs2_engine_new();
-        ogs2_engine_set_touch_mode(e, 1);
-        CHECK(ogs2_engine_touch_mode(e) == 1);
-        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
-        ogs2_engine_settings(e)->text_speed_level = 0;
-        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
-        ogs2_engine_update(e, 16);
-        for (k = 0; k < 4; k++) {
-            ogs2_engine_tap(e, 400, 300);
-            ogs2_engine_update(e, 16);
-        }
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        CHECK(ogs2_engine_backlog_page(e) == 0);
-        ogs2_engine_tap(e, 300, 200); /* 无语音条目区不误退 */
-        CHECK(ogs2_engine_backlog_active(e));
-        ogs2_engine_tap(e, 760, 220); /* 滚动条列不误退 */
-        CHECK(ogs2_engine_backlog_active(e));
-        ogs2_engine_tap(e, 400, 500); /* 点下方空白单指退出 */
-        CHECK(!ogs2_engine_backlog_active(e));
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_wheel(e, 1, 400, 300); /* 最新页下滑即退 */
-        CHECK(!ogs2_engine_backlog_active(e));
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_wheel(e, -1, 400, 300);
-        CHECK(ogs2_engine_backlog_page(e) == 1);
-        ogs2_engine_wheel(e, 1, 400, 300); /* 向新回最新不退 */
-        CHECK(ogs2_engine_backlog_active(e));
-        CHECK(ogs2_engine_backlog_page(e) == 0);
-        ogs2_engine_wheel(e, 1, 400, 300);
-        CHECK(!ogs2_engine_backlog_active(e));
-        /* 箭头扩张区（原版 16x16 外）点按滚动，最新页下箭头退出 */
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_tap(e, 740, 60);
-        CHECK(ogs2_engine_backlog_page(e) == 1);
-        ogs2_engine_hover(e, 740, 380); /* 箭头悬停 getter 只报条目 */
-        CHECK(ogs2_engine_backlog_hover(e) == -1);
-        ogs2_engine_tap(e, 740, 380);
-        CHECK(ogs2_engine_backlog_active(e));
-        CHECK(ogs2_engine_backlog_page(e) == 0);
-        ogs2_engine_tap(e, 740, 380);
-        CHECK(!ogs2_engine_backlog_active(e));
-        /* press 扩张箭头先滚一格，随后 tap 吞掉不重复 */
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_press(e, 735, 100);
-        CHECK(ogs2_engine_backlog_page(e) == 1);
-        ogs2_engine_release(e);
-        ogs2_engine_tap(e, 735, 100);
-        CHECK(ogs2_engine_backlog_page(e) == 1);
-        ogs2_engine_cancel(e, 400, 300); /* 长按/双指取消保留 */
-        CHECK(!ogs2_engine_backlog_active(e));
-        /* 拇指扩张拖动：最旧页 press 右列起拖，dragging 供壳抑制结算 */
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_wheel(e, -1, 400, 300);
-        ogs2_engine_wheel(e, -1, 400, 300);
-        CHECK(ogs2_engine_backlog_page(e) == 2);
-        ogs2_engine_press(e, 740, 100);
-        CHECK(ogs2_engine_dragging(e) == 1);
-        ogs2_engine_hover(e, 740, 316);
-        CHECK(ogs2_engine_backlog_page(e) == 0);
-        ogs2_engine_release(e);
-        CHECK(ogs2_engine_dragging(e) == 0);
-        ogs2_engine_wheel(e, 1, 400, 300);
-        CHECK(!ogs2_engine_backlog_active(e));
-        /* 长按落在窗口按钮上不误隐藏窗口，空白长按照常隐藏 */
-        ogs2_engine_cancel(e, 758, 550);
-        CHECK(!ogs2_engine_window_hidden(e));
-        ogs2_engine_cancel(e, 400, 300);
-        CHECK(ogs2_engine_window_hidden(e));
-        ogs2_engine_free(e);
-    }
-    {
-        ogs2_engine *e = ogs2_engine_new(); /* 非触屏原版语义 */
-        CHECK(ogs2_engine_touch_mode(e) == 0);
-        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
-        ogs2_engine_settings(e)->text_speed_level = 0;
-        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
-        ogs2_engine_update(e, 16);
-        for (k = 0; k < 4; k++) {
-            ogs2_engine_tap(e, 400, 300);
-            ogs2_engine_update(e, 16);
-        }
-        CHECK(ogs2_engine_command(e, 5) == 1);
-        ogs2_engine_tap(e, 400, 500); /* 左键点空白不退出 */
-        CHECK(ogs2_engine_backlog_active(e));
-        ogs2_engine_tap(e, 740, 60);  /* 箭头外不滚动 */
-        CHECK(ogs2_engine_backlog_page(e) == 0);
-        ogs2_engine_wheel(e, 1, 400, 300); /* 最新滚轮下不退出 */
-        CHECK(ogs2_engine_backlog_active(e));
         ogs2_engine_cancel(e, 400, 300);
         CHECK(!ogs2_engine_backlog_active(e));
         ogs2_engine_free(e);
@@ -4258,24 +4169,6 @@ static void test_input_audit(void)
         CHECK(ogs2_engine_menu_hover(e) == 2);
         CHECK(ogs2_engine_cursor_confirm(e) == 1);
         CHECK(!ogs2_engine_menu_active(e));
-        ogs2_engine_free(e);
-    }
-    /* 触屏菜单 chip：矩形命中按下即悬停，长按取消不误选 */
-    {
-        ogs2_engine *e = ogs2_engine_new();
-        int cx, cy, cw, ch;
-        ogs2_engine_set_touch_mode(e, 1);
-        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
-        CHECK(ogs2_engine_start_script(e, "IMENU") == OGS2_OK);
-        ogs2_engine_update(e, 16);
-        CHECK(ogs2_engine_menu_active(e));
-        ogs2_engine_menu_chip_rect(e, 0, &cx, &cy, &cw, &ch);
-        ogs2_engine_hover(e, cx + cw / 2, cy + ch / 2);
-        CHECK(ogs2_engine_menu_hover(e) == 0);
-        ogs2_engine_cancel(e, cx + cw / 2, cy + ch / 2);
-        CHECK(ogs2_engine_menu_active(e)); /* 长按 chip 不误选 chip0 */
-        ogs2_engine_hover(e, 10, 10);      /* 滑出清悬停 */
-        CHECK(ogs2_engine_menu_hover(e) == -1);
         ogs2_engine_free(e);
     }
     /* 正文滚轮上进 backlog（>=2 条）、滚轮下逐条向新不退出；
@@ -5868,6 +5761,9 @@ static void test_cold_fx(void)
 {
     const char *strs[] = {"BGIMG", "BG2", "MASKIMG", "OVER", "RED"};
     static const struct { int ty, frames; } cases[] = {
+        {22,50},{23,50},{24,64},{25,64},{26,64},{27,64},
+        {28,64},{29,64},{30,32},{31,32},{32,32},
+        {33,32},{34,32},{35,32},{36,32},{37,32},
         {38,128},{39,128},{40,128},{41,128},{42,128},{43,64},
         {44,0},{45,0},
         {48,64},{49,32},{50,64},{51,32},{52,64},{53,32},{54,64},{55,32},
@@ -5880,12 +5776,12 @@ static void test_cold_fx(void)
     uint32_t ops[24];
     tbuf bodies[24];
     int n, i, k;
-    uint8_t *scw[48];
-    size_t ls[48];
+    uint8_t *scw[64];
+    size_t ls[64];
     uint8_t *bg, *bg2, *mask, *over, *red, *pak;
     size_t lbg, lbg2, lmask, lover, lred, lpak;
-    pak_entry_in entries[56];
-    static char names[48][8];
+    pak_entry_in entries[72];
+    static char names[64][8];
     memset(bodies, 0, sizeof(bodies));
 #define CF_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
     bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
@@ -5976,11 +5872,50 @@ static void test_cold_fx(void)
             ogs2_engine_update(e, 25); steps++;
         }
         fb = ogs2_engine_frame(e);
-        if (cases[k].ty >= 60 && cases[k].ty <= 67) {
-            /* 终态: 旧蓝面+掩膜加算(左黑不变/右白饱和), 不跳新绿 */
+        if (cases[k].ty == 60 || cases[k].ty == 61 ||
+            cases[k].ty == 64 || cases[k].ty == 65) {
+            /* mode5 查表恒零: 终态整面黑 (原版 bug 照抄) */
+            CHECK(px_at(fb, 100, 100) == 0);
+            CHECK(px_at(fb, 700, 100) == 0);
+        }
+        if (cases[k].ty == 62 || cases[k].ty == 63) {
+            /* mode4 乘法旧蓝面: 62 alpha256->0 终态旧蓝;
+               63 alpha0->256 左掩膜黑->黑, 右白->旧蓝 */
+            CHECK(px_at(fb, 100, 100) ==
+                  (cases[k].ty == 62 ? ogs2_rgb565(0, 0, 255) : 0));
+            CHECK(px_at(fb, 700, 100) == ogs2_rgb565(0, 0, 255));
+        }
+        if (cases[k].ty == 66 || cases[k].ty == 67) {
+            /* mode2 加算旧蓝面: 66 alpha退终态旧蓝;
+               67 左黑不变旧蓝, 右白饱和 */
             CHECK(px_at(fb, 100, 100) == ogs2_rgb565(0, 0, 255));
-            if (cases[k].ty % 2 == 1)
-                CHECK(px_at(fb, 700, 100) == ogs2_rgb565(255, 255, 255));
+            CHECK(px_at(fb, 700, 100) ==
+                  (cases[k].ty == 66 ? ogs2_rgb565(0, 0, 255)
+                                     : ogs2_rgb565(255, 255, 255)));
+        }
+        if (cases[k].ty == 22 || cases[k].ty == 28 ||
+            cases[k].ty == 30 || cases[k].ty == 31 ||
+            cases[k].ty == 33 || cases[k].ty == 35 ||
+            cases[k].ty == 38 || cases[k].ty == 90)
+            CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
+        if (cases[k].ty == 23 || cases[k].ty == 91)
+            CHECK(px_at(fb, 400, 100) == 0); /* 黑百叶/黑瓷砖终态 */
+        if (cases[k].ty >= 24 && cases[k].ty <= 27) {
+            /* 加算终态: 24/26 旧蓝+新绿=青; 25/27 退回旧蓝 */
+            if (cases[k].ty % 2 == 0)
+                CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 255));
+            else
+                CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        }
+        if (cases[k].ty == 43) {
+            /* 累积缩放 alpha32 绿幽灵盖旧蓝: 绿高蓝低 */
+            CHECK(((px_at(fb, 400, 100) >> 5) & 63) >= 50);
+            CHECK((px_at(fb, 400, 100) & 31) <= 10);
+        }
+        if (cases[k].ty == 69) {
+            /* 累积缩放加算旧蓝: 蓝饱和、无绿 */
+            CHECK((px_at(fb, 400, 100) & 31) >= 30);
+            CHECK(((px_at(fb, 400, 100) >> 5) & 63) <= 2);
         }
         if (cases[k].ty == 44 || cases[k].ty == 45 ||
             cases[k].ty == 92 || cases[k].ty == 93)
