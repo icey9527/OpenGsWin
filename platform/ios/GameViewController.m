@@ -101,6 +101,8 @@
     CFTimeInterval _touchStartTime;
     BOOL _longPressed;
     int _maxTouches;
+    NSTimer *_galleryHoldTimer; /* CG鉴赏长按计时（不用手势，见下） */
+    BOOL _galleryHoldFired;
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -926,6 +928,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)hideMenuPanel
 {
     [self clearCtrl]; /* 面板藏起时按住快进必须松开，防粘连 */
+    [_galleryHoldTimer invalidate]; /* 只停计时，不清已触发标志：
+                                       长按成功关面板后松手仍须
+                                       靠标志挡住补发的短按 */
+    _galleryHoldTimer = nil;
     [_menuPanel setHidden:YES];
 }
 
@@ -2732,6 +2738,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 260, panelH)];
         [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 628)];
+        /* 按钮按下立即送达：默认 delaysContentTouches 会拖住
+           TouchDown，长按计时/按住快进都晚一拍 */
+        [(UIScrollView *)_menuPanel setDelaysContentTouches:NO];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.94]];
         [[_menuPanel layer] setCornerRadius:10];
@@ -2797,14 +2806,17 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 [self styleShellButton:cb];
                 [cb addTarget:self action:acts[ci]
              forControlEvents:UIControlEventTouchUpInside];
-                if (ci == 10) { /* 鉴赏长按后门：强制进+全解锁 */
-                    UILongPressGestureRecognizer *glp =
-                        [[UILongPressGestureRecognizer alloc]
-                            initWithTarget:self
-                            action:@selector(cmdGalleryForce:)];
-                    [glp setMinimumPressDuration:0.6];
-                    [cb addGestureRecognizer:glp];
-                    [glp release];
+                if (ci == 10) { /* CG鉴赏长按后门：强制进+全解锁。
+                    不能用 UILongPressGestureRecognizer：主画面已有
+                    0.45s 长按取消手势，默认手势互斥，先识别的
+                    把按钮 0.6s 长按挤失败，松手只剩短按被未
+                    通关挡（真机实测）。改 TouchDown 计时器，
+                    不参与手势竞争。 */
+                    [cb addTarget:self action:@selector(galleryTouchDown)
+                 forControlEvents:UIControlEventTouchDown];
+                    [cb addTarget:self action:@selector(galleryTouchCancel)
+                 forControlEvents:UIControlEventTouchUpOutside |
+                                  UIControlEventTouchCancel];
                 }
                 [_menuPanel addSubview:cb];
                 [_menuCmdButtons addObject:cb];
@@ -2860,6 +2872,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     case 13: return @"快存";
     case 14: return @"快读";
     case 15: return @"首运行重置";
+    case 16: return @"CG鉴赏（长按全解锁）";
     default: return @"该命令";
     }
 }
@@ -2907,6 +2920,12 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             [self flashMessage:cmd == 13
                 ? @"已快存（SAVE/data127.sav）"
                 : @"已快读"];
+    } else if (cmd == 10 && !_gswin5Active &&
+               strcmp(ogs2_engine_script_name(_engine), "TITLE") == 0) {
+        /* 主菜单短按 CG鉴赏未通关：说清原因和长按后门，
+           不再笼统报“被游戏状态挡下” */
+        [self flashMessage:@"CG鉴赏未通关不能进，长按「CG鉴赏」可强制全解锁"];
+        [self diagLog:@"命令失败 CG鉴赏短按未通关（TITLE）"];
     } else {
         [self commandFailed:[self commandName:cmd]];
     }
@@ -2943,11 +2962,37 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)cmdQuickSave { [self runCommand:13]; }
 - (void)cmdQuickLoad { [self runCommand:14]; }
 - (void)cmdPrevChoice { [self runCommand:12]; }
-- (void)cmdGallery { [self runCommand:10]; } /* SYSG400 鉴赏，触屏此前无入口 */
-- (void)cmdGalleryForce:(UILongPressGestureRecognizer *)g
+/* CG鉴赏短按：主菜单未通关不进（提示见 runCommand），
+   游戏中是道具 ITEM。长按已触发时松手不补短按。 */
+- (void)cmdGallery
 {
-    if ([g state] == UIGestureRecognizerStateBegan)
-        [self runCommand:16]; /* 长按强制进鉴赏+全解锁（不写存档） */
+    [_galleryHoldTimer invalidate];
+    _galleryHoldTimer = nil;
+    if (_galleryHoldFired) {
+        _galleryHoldFired = NO;
+        return;
+    }
+    [self runCommand:10];
+}
+- (void)galleryTouchDown
+{
+    _galleryHoldFired = NO;
+    [_galleryHoldTimer invalidate];
+    _galleryHoldTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
+        target:self selector:@selector(galleryHoldTimerFired)
+        userInfo:nil repeats:NO];
+}
+- (void)galleryHoldTimerFired
+{
+    _galleryHoldTimer = nil;
+    _galleryHoldFired = YES; /* 松手 TouchUpInside 不补短按 */
+    [self runCommand:16]; /* 长按强制进 CG鉴赏+全解锁（不写存档） */
+}
+- (void)galleryTouchCancel
+{
+    [_galleryHoldTimer invalidate];
+    _galleryHoldTimer = nil;
+    _galleryHoldFired = NO;
 }
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
@@ -3156,6 +3201,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                                              selector:@selector(bootDeferred)
                                                object:nil];
     [_link invalidate];
+    [_galleryHoldTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self saveSystem];
     [self stopAudio]; /* 先销毁队列再释放引擎，回调 user 不悬空 */
