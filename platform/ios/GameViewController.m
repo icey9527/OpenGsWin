@@ -92,6 +92,7 @@
     UILabel *_launcherStatus;
     NSMutableArray *_launcherCards;
     BOOL _launcherActive;
+    BOOL _bootPending; /* 首帧后延后扫描+启动未跑（bootDeferred 守卫） */
     NSString *_launcherReason; /* 启动列表状态行（UI 建好前先存这里） */
     uint32_t _lastImageFailCount; /* 图片失败计数变化才写诊断日志 */
     NSString *_saveSubdir;    /* nil=旧平铺存档位置 */
@@ -118,6 +119,8 @@
 - (int)msrfWriteData:(const uint8_t *)data size:(size_t)size;
 - (void)flashMessage:(NSString *)message;
 - (void)scanGames;
+- (void)bootDeferred;
+- (int)pakMagicAtPath:(NSString *)path;
 - (int)launchEntry:(const ogs_launcher_entry *)entry;
 - (void)buildLauncherUI;
 - (void)layoutLauncherCards;
@@ -319,6 +322,31 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
            @"或 Documents/，然后点「重新扫描」";
 }
 
+/* 只读包头 28 字节（0x1C，GsWin2 包最小头长）判 magic：
+   0=非 pak/太小/打不开，2=GsWin2 包，5=DataPack5。
+   非 pak（散文件/存档/封面等）不做整文件映射——慢磁盘上
+   mmap 建映射+首触页的代价只花在确认是 pak 的文件上，
+   低内存下也不为无关文件占虚拟地址空间。 */
+- (int)pakMagicAtPath:(NSString *)path
+{
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    NSData *head;
+    const void *bytes;
+    if (!fh)
+        return 0;
+    head = [fh readDataOfLength:0x1C];
+    [fh closeFile];
+    if (!head || [head length] < 0x1C)
+        return 0;
+    bytes = [head bytes];
+    if (memcmp(bytes, "DataPack5", 9) == 0)
+        return 5;
+    if (memcmp(bytes, "GswSys PACK 2.0", 15) == 0 ||
+        memcmp(bytes, "OGS2 PACK 1.0", 13) == 0)
+        return 2;
+    return 0;
+}
+
 - (void)loadPaksFromDir:(NSString *)dir depth:(int)depth
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -354,18 +382,25 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
             }
             continue;
         }
+        {
+            int magic = [self pakMagicAtPath:path];
+            if (magic == 5) {
+                [self diagLog:[NSString stringWithFormat:
+                    @"pak %@ 是 DataPack5（GsWin5），GsWin2 启动忽略"
+                    @"（混合引擎目录？）", path]];
+                continue;
+            }
+            if (magic != 2)
+                continue; /* 只认 PAK，散文件/存档不映射直接跳过 */
+        }
         data = [NSData dataWithContentsOfMappedFile:path];
         if (!data || [data length] < 0x1C)
             continue;
-        if (memcmp([data bytes], "DataPack5", 9) == 0) {
-            [self diagLog:[NSString stringWithFormat:
-                @"pak %@ 是 DataPack5（GsWin5），GsWin2 启动忽略"
-                @"（混合引擎目录？）", path]];
-            continue;
-        }
+        /* 读头与映射之间文件被换/截断的竞态：映射后复核 magic
+           （首字节页本就要触，成本可忽略），不一致不喂引擎 */
         if (memcmp([data bytes], "GswSys PACK 2.0", 15) != 0 &&
             memcmp([data bytes], "OGS2 PACK 1.0", 13) != 0)
-            continue; /* 只认 PAK，散文件/存档跳过 */
+            continue;
         {
             ogs2_pak_kind kind = [self kindForName:file];
             BOOL ok = ogs2_engine_add_pak(_engine, kind, [data bytes],
@@ -450,8 +485,9 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     AudioQueueRef queue = NULL;
     OSStatus err;
     int i;
-    if (_audioQueue || !_engine)
-        return;
+    if (_audioQueue || !_engine || _bootPending)
+        return; /* 首帧/boot 前不起 AudioQueue 线程抢单核；
+                   bootDeferred/launch 清 _bootPending 后再起 */
     memset(&fmt, 0, sizeof(fmt));
     fmt.mSampleRate = OGS2_AUDIO_RATE;
     fmt.mFormatID = kAudioFormatLinearPCM;
@@ -799,8 +835,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 }
 
 /* 启动失败统一回列表：列表可见、菜单钮/面板藏、Ctrl 松开。
-   单游戏直启时列表 UI 可能还没建（_launcherView=nil），
-   viewDidLoad 随后按 _launcherActive 建。 */
+   单游戏直启时列表 UI 可能还没建（_launcherView=nil，setHidden
+   对 nil 安全），bootDeferred 随后按 _launcherActive 建。 */
 - (void)launchFailed:(const ogs_launcher_entry *)entry
               reason:(NSString *)reason
 {
@@ -886,20 +922,30 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 }
                 continue;
             }
-            data = [NSData dataWithContentsOfMappedFile:path];
-            if (!data || [data length] < 0x48)
-                continue;
-            if (memcmp([data bytes], "DataPack5", 9) == 0) {
-                [pakDatas addObject:data];
-                [pakPaths addObject:path];
-                [self diagLog:[NSString stringWithFormat:
-                    @"DataPack5 %@ size=%lu", path,
-                    (unsigned long)[data length]]];
-            } else if (memcmp([data bytes], "GswSys PACK 2.0", 15) == 0 ||
-                       memcmp([data bytes], "OGS2 PACK 1.0", 13) == 0) {
-                [self diagLog:[NSString stringWithFormat:
-                    @"pak %@ 是 GsWin2 包，GsWin5 启动忽略"
-                    @"（混合引擎目录？）", path]];
+            {
+                int magic = [self pakMagicAtPath:path];
+                if (magic == 0)
+                    continue; /* 非 pak 不映射 */
+                data = [NSData dataWithContentsOfMappedFile:path];
+                if (!data || [data length] < 0x48)
+                    continue;
+                /* 映射后复核 magic（读头-映射竞态），不一致跳过 */
+                if (magic == 5 &&
+                    memcmp([data bytes], "DataPack5", 9) == 0) {
+                    [pakDatas addObject:data];
+                    [pakPaths addObject:path];
+                    [self diagLog:[NSString stringWithFormat:
+                        @"DataPack5 %@ size=%lu", path,
+                        (unsigned long)[data length]]];
+                } else if (magic == 2 &&
+                           (memcmp([data bytes],
+                                   "GswSys PACK 2.0", 15) == 0 ||
+                            memcmp([data bytes],
+                                   "OGS2 PACK 1.0", 13) == 0)) {
+                    [self diagLog:[NSString stringWithFormat:
+                        @"pak %@ 是 GsWin2 包，GsWin5 启动忽略"
+                        @"（混合引擎目录？）", path]];
+                }
             }
         }
     }
@@ -1125,6 +1171,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)rescanGames
 {
     int visible, i;
+    if (_bootPending)
+        return; /* boot 延后扫描还没跑，不与之竞态重复扫/建 UI */
     [self diagLog:@"重新扫描游戏"];
     [self hideMenuPanel];
     [self scanGames];
@@ -1171,6 +1219,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
    显示列表不自动重启动（单游戏也停在列表，可重新扫描/点选）。 */
 - (void)returnToLauncher
 {
+    if (_bootPending)
+        return; /* _games 未扫，buildLauncherUI 无数据可建 */
     if (_started && !_gswin5Active)
         [self saveSystem];
     [self stopAudio];
@@ -1195,6 +1245,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     CGRect bounds = [[self view] bounds];
     UILabel *title;
     int i;
+    if (!_games)
+        return; /* boot 延后扫描未跑时无条目可建，防空解引用 */
     _launcherView = [[UIView alloc] initWithFrame:bounds];
     [_launcherView setBackgroundColor:
         [UIColor colorWithRed:0.07 green:0.07 blue:0.13 alpha:1]];
@@ -1311,6 +1363,76 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         width, 8 + (([_launcherCards count] + cols - 1) / cols) * 240)];
 }
 
+/* 首帧后延后启动（低内存/慢磁盘/单核）：viewDidLoad 只建黑
+   画面+基础 UI，扫描游戏（bundle game/ -> Documents 根平铺 ->
+   Documents/game/，低->高优先）与单游戏直启在此跑，磁盘 IO
+   不堵首帧上屏。单游戏直接启动；启动失败/多游戏/零游戏显示
+   启动列表 + 中文原因 + 重新扫描（不再黑屏只剩英文状态）。
+   入口先清 _bootPending：重复 viewDidAppear/重复投递只跑
+   一次，launch 内的 startAudio 也不再被 boot 门挡住。 */
+- (void)bootDeferred
+{
+    int visible;
+    if (!_bootPending)
+        return;
+    _bootPending = NO;
+    [[NSFileManager defaultManager]
+        createDirectoryAtPath:
+            [_docsDir stringByAppendingPathComponent:@"game"]
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+    [self diagResetLog];
+    [self scanGames];
+    visible = ogs_launcher_visible_count(_games);
+    if (visible == 1) {
+        int i;
+        ogs_launcher_launch_cb cb;
+        cb.user = self;
+        cb.start_gswin2 = ios_launch_gswin2;
+        cb.start_gswin5 = ios_launch_gswin5;
+        for (i = 0; i < _games->count; i++)
+            if (!_games->entries[i].hidden &&
+                ogs_launcher_launch(&_games->entries[i], &cb) < 0)
+                [self setLauncherStatus:[NSString stringWithFormat:
+                    @"%@ 启动失败：未识别出引擎（pak 包头探测失败），"
+                    @"请确认游戏文件完整，详情见 Documents/opengswin.log",
+                    [NSString stringWithUTF8String:
+                        _games->entries[i].name]]];
+        if (!_started) {
+            _launcherActive = YES; /* 单游戏启动失败也回列表 */
+            if (!_launcherReason)
+                [self setLauncherStatus:[NSString stringWithFormat:
+                    @"启动失败：%@。详情见 Documents/opengswin.log",
+                    [self chineseEngineStatus]]];
+        }
+    } else if (visible > 1) {
+        _launcherActive = YES;
+        [self setLauncherStatus:[NSString stringWithFormat:
+            @"发现 %d 个游戏，请点选启动", visible]];
+    } else {
+        _launcherActive = YES;
+        [self setLauncherStatus:[self zeroGameReason]];
+        [self diagLog:@"零游戏：显示启动列表与放置说明"];
+    }
+    /* 按结果收尾 UI：列表态建/显 launcher、藏菜单钮与面板；
+       进游戏态藏列表、显菜单钮并提到最前（launch 内已设过
+       一遍，这里统一兜底，保证状态与显隐一致）。 */
+    if (_launcherActive) {
+        if (!_launcherView)
+            [self buildLauncherUI];
+        [_launcherView setHidden:NO];
+        [[self view] bringSubviewToFront:_launcherView];
+        [_menuBtn setHidden:YES];
+        [self hideMenuPanel];
+    } else {
+        [_launcherView setHidden:YES];
+        [_menuBtn setHidden:NO];
+        [[self view] bringSubviewToFront:_menuBtn];
+    }
+    _lastTime = CACurrentMediaTime(); /* 扫描/启动耗时不算进首帧 dt */
+    _dtCarryMs = 0;
+    [self startAudio]; /* launch 已起则空转；列表态在此补起 */
+}
+
 - (void)viewDidLoad
 {
     NSString *docs;
@@ -1342,45 +1464,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [self loadShellCfg];
     _bundleGameDir = [[[[NSBundle mainBundle] resourcePath]
                           stringByAppendingPathComponent:@"game"] retain];
-    /* 扫描游戏：bundle game/ -> Documents 根平铺 -> Documents/game/
-       （低->高优先）。单游戏直接启动；启动失败/多游戏/零游戏都
-       显示启动列表 + 中文原因 + 重新扫描（不再黑屏只剩英文状态）。 */
-    [[NSFileManager defaultManager]
-        createDirectoryAtPath:[docs stringByAppendingPathComponent:@"game"]
-        withIntermediateDirectories:YES attributes:nil error:NULL];
-    [self diagResetLog];
-    [self scanGames];
-    if (ogs_launcher_visible_count(_games) == 1) {
-        int i;
-        ogs_launcher_launch_cb cb;
-        cb.user = self;
-        cb.start_gswin2 = ios_launch_gswin2;
-        cb.start_gswin5 = ios_launch_gswin5;
-        for (i = 0; i < _games->count; i++)
-            if (!_games->entries[i].hidden &&
-                ogs_launcher_launch(&_games->entries[i], &cb) < 0)
-                [self setLauncherStatus:[NSString stringWithFormat:
-                    @"%@ 启动失败：未识别出引擎（pak 包头探测失败），"
-                    @"请确认游戏文件完整，详情见 Documents/opengswin.log",
-                    [NSString stringWithUTF8String:
-                        _games->entries[i].name]]];
-        if (!_started) {
-            _launcherActive = YES; /* 单游戏启动失败也回列表 */
-            if (!_launcherReason)
-                [self setLauncherStatus:[NSString stringWithFormat:
-                    @"启动失败：%@。详情见 Documents/opengswin.log",
-                    [self chineseEngineStatus]]];
-        }
-    } else if (ogs_launcher_visible_count(_games) > 1) {
-        _launcherActive = YES;
-        [self setLauncherStatus:[NSString stringWithFormat:
-            @"发现 %d 个游戏，请点选启动",
-            ogs_launcher_visible_count(_games)]];
-    } else {
-        _launcherActive = YES;
-        [self setLauncherStatus:[self zeroGameReason]];
-        [self diagLog:@"零游戏：显示启动列表与放置说明"];
-    }
+    /* 启动优化：viewDidLoad 只建黑画面+基础 UI 先上屏，扫描+启动
+       延后到首帧后（viewDidAppear -> afterDelay:0 -> bootDeferred）。
+       延后期间 _launcherActive=YES、_started=NO、菜单钮隐藏（见下）：
+       frame/触摸/gamePoint 全走启动列表分支，不推进未启动的引擎、
+       不误触；音频也等 boot 后再起（startAudio 的 _bootPending 门）。 */
+    _bootPending = YES;
+    _launcherActive = YES;
+    _started = NO;
 
     _imageView = [[UIImageView alloc] initWithFrame:[[self view] bounds]];
     [_imageView setContentMode:UIViewContentModeScaleToFill];
@@ -1441,10 +1532,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
       forControlEvents:UIControlEventTouchUpInside];
     [[self view] addSubview:menuBtn];
     _menuBtn = menuBtn;
-    if (_launcherActive) {
-        [self buildLauncherUI];
-        [_menuBtn setHidden:YES];
-    }
+    /* boot 未完成：菜单钮先藏，launcher UI 等 bootDeferred
+       扫描后按结果建（此时 _games 尚为 NULL，不能建列表） */
+    [_menuBtn setHidden:YES];
 
     (void)tap; /* 点按走 touchesEnded 直达引擎，不被手势 requireFailure 拖住 */
     /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
@@ -1495,7 +1585,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [_link addToRunLoop:[NSRunLoop mainRunLoop]
                 forMode:NSRunLoopCommonModes];
     _lastTime = CACurrentMediaTime();
-    [self startAudio];
+    /* 音频不在此起：bootDeferred/launch 完成后再 startAudio，
+       首帧前不起 AudioQueue 线程（startAudio 亦有 _bootPending 门） */
 }
 
 - (void)renderAudio:(int16_t *)out frames:(size_t)frames
@@ -1546,7 +1637,18 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
-    [self startAudio];
+    [self startAudio]; /* boot 前被 _bootPending 门挡，boot 后补起 */
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    /* 首帧（黑画面）已上屏后再投递扫描+启动：afterDelay:0 让出
+       一次 runloop 提交，磁盘 IO 不堵首帧。重复 appear 会重复
+       投递，bootDeferred 入口清 _bootPending 保证只跑一次。 */
+    if (_bootPending)
+        [self performSelector:@selector(bootDeferred) withObject:nil
+                   afterDelay:0];
 }
 
 - (int)systemWriteData:(const uint8_t *)data size:(size_t)size
@@ -2077,6 +2179,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     uint32_t dt;
     (void)link;
     _lastTime = now;
+    if (_bootPending)
+        return; /* 黑画面首帧期：不推进未启动引擎、不贴帧；
+                   _lastTime 已刷新，boot 后 dt 不跳变 */
     if (elapsedMs > 100.0) {
         dt = 100;
         _dtCarryMs = 0; /* 后台恢复不额外追赶 */
@@ -2880,6 +2985,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 
 - (void)dealloc
 {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(bootDeferred)
+                                               object:nil];
     [_link invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self saveSystem];

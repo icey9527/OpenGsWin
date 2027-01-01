@@ -33,6 +33,7 @@ typedef struct ogs2_pak {
     uint32_t cache_index; /* UINT32_MAX=空 */
     uint8_t *comp_cache; /* 文件后端+重打包：压缩字节暂存 */
     size_t comp_cap;
+    uint32_t *name_hash; /* 名字哈希索引（0=空槽，否则条目号+1） */
 } ogs2_pak;
 
 typedef struct ogs2_pak_entry {
