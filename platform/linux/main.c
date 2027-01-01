@@ -1,4 +1,11 @@
-/* OpenGsWin Linux / PortMaster 壳：SDL2 软件渲染。
+/* OpenGsWin Linux / PortMaster / PSV 壳：SDL2 软件渲染。
+   PSV（__vita__，VitaSDK SDL2）：960x544 全屏，pak 放
+   ux0:data/OpenGsWin/game/（或平铺 ux0:data/OpenGsWin/），
+   存档 ux0:data/OpenGsWin/saves/；pak 走文件后端按条目读
+   （GRP.pak 约 300MB 不整包进内存）；按键 ×确认 ○取消
+   □鉴赏 △回想 Start 系统菜单 L/R 滚轮，触屏同移动端映射；
+   正文图集优先游戏目录 font.atlas，否则 vpk 内置 app0:font.atlas
+   （CP936 子集，CI 生成）。
    输入：手柄/键盘为主（A 确认、B 取消、方向键选择、Start 菜单），
    鼠标/触摸点按保留。资源根（低->高优先）：
    ~/.local/share/opengswin/game/、exe 同目录 game/、exe 同目录与
@@ -28,6 +35,9 @@
 #else
 #define ogs_mkdir(p) mkdir(p, 0777)
 #endif
+#ifndef PATH_MAX
+#define PATH_MAX 1024
+#endif
 
 #include <SDL.h>
 
@@ -44,10 +54,17 @@ typedef struct {
     size_t size;
 } blob;
 
+/* PSV 文件后端 pak：FILE* 按条目随机读，不整包进内存。 */
+typedef struct {
+    FILE *fp;
+    size_t size;
+} pak_file;
+
 typedef struct {
     ogs2_engine *eng;
     ogs2_atlas atlas;
     blob paks[MAX_PAKS];
+    pak_file pak_files[MAX_PAKS];
     int pak_count;
     int have_scr;
     int has_chs; /* 有 chs.pak 时编码默认 CP936（手动改后持久化优先） */
@@ -143,6 +160,16 @@ static uint8_t *read_file(const char *path, size_t *out_size)
     fclose(f);
     *out_size = (size_t)sz;
     return buf;
+}
+
+static int pak_read_at(void *user, size_t off, uint8_t *buf, size_t len)
+{
+    pak_file *pf = (pak_file *)user;
+    if (!pf || !pf->fp || off > pf->size || len > pf->size - off)
+        return 0;
+    if (fseek(pf->fp, (long)off, SEEK_SET) != 0)
+        return 0;
+    return len == 0 || fread(buf, 1, len, pf->fp) == len;
 }
 
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
@@ -337,22 +364,55 @@ static void load_dir(shell *sh, const char *dir)
         snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
             continue;
-        data = read_file(path, &size);
-        if (!data)
-            continue;
         if (strcmp(e->d_name, "font.atlas") == 0) {
+            data = read_file(path, &size);
+            if (!data)
+                continue;
             if (sh->atlas.data ||
                 ogs2_atlas_load(data, size, &sh->atlas) != OGS2_OK)
                 free(data);
             continue; /* atlas 持有 data，退出时释放 */
         }
+        kind = kind_for_name(e->d_name);
+#ifdef __vita__
+        /* PSV：只读头验 magic，条目按需从文件读（300MB 包不进内存） */
+        {
+            FILE *fp = fopen(path, "rb");
+            uint8_t head[16];
+            long fsz;
+            if (!fp)
+                continue;
+            if (fseek(fp, 0, SEEK_END) != 0 || (fsz = ftell(fp)) < 0x1C ||
+                fseek(fp, 0, SEEK_SET) != 0 ||
+                fread(head, 1, sizeof(head), fp) != sizeof(head) ||
+                (memcmp(head, "GswSys PACK 2.0", 15) != 0 &&
+                 memcmp(head, "OGS2 PACK 1.0", 13) != 0) ||
+                sh->pak_count >= MAX_PAKS) {
+                fclose(fp);
+                continue;
+            }
+            size = (size_t)fsz;
+            sh->pak_files[sh->pak_count].fp = fp;
+            sh->pak_files[sh->pak_count].size = size;
+            if (ogs2_engine_add_pak_file(
+                    sh->eng, kind, pak_read_at,
+                    &sh->pak_files[sh->pak_count], size) != OGS2_OK) {
+                fclose(fp);
+                sh->pak_files[sh->pak_count].fp = NULL;
+                continue;
+            }
+            sh->pak_count++;
+        }
+#else
+        data = read_file(path, &size);
+        if (!data)
+            continue;
         if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
             memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
             sh->pak_count >= MAX_PAKS) {
             free(data);
             continue; /* 只认 PAK，散文件/存档跳过 */
         }
-        kind = kind_for_name(e->d_name);
         if (ogs2_engine_add_pak(sh->eng, kind, data, size) != OGS2_OK) {
             free(data);
             continue;
@@ -360,6 +420,7 @@ static void load_dir(shell *sh, const char *dir)
         sh->paks[sh->pak_count].data = data;
         sh->paks[sh->pak_count].size = size;
         sh->pak_count++;
+#endif
         if (kind == OGS2_PAK_SCR || kind == OGS2_PAK_CHS)
             sh->have_scr = 1;
         if (kind == OGS2_PAK_CHS)
@@ -372,6 +433,10 @@ static void load_dir(shell *sh, const char *dir)
 
 static void exe_dir(char *out, size_t cap)
 {
+#ifdef __vita__
+    snprintf(out, cap, "ux0:data/OpenGsWin");
+    return;
+#else
     char *slash;
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
@@ -396,6 +461,7 @@ static void exe_dir(char *out, size_t cap)
         *slash = '\0';
     else if (slash)
         slash[1] = '\0';
+#endif
 }
 
 
@@ -583,8 +649,13 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     int i;
     if (sh->audio_dev > 0)
         SDL_PauseAudioDevice(sh->audio_dev, 1);
-    for (i = 0; i < sh->pak_count; i++)
+    for (i = 0; i < sh->pak_count; i++) {
         free(sh->paks[i].data);
+        sh->paks[i].data = NULL;
+        if (sh->pak_files[i].fp)
+            fclose(sh->pak_files[i].fp);
+        sh->pak_files[i].fp = NULL;
+    }
     sh->pak_count = 0;
     sh->have_scr = 0;
     sh->has_chs = 0;
@@ -608,6 +679,14 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     ogs2_engine_set_msrf_cb(sh->eng, msrf_load_cb, msrf_write_cb, sh);
     for (i = 0; i < entry->root_count; i++)
         load_dir(sh, entry->roots[i]);
+#ifdef __vita__
+    if (!sh->atlas.data) { /* vpk 内置 CP936 子集图集兜底 */
+        size_t asize = 0;
+        uint8_t *adata = read_file("app0:font.atlas", &asize);
+        if (adata && ogs2_atlas_load(adata, asize, &sh->atlas) != OGS2_OK)
+            free(adata);
+    }
+#endif
     if (sh->atlas.data)
         ogs2_engine_set_atlas(sh->eng, &sh->atlas);
     system_load(sh);
@@ -1120,6 +1199,11 @@ static void draw_launcher(shell *sh)
                   ogs2_rgb565(150, 150, 170), 1);
 }
 
+#ifdef __vita__
+/* PSV 堆：图集+条目缓存+音频副本，160MB 足够（pak 不整包进内存） */
+unsigned int _newlib_heap_size_user = 160 * 1024 * 1024;
+#endif
+
 int main(int argc, char **argv)
 {
     shell sh;
@@ -1156,12 +1240,18 @@ int main(int argc, char **argv)
     /* 默认等比例铺满屏幕（保持宽高比、黑边最小），整数倍在菜单里选 */
     ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
     exe_dir(dir, sizeof(dir));
+#ifdef __vita__
+    ogs_mkdir("ux0:data/OpenGsWin");
+    ogs_mkdir("ux0:data/OpenGsWin/game");
+    ogs_mkdir("ux0:data/OpenGsWin/saves");
+#endif
     snprintf(sh.base_save_dir, sizeof(sh.base_save_dir), "%s/saves", dir);
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", sh.base_save_dir);
 
     /* 资源根低->高优先：XDG/home、exe 同目录 game/、exe 同目录与
        当前目录平铺 pak、--game-dir。game/ 扫描子文件夹 ini +
        平铺探测；同目录只探平铺（docs/launcher.md）。 */
+#ifndef __vita__
     {
         const char *home = getenv("HOME");
         const char *xdg = getenv("XDG_DATA_HOME");
@@ -1176,6 +1266,7 @@ int main(int argc, char **argv)
             nroots++;
         }
     }
+#endif
     snprintf(roots_buf[nroots], PATH_MAX, "%s/game", dir);
     roots[nroots] = roots_buf[nroots];
     nroots++;
@@ -1193,11 +1284,13 @@ int main(int argc, char **argv)
     /* exe 同目录平铺 pak（原版游戏文件夹形态），game/ 兼容保留；
        优先级高于 game/，低于显式 --game-dir */
     scan_flat(&sh, dir);
+#ifndef __vita__
     {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof(cwd)) && strcmp(cwd, dir) != 0)
             scan_flat(&sh, cwd);
     }
+#endif
     if (game_dir_arg)
         scan_root(&sh, roots[nroots - 1]);
     ogs_launcher_finalize(sh.games);
@@ -1245,6 +1338,16 @@ int main(int argc, char **argv)
         sh.launcher_active = 1;
     }
     if (!sh.started && !sh.launcher_active) {
+#ifdef __vita__
+        snprintf(sh.status, sizeof(sh.status),
+                 "No game data found.\n\n"
+                 "Copy pak files to:\n\n"
+                 "  ux0:data/OpenGsWin/game/<game>/\n"
+                 "    game.ini + pak files\n\n"
+                 "or flat into ux0:data/OpenGsWin/game/\n\n"
+                 "then restart.\n\n"
+                 "Start: menu    Circle: quit");
+#else
         snprintf(sh.status, sizeof(sh.status),
                  "No game data found.\n\n"
                  "Copy each game into its own folder:\n\n"
@@ -1254,6 +1357,7 @@ int main(int argc, char **argv)
                  "the executable, or into OpenGsWin/game/\n\n"
                  "then restart.\n\n"
                  "Start: menu    B: quit");
+#endif
         if (sh.launcher_status[0])
             snprintf(sh.status, sizeof(sh.status), "%s",
                      sh.launcher_status);
@@ -1289,8 +1393,12 @@ int main(int argc, char **argv)
     SDL_ShowCursor(SDL_DISABLE);
 #endif
     win = SDL_CreateWindow("OpenGsWin", SDL_WINDOWPOS_CENTERED,
-                           SDL_WINDOWPOS_CENTERED, OGS2_LOGICAL_W,
-                           OGS2_LOGICAL_H,
+                           SDL_WINDOWPOS_CENTERED,
+#ifdef __vita__
+                           960, 544,
+#else
+                           OGS2_LOGICAL_W, OGS2_LOGICAL_H,
+#endif
 #ifdef _WIN32
                            SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
 #else
@@ -1568,6 +1676,7 @@ int main(int argc, char **argv)
                     } else action_move(&sh, 1, 0);
                     break;
                 case SDL_CONTROLLER_BUTTON_START:
+                case SDL_CONTROLLER_BUTTON_BACK: /* PSV Select 同 Start */
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
@@ -1782,8 +1891,11 @@ int main(int argc, char **argv)
     free(sh.fb_prev);
     free(sh.load_buf);
     ogs2_engine_free(sh.eng);
-    for (i = 0; i < sh.pak_count; i++)
+    for (i = 0; i < sh.pak_count; i++) {
         free(sh.paks[i].data);
+        if (sh.pak_files[i].fp)
+            fclose(sh.pak_files[i].fp);
+    }
     ogs2_atlas_free(&sh.atlas);
     for (i = 0; i < OGS_LAUNCHER_MAX_GAMES; i++)
         ogs2_image_free(&sh.covers[i]);

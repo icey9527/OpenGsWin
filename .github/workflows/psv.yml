@@ -1,0 +1,38 @@
+name: PSV
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
+  workflow_dispatch:
+concurrency:
+  group: psv-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  psv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: vitasdk/vitasdk:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDL2 (vdpm) + atlas tools
+        run: |
+          vdpm install sdl2
+          apt-get update -qq
+          apt-get install -y -qq python3-pil fonts-noto-cjk >/dev/null
+      - name: Generate built-in CP936 font atlas
+        run: |
+          mkdir -p build/psv
+          python3 platform/psv/make_font_atlas.py \
+            /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+            build/psv/font.atlas
+      - name: Build VPK (VitaSDK)
+        run: |
+          cmake -B build/psv -S platform/psv \
+            -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
+          cmake --build build/psv -j"$(nproc)"
+          ls -la build/psv/OpenGsWin.vpk
+          python3 -c "import zipfile;print('\n'.join(zipfile.ZipFile('build/psv/OpenGsWin.vpk').namelist()))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin-psv
+          path: build/psv/OpenGsWin.vpk
+          if-no-files-found: error

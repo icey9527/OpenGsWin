@@ -40,6 +40,10 @@ void ogs2_engine_free(ogs2_engine *eng);
    壳层按 bundle 先、Documents 后加入即可实现数据目录优先。 */
 ogs2_err ogs2_engine_add_pak(ogs2_engine *eng, ogs2_pak_kind kind,
                              const uint8_t *data, size_t size);
+/* 文件后端加入资源包（低内存平台按条目读文件，不整包进内存）。 */
+ogs2_err ogs2_engine_add_pak_file(ogs2_engine *eng, ogs2_pak_kind kind,
+                                  ogs2_pak_read_at read_at, void *user,
+                                  size_t size);
 void ogs2_engine_set_file_cb(ogs2_engine *eng, ogs2_engine_file_cb cb,
                              void *user);
 /* 混音器归引擎所有，平台层拉 PCM 输出；音量菜单改 settings.volume 后

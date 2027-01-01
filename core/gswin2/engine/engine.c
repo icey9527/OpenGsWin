@@ -1201,6 +1201,22 @@ ogs2_err ogs2_engine_add_pak(ogs2_engine *eng, ogs2_pak_kind kind,
     return OGS2_OK;
 }
 
+ogs2_err ogs2_engine_add_pak_file(ogs2_engine *eng, ogs2_pak_kind kind,
+                                  ogs2_pak_read_at read_at, void *user,
+                                  size_t size)
+{
+    ogs2_err err;
+    if (!eng || eng->pak_count >= MAX_PAKS)
+        return OGS2_ERR_INVAL;
+    err = ogs2_pak_open_file(read_at, user, size,
+                             &eng->paks[eng->pak_count].pak);
+    if (err != OGS2_OK)
+        return err;
+    eng->paks[eng->pak_count].kind = kind;
+    eng->pak_count++;
+    return OGS2_OK;
+}
+
 void ogs2_engine_set_file_cb(ogs2_engine *eng, ogs2_engine_file_cb cb,
                              void *user)
 {

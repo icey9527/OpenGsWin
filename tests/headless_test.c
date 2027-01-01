@@ -59,6 +59,17 @@ static int negative_tests(void)
         entry.size != 1 || entry.data[0] != 42)
         fails++;
     ogs2_pak_close(&pak);
+    /* 文件后端：只经 read_at 读头/索引/条目，不整包进内存 */
+    {
+        extern int ogs_test_read_at(void *, size_t, uint8_t *, size_t);
+        /* 用下方静态包装（见文件尾） */
+        if (ogs2_pak_open_file(ogs_test_read_at, raw_pak,
+                               sizeof(raw_pak), &pak) != OGS2_OK ||
+            ogs2_pak_find(&pak, "T", &entry) != OGS2_OK ||
+            entry.size != 1 || entry.data[0] != 42)
+            fails++;
+        ogs2_pak_close(&pak);
+    }
     raw_pak[0x18] = 0x1c;
     if (ogs2_pak_open(raw_pak, sizeof(raw_pak) - 2, &pak) == OGS2_OK)
         fails++;
@@ -185,4 +196,11 @@ int main(int argc, char **argv)
     ogs2_pak_close(&pak);
     free(data);
     return errors ? 1 : 0;
+}
+
+/* 文件后端测试的 read_at：user 指向内存镜像，模拟按偏移读文件。 */
+int ogs_test_read_at(void *user, size_t off, uint8_t *buf, size_t len)
+{
+    memcpy(buf, (const uint8_t *)user + off, len);
+    return 1;
 }
