@@ -746,6 +746,18 @@ JNIEXPORT void JNICALL JNI_FN(nativeTap)(JNIEnv *env, jobject thiz, jint x, jint
     }
     pthread_mutex_unlock(&sh.lock);
 }
+JNIEXPORT jint JNICALL JNI_FN(nativeTopMenu)(JNIEnv *env, jobject thiz,
+                                              jint show)
+{
+    jint r = 0;
+    (void)env; (void)thiz;
+    pthread_mutex_lock(&sh.lock);
+    if (!sh.launcher_active && sh.eng && sh.started)
+        r = show < 0 ? ogs2_engine_top_menu_active(sh.eng)
+                     : ogs2_engine_top_menu_show(sh.eng, show);
+    pthread_mutex_unlock(&sh.lock);
+    return r;
+}
 JNIEXPORT void JNICALL JNI_FN(nativeCancel)(JNIEnv *env, jobject thiz, jint x, jint y)
 {
     (void)env; (void)thiz;

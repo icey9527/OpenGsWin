@@ -45,6 +45,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private native int nativeFrame(short[] pixels);
     private native void nativeTap(int x, int y);
     private native void nativeCancel(int x, int y);
+    private native int nativeTopMenu(int show); /* 1开 0关 -1查 */
     private native void nativeWheel(int dir, int x, int y);
     private native void nativeHover(int x, int y);
     private native void nativePress(int x, int y);
@@ -437,6 +438,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return new RectF(dstX + 6, dstY + 6, dstX + 6 + s, dstY + 6 + s);
     }
     private void drawMenuButton(Canvas c) {
+        if (nativeTopMenu(-1) != 0) return; /* 免遮顶部菜单 SAVE */
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         RectF r = menuButtonRect();
         p.setColor(Color.argb(140, 20, 20, 40));
@@ -517,7 +519,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         switch (ev.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:
             if (menuOpen) { menuTap(x, y); return true; }
-            if (menuButtonRect().contains(x, y)) { menuOpen = true; return true; }
+            if (nativeTopMenu(-1) == 0 &&
+                menuButtonRect().contains(x, y)) { menuOpen = true; return true; }
             if (logicalX(x) < 0 || logicalX(x) >= W ||
                 logicalY(y) < 0 || logicalY(y) >= H) {
                 gestureActive = false; /* 黑边按下不进引擎（同 iOS） */
@@ -555,6 +558,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (maxPointers >= 2 ||
                 (dur >= 450 && Math.abs(dx) < 40 && Math.abs(dy) < 40))
                 nativeCancel(cx, cy);            /* 长按/双指=取消 */
+            else if (dy > 40 && logicalY(downY) <= 48 &&
+                     nativeTopMenu(1) != 0)
+                ; /* 顶部下拉调出原版顶部菜单，不推进 */
+            else if (dy < -40 && nativeTopMenu(-1) != 0)
+                nativeTopMenu(0); /* 上滑隐藏顶部菜单 */
             else if (dy < -40) nativeWheel(-1, cx, cy); /* 上滑回想 */
             else if (dy > 40) nativeWheel(1, cx, cy);   /* 下滑推进/backlog退出 */
             else if (inside && Math.abs(dx) < 40 && dur < 450)

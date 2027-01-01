@@ -114,6 +114,18 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
    画面间直接切换（原版顶部菜单），存档需 BTN_EN 允许。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
+/* 原版顶部菜单 SYSG006（FUN_0040d9d0/dc10）：800x28 五项
+   SAVE/LOAD/CONFIG/QUIT/EXIT，TITLE 脚本不开。桌面鼠标移到
+   逻辑 y<28 自动弹出、y>=28 隐藏（hover 内建）；触屏端由壳层
+   顶部下拉调 top_menu_show(1)，点条外/上滑/取消隐藏；掌机/
+   PS2 按键 top_menu_toggle + 方向键选、确认执行、取消隐藏。
+   top_menu_show/toggle 返回 1=已显示/已切换，0=被挡（TITLE/
+   转场/选择/书本/鉴赏/backlog 等）。点击后按下态 8 帧
+   （160ms）再播 SSE003 执行，与原版一致。 */
+int ogs2_engine_top_menu_show(ogs2_engine *eng, int show);
+int ogs2_engine_top_menu_toggle(ogs2_engine *eng);
+int ogs2_engine_top_menu_active(const ogs2_engine *eng);
+int ogs2_engine_top_menu_hover(const ogs2_engine *eng);
 /* 触屏模式（iOS/安卓壳开启，桌面鼠标保持原版语义）：backlog
    单指下滑到最新即退出、点空白退出、箭头/滚动条命中扩张、
    长按取消落在 chip/选择肢/窗口按钮上不误触发。呈现不变。 */

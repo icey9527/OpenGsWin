@@ -3,16 +3,17 @@
    mass:/OpenGsWin/game/（USB），存档 mass:/OpenGsWin/saves/；
    32MB 内存 pak 走文件后端按条目读；GS 纹理无 RGB565，
    贴屏前转 ABGR1555；手柄 ×确认 ○取消 □鉴赏 △回想
-   Start/Select 系统菜单 L1/R1 滚轮 L2/R2 按住快进；正文图集
+   Start 原版顶部菜单 Select 系统菜单 L1/R1 滚轮 L2/R2 按住快进；正文图集
    优先游戏目录 font.atlas，否则 mass:/OpenGsWin/font.atlas。
    PSV（__vita__，VitaSDK SDL2）：960x544 全屏，pak 放
    ux0:data/OpenGsWin/game/（或平铺 ux0:data/OpenGsWin/），
    存档 ux0:data/OpenGsWin/saves/；无 mmap，pak 走核心文件
    后端按条目读（GRP.pak 约 300MB 不整包进内存）；按键 ×确认
-   ○取消 □鉴赏 △回想 Start/Select 系统菜单 L/R 滚轮，触屏
-   同移动端映射；正文 vpk 内置全量思源黑体 app0:font.ttc（OFL），
-   SDL2_ttf/FreeType 原生分辨率叠字；TTF 打开失败回退
-   app0:font.atlas（CP936 子集，CI 生成）。
+   ○取消 □鉴赏 △回想 Start 原版顶部菜单 Select 系统菜单 L/R 滚轮，
+   触屏顶部下拉也可调出顶部菜单，同移动端映射；正文 vpk 内置
+   全量思源黑体 app0:font.ttc（OFL），SDL2_ttf/FreeType 原生
+   分辨率叠字；TTF 打开失败回退 app0:font.atlas（CP936 子集，
+   CI 生成）。
    输入：手柄/键盘为主（A 确认、B 取消、方向键选择、Start 菜单），
    鼠标/触摸点按保留。资源根（低->高优先）：
    ~/.local/share/opengswin/game/、exe 同目录 game/、exe 同目录与
@@ -861,6 +862,9 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     sh->eng = ogs2_engine_new();
     if (!sh->eng)
         return 0;
+#ifdef __vita__
+    ogs2_engine_set_touch_mode(sh->eng, 1); /* 顶部下拉/点条外隐藏 */
+#endif
     ogs2_engine_settings(sh->eng)->scale = OGS2_SCALE_FIT;
     if (entry->save_dir[0])
         snprintf(sh->save_dir, sizeof(sh->save_dir), "%s/%s",
@@ -1392,7 +1396,10 @@ static int ps2_joy_button(shell *sh, int btn)
     case PS2_BTN_TRIANGLE:
         if (!sh->menu_open) ogs2_engine_command(sh->eng, 5);
         break;
-    case PS2_BTN_START: case PS2_BTN_SELECT:
+    case PS2_BTN_START: /* 原版顶部菜单，方向选/×执行/○隐藏 */
+        if (!sh->menu_open) ogs2_engine_top_menu_toggle(sh->eng);
+        break;
+    case PS2_BTN_SELECT: /* 壳系统菜单 */
         sh->menu_open = !sh->menu_open;
         break;
     case PS2_BTN_UP: action_move(sh, -1, 1); break;
@@ -1931,6 +1938,9 @@ int main(int argc, char **argv)
     sh.eng = ogs2_engine_new();
     if (!sh.eng)
         return 1;
+#ifdef __vita__
+    ogs2_engine_set_touch_mode(sh.eng, 1);
+#endif
     /* 默认等比例铺满屏幕（保持宽高比、黑边最小），整数倍在菜单里选 */
     ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
     exe_dir(dir, sizeof(dir));
@@ -2401,7 +2411,12 @@ int main(int argc, char **argv)
                     break;
                 case SDLK_t: ogs2_engine_command(sh.eng, 4); break;
                 case SDLK_F7: ogs2_engine_command(sh.eng, 10); break;
-                case SDLK_m: case SDLK_TAB:
+                case SDLK_m: /* 原版顶部菜单（鼠标顶边悬停也可） */
+                    if (!sh.menu_open)
+                        ogs2_engine_top_menu_toggle(sh.eng);
+                    sh.force_draw = 1;
+                    break;
+                case SDLK_TAB: /* 壳系统菜单 */
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
                 case SDLK_q:
@@ -2451,8 +2466,12 @@ int main(int argc, char **argv)
                         if (menu_adjust(&sh, 1)) running = 0;
                     } else action_move(&sh, 1, 0);
                     break;
-                case SDL_CONTROLLER_BUTTON_START:
-                case SDL_CONTROLLER_BUTTON_BACK: /* PSV Select 同 Start */
+                case SDL_CONTROLLER_BUTTON_START: /* 原版顶部菜单 */
+                    if (!sh.menu_open)
+                        ogs2_engine_top_menu_toggle(sh.eng);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_BACK: /* Select 壳系统菜单 */
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
@@ -2569,6 +2588,12 @@ int main(int argc, char **argv)
                             (dur >= 450 && dx > -40 && dx < 40 &&
                              dy > -40 && dy < 40))
                             ogs2_engine_cancel(sh.eng, lx, ly);
+                        else if (dy > 40 && sh.finger_y <= 48 &&
+                                 ogs2_engine_top_menu_show(sh.eng, 1))
+                            ; /* 顶部下拉调出原版顶部菜单，不推进 */
+                        else if (dy < -40 &&
+                                 ogs2_engine_top_menu_active(sh.eng))
+                            ogs2_engine_top_menu_show(sh.eng, 0);
                         else if (dy < -40)
                             ogs2_engine_wheel(sh.eng, -1, lx, ly);
                         else if (dy > 40)

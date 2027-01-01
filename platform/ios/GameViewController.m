@@ -1538,7 +1538,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 
     (void)tap; /* 点按走 touchesEnded 直达引擎，不被手势 requireFailure 拖住 */
     /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
-       下滑=滚轮下(推进)；backlog 内单指下滑到最新/点空白即退出
+       下滑=滚轮下(推进)，顶部边缘下拉=原版顶部菜单（点条外/
+       上滑隐藏）；backlog 内单指下滑到最新/点空白即退出
        （引擎 touch_mode），长按/双指退出保留 */
     UILongPressGestureRecognizer *lp =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -2197,6 +2198,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         }
         return;
     }
+    /* 顶部菜单弹出时藏折叠按钮，免遮 SAVE 左端 */
+    [_menuBtn setHidden:!_gswin5Active && _engine &&
+                        ogs2_engine_top_menu_active(_engine)];
     if (_ctrlHeld && (!_menuPanel || [_menuPanel isHidden]))
         [self clearCtrl]; /* 不变式：面板藏起按住快进必松开 */
     if (!_menuPanel || [_menuPanel isHidden] || _ctrlHeld) {
@@ -2232,7 +2236,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     CGRect gr = [self gameRect];
     CGFloat scale;
     int gx, gy;
-    if (_launcherActive || CGRectContainsPoint([_menuBtn frame], p) ||
+    if (_launcherActive ||
+        (![_menuBtn isHidden] &&
+         CGRectContainsPoint([_menuBtn frame], p)) ||
         !CGRectContainsPoint(gr, p))
         return NO;
     scale = gr.size.width / OGS2_LOGICAL_W;
@@ -2378,7 +2384,16 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         /* 慢滑也算滚轮（长按取消只在手指基本不动时触发，
            移动后 recognizer 自行失败）；点按才限时+小位移，
            拖滑杆/滚动条松手不补点按误触。 */
-        if (dy < -40) [self onSwipe:-1];
+        int sx = -1, sy = -1;
+        BOOL haveStart = [self gamePoint:_touchStart x:&sx y:&sy];
+        if (dy > 40 && haveStart && sy <= 48 && !_gswin5Active &&
+            ogs2_engine_top_menu_show(_engine, 1)) {
+            /* 顶部下拉调出原版顶部菜单，不推进 */
+        } else if (dy < -40 && !_gswin5Active &&
+                   ogs2_engine_top_menu_active(_engine)) {
+            ogs2_engine_top_menu_show(_engine, 0); /* 上滑隐藏 */
+        }
+        else if (dy < -40) [self onSwipe:-1];
         else if (dy > 40) [self onSwipe:1];
         else if (CACurrentMediaTime() - _touchStartTime < 0.45 &&
                  fabs(p.x - _touchStart.x) < 24 && fabs(dy) < 24) {

@@ -71,7 +71,8 @@ BOOK_SEL SYSG610/600 与 chip/源矩形表、MSG 颜色
 
 - SYSG500 回标题/退出确认、系统画面互切、存档 BTN_EN gate、
   backlog 快照背景修正：见 docs/ui-menu-save-audit.md（2026-12-31）。
-  顶部菜单条本体未做（dst rect 表不在伪C，折叠菜单替代）；
+  顶部菜单条 SYSG006 已做（2027-01-01，rect 表 exe 实读，
+  桌面顶边/移动下拉/掌机按键，见 ui-menu-save-audit.md）；
   回标题 SYSG900 转场未做，reset+TITLE 近似；缺 SYSG500 立即
   执行为移植降级（原版载图失败不进入）。
 

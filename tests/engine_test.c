@@ -1118,6 +1118,82 @@ static void test_ghidra(void)
             CHECK(ogs2_engine_done(e));
             ogs2_engine_free(e);
         }
+        /* 原版顶部菜单 SYSG006：桌面顶边悬停/触屏下拉/按键 toggle，
+           TITLE 不开，五项矩形/hover/按下 8 帧后执行，谓词挡当前画面 */
+        {
+            ogs2_engine *e = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "GHELLO") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            /* 桌面：y<28 弹、hover SAVE(32..112)，y>=28 隐藏 */
+            ogs2_engine_hover(e, 72, 10);
+            CHECK(ogs2_engine_top_menu_active(e) == 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == 0);
+            ogs2_engine_hover(e, 160, 14);
+            CHECK(ogs2_engine_top_menu_hover(e) == 1); /* LOAD */
+            ogs2_engine_hover(e, 700, 14);
+            CHECK(ogs2_engine_top_menu_hover(e) == -1); /* 条上空白 */
+            ogs2_engine_hover(e, 400, 28);
+            CHECK(ogs2_engine_top_menu_active(e) == 0);
+            /* 点击 CONFIG(208..288)：按下态 160ms 内不执行，满后进设置 */
+            ogs2_engine_hover(e, 248, 14);
+            CHECK(ogs2_engine_top_menu_hover(e) == 2);
+            ogs2_engine_tap(e, 248, 14);
+            ogs2_engine_update(e, 100);
+            CHECK(ogs2_engine_title_active(e) == 0);
+            CHECK(ogs2_engine_top_menu_active(e) == 1); /* 按下态保持 */
+            ogs2_engine_update(e, 100);
+            CHECK(ogs2_engine_top_menu_active(e) == 0);
+            settle_sys(e);
+            CHECK(ogs2_engine_title_active(e) == 2); /* 设置画面 */
+            /* 系统画面内顶边再弹，CONFIG 谓词挡（hover -1），
+               点 LOAD 切读档画面 */
+            ogs2_engine_hover(e, 248, 14);
+            CHECK(ogs2_engine_top_menu_active(e) == 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == -1);
+            ogs2_engine_tap(e, 160, 14);
+            ogs2_engine_update(e, 200);
+            settle_sys(e);
+            CHECK(ogs2_engine_title_active(e) == 1); /* 读档画面 */
+            ogs2_engine_cancel(e, 400, 300); /* 退出系统画面 */
+            settle_sys(e);
+            CHECK(ogs2_engine_title_active(e) == 0);
+            /* 按键 toggle：默认选首可用项，方向选、确认执行 QUIT */
+            CHECK(ogs2_engine_top_menu_toggle(e) == 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == 0);
+            CHECK(ogs2_engine_cursor_move(e, 1) == 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == 1);
+            CHECK(ogs2_engine_cursor_move(e, -1) == 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == 0);
+            ogs2_engine_cancel(e, 400, 300); /* 取消先关条 */
+            CHECK(ogs2_engine_top_menu_active(e) == 0);
+            CHECK(ogs2_engine_top_menu_toggle(e) == 1);
+            ogs2_engine_cursor_move(e, 1);
+            ogs2_engine_cursor_move(e, 1);
+            ogs2_engine_cursor_move(e, 1);
+            CHECK(ogs2_engine_top_menu_hover(e) == 3); /* QUIT */
+            CHECK(ogs2_engine_cursor_confirm(e) == 1);
+            ogs2_engine_update(e, 200);
+            settle_sys(e);
+            CHECK(ogs2_engine_confirm_active(e) == 1); /* 回标题确认 */
+            ogs2_engine_cancel(e, 400, 300);
+            settle_sys(e);
+            /* 触屏：hover 不自动弹，下拉 show 后点条外隐藏不推进 */
+            ogs2_engine_set_touch_mode(e, 1);
+            ogs2_engine_hover(e, 72, 10);
+            CHECK(ogs2_engine_top_menu_active(e) == 0);
+            CHECK(ogs2_engine_top_menu_show(e, 1) == 1);
+            ogs2_engine_tap(e, 400, 300);
+            CHECK(ogs2_engine_top_menu_active(e) == 0);
+            CHECK(ogs2_engine_top_menu_show(e, 1) == 1);
+            ogs2_engine_tap(e, 424, 14); /* EXIT(384..464) */
+            ogs2_engine_update(e, 200);
+            settle_sys(e);
+            CHECK(ogs2_engine_confirm_active(e) == 2); /* 退出确认 */
+            ogs2_engine_tap(e, 453, 303); /* 否 */
+            settle_sys(e);
+            ogs2_engine_free(e);
+        }
         /* TITLE_A 空槽存档直存不确认；有档槽先确认 */
         {
             ogs2_engine *e = ogs2_engine_new();

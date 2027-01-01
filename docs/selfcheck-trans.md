@@ -59,7 +59,7 @@ alpha 平面（透明编码只剩色键 (0,0)），alpha 类 UI 面按数据
 | backlog 箭头 | 0x21 | alpha/无平面色键 | ✓ |
 | backlog 拇指 | 色键 | rect_key | ✓ |
 | backlog 条目文字 | 文字 alpha，窗口层保留其下 | text，层序在窗口之上 | ✓ |
-| 顶部菜单条 SYSG006 | 未实现（折叠菜单替代） | 不画 | 未做（已知） |
+| 顶部菜单条 SYSG006 | 整条 (0,0,800,28)+hover/按下源 y=56 | alpha/无平面色键 | ✓（2027-01-01） |
 | GsWin5 图层 | param11 优先级小者在前；逐层 blend mode 参数未确证 | 逐像素 alpha×param17，源/目标矩形不一致缩放 | 未确证 |
 | GsWin5 菜单 chip | 同上 | rect_alpha 255 | 未确证 |
 | GsWin5 选择肢/消息窗 | 几何占位 | 纯色填充+文字 | 近似（已知） |

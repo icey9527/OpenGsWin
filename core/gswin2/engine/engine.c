@@ -403,6 +403,14 @@ struct ogs2_engine {
     int backlog_drag_page;
     ogs2_image backlog_img; /* SYSG012 */
     int backlog_img_state;  /* 0 未查 1 有图 2 无图 */
+    ogs2_image top_img;     /* SYSG006 顶部菜单条 */
+    int top_img_state;      /* 0 未查 1 有图 2 无图（降级画条） */
+    int top_visible;        /* 原版 this+0x39d4c */
+    int top_hover;          /* 0..4，-1 无（原版 0x39d5c） */
+    int top_press_item;     /* 按下态项，-1 无（原版 0x39d58） */
+    int top_press_ms;       /* 按下态剩余 ms（原版计数 8 帧） */
+    int top_pending_cmd;    /* 延迟执行的 command（1/2/3/4/11） */
+    int top_key_mode;       /* 按键调出才抢方向/确认（鼠标弹条不抢下层光标） */
     char player_name_n[17]; /* #N 展开（原版 this+0x6a0） */
     char player_name_m[17]; /* #M 展开（原版 this+0x6b0） */
     int window_hidden; /* 右键/Esc 隐藏对话框 */
@@ -606,6 +614,8 @@ static void set_auto_mode(ogs2_engine *eng, int on)
 }
 static void replay_deferred(ogs2_engine *eng);
 static void play_ui_se(ogs2_engine *eng, const char *name);
+int ogs2_engine_command(ogs2_engine *eng, int cmd);
+static void top_update(ogs2_engine *eng, uint32_t dt_ms);
 /* 关 skip 的唯一路径：镜像 G50 + 补播延迟音频。 */
 static void stop_skip_mode(ogs2_engine *eng)
 {
@@ -1171,6 +1181,7 @@ void ogs2_engine_free(ogs2_engine *eng)
     ogs2_image_free(&eng->sysg402);
     ogs2_image_free(&eng->book_glow);
     ogs2_image_free(&eng->backlog_img);
+    ogs2_image_free(&eng->top_img);
     ogs2_engine_msrf_flush(eng); /* 原版析构存表（427180） */
     for (i = 0; i < eng->read_table_count; i++)
         free(eng->read_tables[i].bits);
@@ -1700,6 +1711,9 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->title_save_stay_until = 0;
     eng->waiting_pause = eng->waiting_se = 0;
     eng->backlog_active = eng->window_hidden = eng->window_visible = 0;
+    eng->top_visible = 0; eng->top_hover = -1;
+    eng->top_press_item = -1; eng->top_press_ms = 0;
+    eng->top_pending_cmd = 0; eng->top_key_mode = 0;
     /* 原版回 TITLE 清 backlog（FUN_00414760）；已读分表保留 */
     memset(eng->backlog, 0, sizeof(eng->backlog));
     eng->backlog_count = 0; eng->backlog_next = 0;
@@ -4515,6 +4529,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (!eng)
         return;
     eng->elapsed_ms += dt_ms;
+    top_update(eng, dt_ms); /* 顶部菜单按下态 8 帧后执行 */
     { /* 等待光标动画：原版 FUN_00411fa0 每 6 tick（50fps 下
          120ms）换一帧共 4 帧。只在帧号变化时脏标记；旧实现
          合成时无条件 frame_dirty=1，静止等待也每帧全屏重合成
@@ -6252,6 +6267,172 @@ static int msg_confirm(ogs2_engine *eng)
     return 1;
 }
 
+
+/* ---- 原版顶部菜单 SYSG006（FUN_0040d9d0 打开/dab0 关闭/
+   dc10 更新/df20 按下态/df90 谓词，矩形表 DAT_0045f7b0 实读）：
+   800x28 金条五项 SAVE/LOAD/CONFIG/QUIT/EXIT，dst x 依次
+   32/120/208/296/384 宽 80；hover 源 (i*80,56)、按下源
+   (400+i*80,56)，均 80x28。TITLE 脚本不开（d9d0 比对脚本名）。
+   桌面原版窗口消息 y<28 请求开、y>=28 请求关；触屏下拉与
+   掌机/PS2 按键由壳层调 show/toggle。点击后按下态计数 8 帧
+   （50fps=160ms）再关条、播 SSE003（通道8）、执行系统画面。 */
+static const int top_rects[5][4] = {
+    {32, 0, 80, 28}, {120, 0, 80, 28}, {208, 0, 80, 28},
+    {296, 0, 80, 28}, {384, 0, 80, 28}
+};
+static const int top_cmds[5] = {1, 2, 3, 4, 11};
+static int top_can_open(ogs2_engine *eng)
+{
+    return eng && !eng->done &&
+           strcmp(ogs2_vm_script_name(eng->vm), "TITLE") != 0;
+}
+static int top_item_enabled(ogs2_engine *eng, int i)
+{
+    /* 谓词 df90 与 command(1/2/3/4/11) 执行门一致，hover 不亮
+       执行不了的项：转场/选择/书本/鉴赏/backlog 中五项全挡。 */
+    if (eng->effect_type >= 0 || eng->waiting_choice ||
+        eng->waiting_book || eng->sysg400_active ||
+        eng->backlog_active)
+        return 0;
+    switch (i) {
+    case 0: return eng->btn_enabled &&
+                   !(eng->waiting_title == 1 && eng->title_save_mode);
+    case 1: return !(eng->waiting_title == 1 && !eng->title_save_mode);
+    case 2: return eng->waiting_title != 2;
+    case 3: return eng->confirm_kind != 1;
+    case 4: return eng->confirm_kind != 2;
+    default: return 0;
+    }
+}
+static int top_hit(ogs2_engine *eng, int x, int y)
+{
+    int i;
+    if (y < 0 || y >= 28)
+        return -1;
+    for (i = 0; i < 5; i++)
+        if (x > top_rects[i][0] && x < top_rects[i][0] + top_rects[i][2] &&
+            top_item_enabled(eng, i))
+            return i;
+    return -1;
+}
+static void top_hide(ogs2_engine *eng)
+{
+    if (!eng->top_visible)
+        return;
+    eng->top_visible = 0;
+    eng->top_hover = -1;
+    eng->top_press_item = -1;
+    eng->top_press_ms = 0;
+    eng->top_pending_cmd = 0;
+    eng->top_key_mode = 0;
+    eng->frame_dirty = 1;
+}
+int ogs2_engine_top_menu_show(ogs2_engine *eng, int show)
+{
+    if (!eng)
+        return 0;
+    if (!show) {
+        top_hide(eng);
+        return 1;
+    }
+    if (!top_can_open(eng))
+        return 0;
+    if (!eng->top_visible) {
+        eng->top_visible = 1;
+        eng->top_hover = -1; /* 原版打开 hover 初值 -1 */
+        eng->top_press_item = -1;
+        eng->top_press_ms = 0;
+        eng->top_pending_cmd = 0;
+        eng->top_key_mode = 0;
+        eng->frame_dirty = 1;
+    }
+    return 1;
+}
+int ogs2_engine_top_menu_toggle(ogs2_engine *eng)
+{
+    if (!eng)
+        return 0;
+    if (eng->top_visible) {
+        top_hide(eng);
+        return 1;
+    }
+    if (!ogs2_engine_top_menu_show(eng, 1))
+        return 0;
+    eng->top_key_mode = 1;
+    /* 按键调出默认选中首个可用项，方向键即可选 */
+    {
+        int i;
+        for (i = 0; i < 5; i++)
+            if (top_item_enabled(eng, i)) {
+                eng->top_hover = i;
+                break;
+            }
+    }
+    return 1;
+}
+int ogs2_engine_top_menu_active(const ogs2_engine *eng)
+{ return eng ? eng->top_visible : 0; }
+int ogs2_engine_top_menu_hover(const ogs2_engine *eng)
+{ return eng && eng->top_visible ? eng->top_hover : -1; }
+static void top_press(ogs2_engine *eng, int i)
+{
+    eng->top_hover = i;
+    eng->top_press_item = i;
+    eng->top_press_ms = 160; /* 原版计数 8 帧 */
+    eng->top_pending_cmd = top_cmds[i];
+    eng->frame_dirty = 1;
+}
+static void top_update(ogs2_engine *eng, uint32_t dt_ms)
+{
+    int cmd;
+    if (!eng->top_visible || !eng->top_pending_cmd)
+        return;
+    eng->top_press_ms -= (int)dt_ms;
+    if (eng->top_press_ms > 0)
+        return;
+    cmd = eng->top_pending_cmd;
+    top_hide(eng); /* 原版先关条恢复顶部画面再执行 */
+    play_ui_se(eng, "SSE003");
+    ogs2_engine_command(eng, cmd);
+    eng->frame_dirty = 1;
+}
+static void draw_top_menu(ogs2_engine *eng)
+{
+    int i, item;
+    if (!eng->top_visible)
+        return;
+    if (eng->top_img_state == 0) {
+        ogs2_pak_entry entry;
+        eng->top_img_state = 2;
+        if (find_entry(eng, OGS2_PAK_GRP, "SYSG006", &entry) == OGS2_OK &&
+            ogs2_grp_decode(entry.data, entry.size, &eng->top_img) == OGS2_OK)
+            eng->top_img_state = 1;
+    }
+    if (eng->top_img_state == 1) {
+        blit_rect_alpha_or_key(&eng->fb, &eng->top_img, 0, 0, 0, 0,
+                               800, 28);
+        item = eng->top_press_item >= 0 ? eng->top_press_item
+                                        : eng->top_hover;
+        if (item >= 0)
+            blit_rect_alpha_or_key(&eng->fb, &eng->top_img,
+                                   top_rects[item][0], 0,
+                                   (eng->top_press_item >= 0 ? 400 : 0) +
+                                       item * 80,
+                                   56, 80, 28);
+        return;
+    }
+    /* 缺 SYSG006 降级：深色条+金边，hover/按下提亮（无字，
+       不冒充原版；真包必有此图） */
+    ogs2_fb_fill_rect(&eng->fb, 0, 0, 800, 28, ogs2_rgb565(38, 32, 24));
+    ogs2_fb_fill_rect(&eng->fb, 0, 27, 800, 1, ogs2_rgb565(201, 162, 39));
+    for (i = 0; i < 5; i++) {
+        int on = i == eng->top_press_item || i == eng->top_hover;
+        ogs2_fb_fill_rect(&eng->fb, top_rects[i][0] + 2, 3, 76, 22,
+                          on ? ogs2_rgb565(120, 96, 40)
+                             : ogs2_rgb565(58, 50, 38));
+    }
+}
+
 void ogs2_engine_tap(ogs2_engine *eng, int x, int y)
 {
 if (!eng || eng->done)
@@ -6263,6 +6444,15 @@ if (!eng->waiting_title && !eng->confirm_kind)
 if (eng->effect_type >= 0 &&
     (eng->waiting_title || eng->confirm_kind))
     return; /* 系统画面转场期不输入（原版） */
+if (eng->top_visible && !eng->top_pending_cmd) {
+    int item = top_hit(eng, x, y);
+    if (item >= 0) { top_press(eng, item); return; }
+    if (y < 28)
+        return; /* 条上空白/不可用项不穿透推进 */
+    top_hide(eng);
+    if (eng->touch_mode)
+        return; /* 触屏点条外隐藏，不误推进 */
+}
 if (eng->confirm_kind) { confirm_tap(eng, x, y); return; }
 if (eng->window_fade_dir && !eng->waiting_title &&
     !eng->sysg400_active && !eng->backlog_active) {
@@ -6490,6 +6680,10 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
     if (eng->effect_type >= 0 &&
         (eng->waiting_title || eng->confirm_kind))
         return; /* 转场期取消无效 */
+    if (eng->top_visible && !eng->top_pending_cmd) {
+        top_hide(eng); /* 取消先关顶部条，不连带隐藏窗口/退画面 */
+        return;
+    }
     if (eng->confirm_kind) { /* 右键=否（原版 bit1） */
         play_ui_se(eng, "SSE002");
         confirm_no(eng);
@@ -8154,6 +8348,7 @@ ogs2_fb_blit_rect_key(&eng->fb, &eng->backlog_img, 758, ty, /* 拇指色键 */
 }
 if (eng->confirm_kind)
 draw_confirm(eng);
+draw_top_menu(eng); /* 顶部条盖一切（原版显示面顶部 28px） */
 
 return &eng->fb;
 }
@@ -8958,6 +9153,29 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
         eng->last_hover_y = y;
         eng->onkey_idle_ms = eng->elapsed_ms;
     }
+    /* 桌面顶边悬停（原版窗口消息 y<28 开、y>=28 关）：触屏
+       hover 是手指位置，不自动弹，改走顶部下拉 show(1)。 */
+    if (!eng->touch_mode && !eng->top_pending_cmd) {
+        if (x >= 0 && x < OGS2_LOGICAL_W && y >= 0 && y < 28) {
+            if (ogs2_engine_top_menu_show(eng, 1)) {
+                int item = top_hit(eng, x, y);
+                if (item != eng->top_hover) {
+                    eng->top_hover = item;
+                    eng->frame_dirty = 1;
+                }
+                /* 不 return：下层 hover 照常更新（选择肢/BOOK 移出清） */
+            }
+        } else if (eng->top_visible) {
+            top_hide(eng);
+        }
+    } else if (eng->top_visible && !eng->top_pending_cmd &&
+               x >= 0 && y >= 0 && y < 28) {
+        int item = top_hit(eng, x, y);
+        if (item != eng->top_hover) {
+            eng->top_hover = item;
+            eng->frame_dirty = 1;
+        }
+    }
     if (eng->effect_type >= 0 &&
         (eng->waiting_title || eng->confirm_kind))
         return; /* 转场期悬停冻结 */
@@ -9317,6 +9535,19 @@ int ogs2_engine_cursor_move(ogs2_engine *eng, int dir)
     if (!eng || eng->done || !dir)
         return 0;
     dir = dir > 0 ? 1 : -1;
+    if (eng->top_visible && eng->top_key_mode && !eng->top_pending_cmd) {
+        int cur = eng->top_hover, k;
+        for (k = 0; k < 5; k++) {
+            cur = (cur + dir + 5) % 5;
+            if (top_item_enabled(eng, cur))
+                break;
+        }
+        if (top_item_enabled(eng, cur) && cur != eng->top_hover) {
+            eng->top_hover = cur;
+            eng->frame_dirty = 1;
+        }
+        return 1; /* 掌机/PS2 方向键选五项 */
+    }
     if (eng->effect_type >= 0 &&
         (eng->waiting_title || eng->confirm_kind))
         return 1; /* 系统画面转场期光标冻结 */
@@ -9394,6 +9625,14 @@ int ogs2_engine_cursor_confirm(ogs2_engine *eng)
 {
     if (!eng || eng->done)
         return 0;
+    if (eng->top_visible && eng->top_key_mode && !eng->top_pending_cmd) {
+        if (eng->top_hover >= 0 &&
+            top_item_enabled(eng, eng->top_hover)) {
+            top_press(eng, eng->top_hover);
+            return 1;
+        }
+        return 0;
+    }
     if (eng->confirm_kind) {
         if (eng->confirm_hover == 0) {
             ogs2_engine_tap(eng, 346, 303);

@@ -121,13 +121,15 @@ win_btn_*/backlog_* 逐函数核对后修：
 | 上滑 | 滚轮上：正文进 backlog、backlog 向旧、光标 prev |
 | 下滑 | 滚轮下：MSG/PAUSE 推进、backlog 向新、光标 next |
 | 折叠菜单 | 存/读/设置/回想/隐藏/自动/快进/回标题/快存/快读/上一选择肢/重播 logo/退出/按住快进(Ctrl) |
+| 顶部下拉 | 原版顶部菜单 SYSG006 五项（点条外/上滑隐藏） |
 | 拖动 | TITLE_B 滑杆、backlog 拇指（press+hover，release 结束） |
 
 ## 有意偏差 / 未做
 
 - chip 命中 ±8px、窗口按钮回退矩形扩张（触屏）；菜单转场中 tap
-  跳过转场并处理同次点选（原版转场期忽略）；折叠菜单替代顶部
-  菜单栏（无 8 帧延迟/hover 展开）；重播 logo 为壳层功能。
+  跳过转场并处理同次点选（原版转场期忽略）；顶部菜单栏已
+  实现（桌面顶边悬停/触屏下拉/掌机 Start，8 帧按下延迟）；
+  重播 logo 为壳层功能。
 - held 重复：backlog 箭头 held confirm、滑杆/步进 held 加速、
   GsWin5 菜单 PgUp/PgDn held 滚动未做（Linux backlog 方向键
   repeat 已通，触屏逐条滑动）。
