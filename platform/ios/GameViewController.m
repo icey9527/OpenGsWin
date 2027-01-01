@@ -1801,8 +1801,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         [_nameLabel setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         uint32_t argb = ogs2_engine_msg_color(_engine);
         /* 确认框压暗保留 96/256，正文同步灰显（原版对比图） */
+        /* 确认框保留 96/256；backlog 整帧压暗一半（原版 alpha128
+           自混合），壳层当前正文同步灰显，条目保持亮色 */
         CGFloat dimK = ogs2_engine_confirm_active(_engine)
-            ? (96.0 / 256.0) : 1.0;
+            ? (96.0 / 256.0)
+            : (ogs2_engine_backlog_active(_engine) ? 0.5 : 1.0);
         UIColor *msgColor = [UIColor colorWithRed:((argb >> 16) & 255) / 255.0 * dimK
                                             green:((argb >> 8) & 255) / 255.0 * dimK
                                              blue:(argb & 255) / 255.0 * dimK alpha:1];
@@ -1936,7 +1939,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         [l setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
         [l setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         [l setText:[self cleanText:[self decodeText:text length:len]]];
-        [l setAlpha:ogs2_engine_choice_factor(_engine, i) / 256.0];
+        [l setAlpha:ogs2_engine_choice_factor(_engine, i) / 256.0 *
+            (ogs2_engine_backlog_active(_engine) ? 0.5 : 1.0)];
         [l setFrame:CGRectMake(gr.origin.x + x * scale,
                                gr.origin.y + (y + (h - OGS2_MSG_FONT_PX) / 2) * scale,
                                w * scale, OGS2_MSG_FONT_PX * scale)];

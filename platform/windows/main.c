@@ -1222,12 +1222,11 @@ static void draw_run_gdi(HDC hdc, const RECT *dst, double scale,
 
 /* 确认框打开时核心已把帧以黑 alpha160 压暗（保留 96/256），壳层叠加正文同步
    灰显（原版正文保留灰显，2026-12-31 对比图）。 */
-static COLORREF argb_color_dim(uint32_t argb, int dim)
+/* keep: 保留亮度分子/256（确认框 96、backlog 128、常态 256） */
+static COLORREF argb_color_dim(uint32_t argb, int keep)
 {
     int r = (argb >> 16) & 255, g = (argb >> 8) & 255, b = argb & 255;
-    if (dim) {
-        r = r * 96 / 256; g = g * 96 / 256; b = b * 96 / 256;
-    }
+    r = r * keep / 256; g = g * keep / 256; b = b * keep / 256;
     return RGB(r, g, b);
 }
 
@@ -1246,7 +1245,8 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
         const uint8_t *name = ogs2_engine_msg_name(eng, &name_len);
         int x0 = ogs2_engine_msg_text_x(eng);
         COLORREF color = argb_color_dim(ogs2_engine_msg_color(eng),
-                                        ogs2_engine_confirm_active(eng));
+            ogs2_engine_confirm_active(eng) ? 96
+            : ogs2_engine_backlog_active(eng) ? 128 : 256);
         int body_y = OGS2_MSG_TEXT_Y;
         if (name) {
             /* 【名字】瞬显，名字行 y=456，正文下移一行 */
@@ -1294,8 +1294,7 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
                          dx, dy, RGB(250, 250, 250), shadow);
         }
     }
-    if (!ogs2_engine_backlog_active(eng) &&
-        ogs2_engine_title_active(eng) == 0 &&
+    if (ogs2_engine_title_active(eng) == 0 &&
         !ogs2_engine_book_active(eng)) {
         uint32_t i, count = ogs2_engine_choice_count(eng);
         for (i = 0; i < count; i++) {
@@ -1313,6 +1312,8 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
             if (factor <= 0)
                 continue;
             alpha = factor > 255 ? 255 : factor;
+            if (ogs2_engine_backlog_active(eng))
+                alpha /= 2; /* backlog 快照压暗一半 */
             /* 居中公式与核心 draw_choice_text 一致（字节长）；
                文字随底图同 factor 缩放，alpha 以压暗近似 */
             dw = rw * factor / 256; if (dw < 1) dw = 1;
@@ -1362,7 +1363,7 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
                          bx, by,
                          i == ogs2_engine_backlog_hover(eng)
                              ? RGB(255, 98, 98) : RGB(255, 255, 255),
-                         shadow);
+                         0); /* 原版条目无阴影 */
         }
     }
 }

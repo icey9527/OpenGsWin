@@ -6771,7 +6771,7 @@ TEXT_Y2, color2);
 }
 }
 }
-if (lower && eng->waiting_msg && eng->window_visible && !eng->window_hidden && !eng->backlog_active && !eng->auto_mode && eng->msg_opcode != 104 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu && eng->box.shown_chars >= msg_page_target(eng)) {
+if (lower && eng->waiting_msg && eng->window_visible && !eng->window_hidden && !eng->auto_mode && eng->msg_opcode != 104 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu && eng->box.shown_chars >= msg_page_target(eng)) {
 /* 等待光标（复逆确证）：图 SYSG013（FUN_004110e0 加载到
 this+0x110），FUN_00411fa0 汇编 dst=(0x2b2,0x21c)=(690,540)
 右下角、src=(帧*25,0) 25x25、模式 0x10000000 色键、每 6 tick
@@ -6846,12 +6846,14 @@ eng->choice_glow_arr[ci] > 255 ? 255 : eng->choice_glow_arr[ci]);
 }
 }
 if (lower && eng->backlog_active) { /* SYSG400 门控下层含 backlog */
-/* backlog 呈现（伪C FUN_0040d1d0/d4b0/d7d0/cd70/d010/d090）：
-   原版不压暗/不换底：当前画面快照上直接画条目（d740 恢复条目
-   矩形快照后 d7d0 画字），SYSG012 整图贴 dst(685,40)（d1d0，
-   右侧滚动条面板，源矩形右下在伪C 未确证，按整图贴），其上
-   滚动条拇指/上下箭头源矩形逐伪C。条目 x=150/210、y=64+104i、
-   3 条上旧下新，悬停色 0xffff6262、常色白。 */
+/* backlog 呈现（伪C FUN_0040d1d0/d4b0/d7d0/cd70/d010/d090 +
+   汇编 0x40d337：进入时整帧快照以 mode 0x02000000、alpha=0x80
+   自混合压暗一半，条目/面板再亮色画上；Wine 原版截图量测
+   场景/按钮/当前正文亮度比约 0.49 确证。SYSG012 只贴源矩形
+   (0,0,112,368) 到 dst(685,40)（汇编 0x40d3b8 mode 0x21），
+   整图贴会把箭头/拇指源区（y>=368）多画到画面下部。
+   条目 x=150/210、y=64+104i、3 条上旧下新，悬停色
+   0xffff6262、常色白。 */
 int shown, x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
 if (eng->backlog_img_state == 0) {
 ogs2_pak_entry entry;
@@ -6860,8 +6862,10 @@ if (find_entry(eng, OGS2_PAK_GRP, SYSG_BACKLOG, &entry) == OGS2_OK &&
 ogs2_grp_decode(entry.data, entry.size, &eng->backlog_img) == OGS2_OK)
 eng->backlog_img_state = 1;
 }
+ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 128); /* 整帧压暗一半 */
 if (eng->backlog_img_state == 1)
-blit_alpha_or_key(&eng->fb, &eng->backlog_img, 685, 40); /* 滚动条面板 alpha/色键 */
+blit_rect_alpha_or_key(&eng->fb, &eng->backlog_img, 685, 40,
+0, 0, 112, 368); /* 滚动条面板源矩形 alpha/色键 */
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
 uint16_t col;

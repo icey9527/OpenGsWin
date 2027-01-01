@@ -3208,8 +3208,10 @@ static void test_backlog_read(void)
         {
             const ogs2_fb *fb = ogs2_engine_frame(e);
             CHECK(px_at(fb, 767, 85) == ogs2_rgb565(0, 255, 0));
-            /* 原版 backlog：SYSG012 整图 (685,40)，背景不压深蓝 */
+            /* 原版 backlog：SYSG012 只贴源矩形 (0,0,112,368) 到
+               (685,40)，箭头源区 y>=368 不得整图多画到下部 */
             CHECK(px_at(fb, 700, 50) == ogs2_rgb565(0, 255, 0));
+            CHECK(px_at(fb, 700, 430) != ogs2_rgb565(0, 255, 0));
             CHECK(px_at(fb, 100, 100) != ogs2_rgb565(16, 24, 64));
         }
         /* 右键取消退出 */
