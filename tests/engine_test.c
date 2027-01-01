@@ -3276,6 +3276,102 @@ static void test_backlog_read(void)
         CHECK(!ogs2_engine_backlog_active(e));
         ogs2_engine_free(e);
     }
+    /* 触屏 backlog：单指下滑到最新/点空白退出、箭头与拇指
+       命中扩张、条目/滚动条列不误退、长按取消保留；
+       非触屏保持原版左键/滚轮不退出 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        ogs2_engine_set_touch_mode(e, 1);
+        CHECK(ogs2_engine_touch_mode(e) == 1);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        for (k = 0; k < 4; k++) {
+            ogs2_engine_tap(e, 400, 300);
+            ogs2_engine_update(e, 16);
+        }
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        CHECK(ogs2_engine_backlog_page(e) == 0);
+        ogs2_engine_tap(e, 300, 200); /* 无语音条目区不误退 */
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_tap(e, 760, 220); /* 滚动条列不误退 */
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_tap(e, 400, 500); /* 点下方空白单指退出 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_wheel(e, 1, 400, 300); /* 最新页下滑即退 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_page(e) == 1);
+        ogs2_engine_wheel(e, 1, 400, 300); /* 向新回最新不退 */
+        CHECK(ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_backlog_page(e) == 0);
+        ogs2_engine_wheel(e, 1, 400, 300);
+        CHECK(!ogs2_engine_backlog_active(e));
+        /* 箭头扩张区（原版 16x16 外）点按滚动，最新页下箭头退出 */
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_tap(e, 740, 60);
+        CHECK(ogs2_engine_backlog_page(e) == 1);
+        ogs2_engine_hover(e, 740, 380); /* 箭头悬停 getter 只报条目 */
+        CHECK(ogs2_engine_backlog_hover(e) == -1);
+        ogs2_engine_tap(e, 740, 380);
+        CHECK(ogs2_engine_backlog_active(e));
+        CHECK(ogs2_engine_backlog_page(e) == 0);
+        ogs2_engine_tap(e, 740, 380);
+        CHECK(!ogs2_engine_backlog_active(e));
+        /* press 扩张箭头先滚一格，随后 tap 吞掉不重复 */
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_press(e, 735, 100);
+        CHECK(ogs2_engine_backlog_page(e) == 1);
+        ogs2_engine_release(e);
+        ogs2_engine_tap(e, 735, 100);
+        CHECK(ogs2_engine_backlog_page(e) == 1);
+        ogs2_engine_cancel(e, 400, 300); /* 长按/双指取消保留 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        /* 拇指扩张拖动：最旧页 press 右列起拖，dragging 供壳抑制结算 */
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        ogs2_engine_wheel(e, -1, 400, 300);
+        CHECK(ogs2_engine_backlog_page(e) == 2);
+        ogs2_engine_press(e, 740, 100);
+        CHECK(ogs2_engine_dragging(e) == 1);
+        ogs2_engine_hover(e, 740, 316);
+        CHECK(ogs2_engine_backlog_page(e) == 0);
+        ogs2_engine_release(e);
+        CHECK(ogs2_engine_dragging(e) == 0);
+        ogs2_engine_wheel(e, 1, 400, 300);
+        CHECK(!ogs2_engine_backlog_active(e));
+        /* 长按落在窗口按钮上不误隐藏窗口，空白长按照常隐藏 */
+        ogs2_engine_cancel(e, 758, 550);
+        CHECK(!ogs2_engine_window_hidden(e));
+        ogs2_engine_cancel(e, 400, 300);
+        CHECK(ogs2_engine_window_hidden(e));
+        ogs2_engine_free(e);
+    }
+    {
+        ogs2_engine *e = ogs2_engine_new(); /* 非触屏原版语义 */
+        CHECK(ogs2_engine_touch_mode(e) == 0);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "RBMSG") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        for (k = 0; k < 4; k++) {
+            ogs2_engine_tap(e, 400, 300);
+            ogs2_engine_update(e, 16);
+        }
+        CHECK(ogs2_engine_command(e, 5) == 1);
+        ogs2_engine_tap(e, 400, 500); /* 左键点空白不退出 */
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_tap(e, 740, 60);  /* 箭头外不滚动 */
+        CHECK(ogs2_engine_backlog_page(e) == 0);
+        ogs2_engine_wheel(e, 1, 400, 300); /* 最新滚轮下不退出 */
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_cancel(e, 400, 300);
+        CHECK(!ogs2_engine_backlog_active(e));
+        ogs2_engine_free(e);
+    }
     /* 已读分表：标记在推进完成时、跨脚本隔离、MSRF 往返 */
     {
         ogs2_engine *e = ogs2_engine_new();
@@ -4162,6 +4258,24 @@ static void test_input_audit(void)
         CHECK(ogs2_engine_menu_hover(e) == 2);
         CHECK(ogs2_engine_cursor_confirm(e) == 1);
         CHECK(!ogs2_engine_menu_active(e));
+        ogs2_engine_free(e);
+    }
+    /* 触屏菜单 chip：矩形命中按下即悬停，长按取消不误选 */
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        int cx, cy, cw, ch;
+        ogs2_engine_set_touch_mode(e, 1);
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "IMENU") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_menu_active(e));
+        ogs2_engine_menu_chip_rect(e, 0, &cx, &cy, &cw, &ch);
+        ogs2_engine_hover(e, cx + cw / 2, cy + ch / 2);
+        CHECK(ogs2_engine_menu_hover(e) == 0);
+        ogs2_engine_cancel(e, cx + cw / 2, cy + ch / 2);
+        CHECK(ogs2_engine_menu_active(e)); /* 长按 chip 不误选 chip0 */
+        ogs2_engine_hover(e, 10, 10);      /* 滑出清悬停 */
+        CHECK(ogs2_engine_menu_hover(e) == -1);
         ogs2_engine_free(e);
     }
     /* 正文滚轮上进 backlog（>=2 条）、滚轮下逐条向新不退出；

@@ -386,6 +386,7 @@ struct ogs2_engine {
     int backlog_ev;    /* 进入时 EV 背景（条目 x=150，否则 210） */
     int backlog_dedup_next; /* 读档后首条去重（原版 e40/FUN_00414860） */
     int backlog_drag;       /* 滚动条拖动中（原版 FUN_0040ced0/cf60） */
+    int touch_mode;         /* 触屏适配开关（壳层开，桌面关） */
     int backlog_hold_dir;   /* 箭头按住：-1 向旧 +1 向新 0 无 */
     int backlog_hold_accum_ms;
     int backlog_hold_countdown; /* 重复倒计时帧（初值10） */
@@ -4388,6 +4389,26 @@ static void backlog_scroll(ogs2_engine *eng, int dir)
     }
 }
 
+/* backlog 箭头命中：原版上 (760..775,78..93) 下 (760..775,
+   353..368) 仅 16x16，触屏扩张到右列大区（视觉不变）：
+   上 x>=724,y44..116；下 x>=724,y332..404。中间 x>=724
+   为滚动条列，点按不退出防误触拖动区。返回 -1 上 +1 下 0 无。 */
+static int backlog_arrow_hit(const ogs2_engine *eng, int x, int y)
+{
+    if (eng->touch_mode) {
+        if (x >= 724 && x < 800 && y >= 44 && y < 116)
+            return -1;
+        if (x >= 724 && x < 800 && y >= 332 && y < 404)
+            return 1;
+        return 0;
+    }
+    if (x >= 760 && x <= 775 && y >= 78 && y <= 93)
+        return -1;
+    if (x >= 760 && x <= 775 && y >= 353 && y <= 368)
+        return 1;
+    return 0;
+}
+
 static int backlog_arrow_can(const ogs2_engine *eng, int dir)
 {
     if (eng->backlog_count < 3)
@@ -5657,11 +5678,7 @@ void ogs2_engine_press(ogs2_engine *eng, int x, int y)
         return;
     if (eng->backlog_active && !eng->waiting_title &&
         !eng->sysg400_active) {
-        int dir = 0;
-        if (x >= 760 && x <= 775 && y >= 78 && y <= 93)
-            dir = -1;
-        else if (x >= 760 && x <= 775 && y >= 353 && y <= 368)
-            dir = 1;
+        int dir = backlog_arrow_hit(eng, x, y);
         if (dir && backlog_arrow_can(eng, dir)) {
             backlog_scroll(eng, dir); /* 点击边沿先滚一格 */
             eng->backlog_hold_dir = dir;
@@ -5679,7 +5696,10 @@ void ogs2_engine_press(ogs2_engine *eng, int x, int y)
     if (eng->backlog_active && !eng->waiting_title &&
         !eng->sysg400_active && eng->backlog_count > 3) {
         int ty = 316 - eng->backlog_page * 204 / (eng->backlog_count - 3);
-        if (x > 756 && x < 779 && y > ty - 2 && y < ty + 21) {
+        /* 触屏拇指命中扩张（原版 23x23）：右列 x>=728、上下各扩 14 */
+        if (eng->touch_mode
+                ? (x >= 728 && x < 800 && y >= ty - 16 && y < ty + 37)
+                : (x > 756 && x < 779 && y > ty - 2 && y < ty + 21)) {
             eng->backlog_drag = 1;
             eng->backlog_drag_y = y;
             eng->backlog_drag_page = eng->backlog_page;
@@ -5881,6 +5901,9 @@ static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
         (int64_t)y < (int64_t)c->y - 8 ||
         (int64_t)y >= (int64_t)c->y + c->h + 8)
         return 0; /* 触屏命中扩张，alpha 判定仍按原矩形内坐标钳制 */
+    if (eng->touch_mode)
+        return 1; /* 触屏矩形命中：文字 chip 笔画间透明处按下也应
+                     显悬停/说明文（原版 alpha/色键命中手指易落空） */
     if (eng->menu_flags & 0x10000000)
         return 1; /* 矩形命中 */
     if (eng->has_menu_atlas) {
@@ -6244,40 +6267,43 @@ sysg400_close(eng);
 return;
 }
 if (eng->backlog_active) {
-/* 原版 FUN_0040ccxx：上箭头 (760..775,78..93) 向旧、下箭头
-   (760..775,353..368) 向新；条目命中 (x0,x0+528)x[64+104i,+104)
-   且有语音才重播（FUN_0040d500）；左键不退出。 */
+/* 原版 FUN_0040ccxx：上箭头向旧、下箭头向新；条目命中
+   (x0,x0+528)x[64+104i,+104) 且有语音才重播（FUN_0040d500）；
+   左键不退出。触屏适配（呈现不变）：箭头命中扩张，下箭头
+   在最新页点按=退出；滚动条列与无语音条目区点按无动作
+   防误触；其余空白（左/上/下/右下窗口区）单指点按退出，
+   不必长按/双指。双指/长按取消退出保留。 */
 int shown, x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
+int adir = backlog_arrow_hit(eng, x, y);
 if (eng->backlog_tap_suppress &&
 eng->elapsed_ms <= eng->backlog_tap_suppress_until &&
-((eng->backlog_tap_suppress < 0 && x >= 760 && x <= 775 &&
-  y >= 78 && y <= 93) ||
- (eng->backlog_tap_suppress > 0 && x >= 760 && x <= 775 &&
-  y >= 353 && y <= 368))) {
+adir == eng->backlog_tap_suppress) {
 eng->backlog_tap_suppress = 0; /* press 已滚，tap 不重复 */
 return;
 }
 eng->backlog_tap_suppress = 0;
-if (x >= 760 && x <= 775 && y >= 78 && y <= 93) {
-backlog_scroll(eng, -1);
-return;
-}
-if (x >= 760 && x <= 775 && y >= 353 && y <= 368) {
-backlog_scroll(eng, 1);
+if (adir) {
+if (eng->touch_mode && adir > 0 && eng->backlog_page == 0)
+backlog_close(eng); /* 最新页点下箭头区=退出 */
+else
+backlog_scroll(eng, adir);
 return;
 }
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
 if (bi >= 0 && x > x0 && x < x0 + 528 &&
-    y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104 &&
-    eng->backlog[bi].voice[0]) {
+    y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104) {
+if (eng->backlog[bi].voice[0]) {
 eng->backlog_hover = shown;
 play_audio(eng, OGS2_AUDIO_VOICE,
            (const uint8_t *)eng->backlog[bi].voice,
            strlen(eng->backlog[bi].voice), 0);
-break;
+}
+return; /* 条目区（含无语音）不退出，防瞄语音条目误退 */
 }
 }
+if (eng->touch_mode && !(x >= 724 && y >= 116 && y < 332))
+backlog_close(eng); /* 点空白退出（滚动条列除外） */
 return; /* 左键不退出 backlog（原版） */
 }
 if (eng->waiting_book) {
@@ -6463,6 +6489,33 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
         close_title_transition(eng); /* 拖动中取消不留 drag/预览 */
         return;
     }
+    if (eng->touch_mode && (x >= 0 && y >= 0)) {
+        /* 长按=取消落在按钮上多为按住看悬停/说明文：chip/
+           选择肢/窗口按钮上不触发取消（菜单 flags bit0 会
+           误选 chip0、正文会误隐藏窗口）。空白长按/双指
+           取消语义不变；backlog/系统画面/确认框已在上方
+           处理，长按退出保留。 */
+        int i, btn;
+        if (eng->waiting_menu && eng->effect_type < 0)
+            for (i = 0; i < eng->chip_count; i++)
+                if (!eng->chips[i].dead &&
+                    chip_hit(eng, &eng->chips[i], x, y))
+                    return;
+        if (eng->waiting_choice && eng->choice_progress >= 256 &&
+            !eng->choice_exiting) {
+            uint32_t ci, count = ogs2_engine_choice_count(eng);
+            for (ci = 0; ci < count; ci++) {
+                int rx, ry, rw, rh;
+                ogs2_engine_choice_rect(eng, ci, &rx, &ry, &rw, &rh);
+                if (x >= rx - 8 && x < rx + rw + 8 &&
+                    y >= ry - 8 && y < ry + rh + 8)
+                    return;
+            }
+        }
+        btn = win_btn_hit(eng, x, y);
+        if (btn && win_btn_enabled(eng, btn))
+            return;
+    }
     if (eng->waiting_book) return;
     if (eng->window_fade_dir) {
         if (eng->window_fade_dir < 0 && eng->window_hidden) {
@@ -6516,7 +6569,12 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
         return;
     }
     if (eng->backlog_active) {
-        backlog_scroll(eng, dir); /* 最新处滚轮下不退出 */
+        /* 原版最新处滚轮下不退出；触屏下滑（dir>0）到最新
+           再滑一次即退出，单指可退，不必长按/双指。 */
+        if (eng->touch_mode && dir > 0 && eng->backlog_page == 0)
+            backlog_close(eng);
+        else
+            backlog_scroll(eng, dir);
         return;
     }
     if (eng->window_hidden)
@@ -6539,6 +6597,15 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
         eng->waiting_pause = 0;
 }
 int ogs2_engine_backlog_active(const ogs2_engine *eng){ return eng ? eng->backlog_active : 0; }
+void ogs2_engine_set_touch_mode(ogs2_engine *eng, int on)
+{ if (eng) eng->touch_mode = on != 0; }
+int ogs2_engine_touch_mode(const ogs2_engine *eng)
+{ return eng ? eng->touch_mode : 0; }
+int ogs2_engine_backlog_page(const ogs2_engine *eng)
+{ return eng ? eng->backlog_page : 0; }
+int ogs2_engine_dragging(const ogs2_engine *eng)
+{ return eng && (eng->backlog_drag || eng->slider_drag >= 0 ||
+                 eng->slider_hold >= 0); }
 int ogs2_engine_window_hidden(const ogs2_engine *eng){ return eng ? eng->window_hidden : 0; }
 int ogs2_engine_msg_visible(const ogs2_engine *eng){
     return eng && eng->box.visible && eng->box.text && !eng->window_hidden &&
@@ -8724,10 +8791,10 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
                 eng->frame_dirty = 1;
             }
             return;
-        } else if (x >= 760 && x <= 775 && y >= 78 && y <= 93 &&
+        } else if (backlog_arrow_hit(eng, x, y) < 0 &&
                    eng->backlog_page < eng->backlog_count - 3) {
             found = 3; /* 上箭头（可向旧才亮，原版 FUN_0040d110 门） */
-        } else if (x >= 760 && x <= 775 && y >= 353 && y <= 368 &&
+        } else if (backlog_arrow_hit(eng, x, y) > 0 &&
                    eng->backlog_page > 0) {
             found = 4; /* 下箭头（可向新才亮） */
         } else {

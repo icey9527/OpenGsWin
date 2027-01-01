@@ -323,6 +323,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     ogs2_engine_free(sh.eng);
     sh.eng = ogs2_engine_new();
     if (!sh.eng) return 0;
+    ogs2_engine_set_touch_mode(sh.eng, 1); /* backlog 单指下滑/点空白退出等 */
     ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
     if (entry->save_dir[0])
         snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/%s",
@@ -468,7 +469,10 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz,
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", s);
     (*env)->ReleaseStringUTFChars(env, save_base, s);
     mkdirs(sh.base_save_dir);
-    if (!sh.eng) sh.eng = ogs2_engine_new();
+    if (!sh.eng) {
+        sh.eng = ogs2_engine_new();
+        ogs2_engine_set_touch_mode(sh.eng, 1);
+    }
     rescan_and_maybe_launch();
     pthread_mutex_unlock(&sh.lock);
 }
@@ -599,12 +603,15 @@ JNIEXPORT jint JNICALL JNI_FN(nativeState)(JNIEnv *env, jobject thiz)
     jint r;
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    /* bit0 started bit1 launcher bit2 done/exit bit3 integer-scale */
+    /* bit0 started bit1 launcher bit2 done/exit bit3 integer-scale
+       bit4 拖动中（抬手抑制下滑/点按）bit5 backlog 中 */
     r = (sh.started ? 1 : 0) | (sh.launcher_active ? 2 : 0) |
         ((sh.eng && (ogs2_engine_done(sh.eng) ||
                      ogs2_engine_exit_requested(sh.eng))) ? 4 : 0) |
         ((sh.eng && ogs2_engine_settings(sh.eng)->scale ==
-                        OGS2_SCALE_INTEGER) ? 8 : 0);
+                        OGS2_SCALE_INTEGER) ? 8 : 0) |
+        ((sh.eng && ogs2_engine_dragging(sh.eng)) ? 16 : 0) |
+        ((sh.eng && ogs2_engine_backlog_active(sh.eng)) ? 32 : 0);
     pthread_mutex_unlock(&sh.lock);
     return r;
 }

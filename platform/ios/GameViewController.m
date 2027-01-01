@@ -827,6 +827,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [self teardownBackend5];
     ogs2_engine_free(_engine);
     _engine = ogs2_engine_new(); /* 只作壳层设置载体 */
+    ogs2_engine_set_touch_mode(_engine, 1);
     [_pakData removeAllObjects];
     [_looseData removeAllObjects];
     ogs2_atlas_free(&_atlas);
@@ -966,6 +967,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [self teardownBackend5];
     ogs2_engine_free(_engine);
     _engine = ogs2_engine_new();
+    ogs2_engine_set_touch_mode(_engine, 1); /* 触屏适配：backlog 单指下滑/点空白退出等 */
     [_pakData removeAllObjects];
     [_looseData removeAllObjects];
     ogs2_atlas_free(&_atlas);
@@ -1292,6 +1294,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     _rgba = (uint32_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 4);
     _gswin5Scale = OGS2_SCALE_FIT;
     _engine = ogs2_engine_new();
+    ogs2_engine_set_touch_mode(_engine, 1); /* 触屏适配：backlog 单指下滑/点空白退出等 */
 
     docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                 NSUserDomainMask, YES)
@@ -1406,7 +1409,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 
     (void)tap; /* 点按走 touchesEnded 直达引擎，不被手势 requireFailure 拖住 */
     /* PC 操作触屏化：长按/双指点按=右键取消，上滑=滚轮上(回想)，
-       下滑=滚轮下(推进) */
+       下滑=滚轮下(推进)；backlog 内单指下滑到最新/点空白即退出
+       （引擎 touch_mode），长按/双指退出保留 */
     UILongPressGestureRecognizer *lp =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(onCancel:)];
@@ -2213,10 +2217,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         return; /* 还有手指按着：等最后一指抬起再结算 */
     p = [[touches anyObject] locationInView:[self view]];
     dy = p.y - _touchStart.y;
+    /* backlog 滚动条/滑杆拖动中抬手：只结束拖动，不再按位移
+       结算下滑/点按（拖拇指到最新松手会误退 backlog） */
+    BOOL wasDragging = !_gswin5Active && _engine &&
+                       ogs2_engine_dragging(_engine);
     if (!_gswin5Active)
         ogs2_engine_release(_engine); /* 抬手只结束拖动，保留 hover
                                          （清 hover 会误触发 BOOK 淡出） */
-    if (!_longPressed && _maxTouches < 2) {
+    if (!wasDragging && !_longPressed && _maxTouches < 2) {
         /* 慢滑也算滚轮（长按取消只在手指基本不动时触发，
            移动后 recognizer 自行失败）；点按才限时+小位移，
            拖滑杆/滚动条松手不补点按误触。 */

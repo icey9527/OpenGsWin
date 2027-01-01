@@ -31,7 +31,8 @@ import java.util.List;
 
 /** OpenGsWin 安卓壳：SurfaceView 软件贴帧（RGB565 等比铺满/整数倍），
  *  系统字体文字叠加，触摸映射与 iOS 一致（点按确认、长按/双指取消、
- *  上滑回想、下滑推进），左上角折叠菜单，AudioTrack 拉 PCM。
+ *  上滑回想、下滑推进；backlog 单指下滑到最新/点空白退出，
+ *  返回键/长按/双指退出保留），左上角折叠菜单，AudioTrack 拉 PCM。
  *  资源根：外部文件目录 game/、Documents/OpenGsWin/game/、
  *  OpenGsWin/game/（子文件夹一个游戏+game.ini，或平铺 pak）。 */
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
@@ -481,6 +482,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     /* ---- 触摸（与 iOS 同映射） ---- */
     private int logicalX(float x) { return (int) ((x - dstX) / scale); }
     private int logicalY(float y) { return (int) ((y - dstY) / scale); }
+    private int clampX(int v) { return Math.max(0, Math.min(W - 1, v)); }
+    private int clampY(int v) { return Math.max(0, Math.min(H - 1, v)); }
 
     @Override public boolean onTouchEvent(MotionEvent ev) {
         float x = ev.getX(), y = ev.getY();
@@ -488,6 +491,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         case MotionEvent.ACTION_DOWN:
             if (menuOpen) { menuTap(x, y); return true; }
             if (menuButtonRect().contains(x, y)) { menuOpen = true; return true; }
+            if (logicalX(x) < 0 || logicalX(x) >= W ||
+                logicalY(y) < 0 || logicalY(y) >= H) {
+                gestureActive = false; /* 黑边按下不进引擎（同 iOS） */
+                return true;
+            }
             gestureActive = true;
             downX = x; downY = y;
             downMs = System.currentTimeMillis();
@@ -500,23 +508,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return true;
         case MotionEvent.ACTION_MOVE:
             if (gestureActive && !menuOpen)
-                nativeHover(logicalX(x), logicalY(y));
+                /* 钳制到画面内：滑出黑边不杀滚动条/滑杆拖动 */
+                nativeHover(clampX(logicalX(x)), clampY(logicalY(y)));
             return true;
         case MotionEvent.ACTION_UP: {
             if (!gestureActive) return true;
             gestureActive = false;
+            /* backlog 滚动条/滑杆拖动中抬手只结束拖动，不结算
+               下滑/点按（拖拇指到最新松手会误退 backlog） */
+            boolean wasDragging = (nativeState() & 16) != 0;
             nativeRelease();
+            if (wasDragging) return true;
             int lx = logicalX(x), ly = logicalY(y);
             float dx = (x - downX) / scale, dy = (y - downY) / scale;
             long dur = System.currentTimeMillis() - downMs;
-            if (lx < 0 || lx >= W || ly < 0 || ly >= H) return true;
+            boolean inside = lx >= 0 && lx < W && ly >= 0 && ly < H;
+            /* 滑出黑边松手：下滑/长按仍结算（钳制坐标），点按不结算 */
+            int cx = clampX(lx), cy = clampY(ly);
             if (maxPointers >= 2 ||
                 (dur >= 450 && Math.abs(dx) < 40 && Math.abs(dy) < 40))
-                nativeCancel(lx, ly);            /* 长按/双指=取消 */
-            else if (dy < -40) nativeWheel(-1, lx, ly); /* 上滑回想 */
-            else if (dy > 40) nativeWheel(1, lx, ly);   /* 下滑推进 */
-            else if (Math.abs(dx) < 40 && dur < 450)
-                nativeTap(lx, ly);               /* 点按确认 */
+                nativeCancel(cx, cy);            /* 长按/双指=取消 */
+            else if (dy < -40) nativeWheel(-1, cx, cy); /* 上滑回想 */
+            else if (dy > 40) nativeWheel(1, cx, cy);   /* 下滑推进/backlog退出 */
+            else if (inside && Math.abs(dx) < 40 && dur < 450)
+                nativeTap(lx, ly);               /* 点按确认/点空白退backlog */
             return true;
         }
         case MotionEvent.ACTION_CANCEL:
