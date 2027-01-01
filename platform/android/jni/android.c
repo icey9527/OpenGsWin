@@ -664,6 +664,10 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
         case 11: ogs2_engine_command(sh.eng, 4); break;
         default: break;
         }
+        /* 速度/音量进 System.sav（cfg260/268）：改完立即落盘，
+           同 iOS 周期+后台保存；旧实现只在暂停/回列表时存，
+           被杀进程后速度档回默认，与 iOS 选的档不一致。 */
+        if (act == 1 || act == 3) system_save();
     }
     pthread_mutex_unlock(&sh.lock);
 }
@@ -674,14 +678,17 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeMenuState)(JNIEnv *env, jobject thiz)
     pthread_mutex_lock(&sh.lock);
     if (sh.eng) {
         ogs2_settings *st = ogs2_engine_settings(sh.eng);
-        snprintf(buf, sizeof(buf), "%s|%d|%s|%d|%d|%d",
+        /* 速度显示毫秒/字同 iOS（档 0..3 = 0/20/40/60ms）；
+           旧实现显示档位号，用户按 iOS 的 ms 数选会选错档。 */
+        snprintf(buf, sizeof(buf), "%s|%d ms|%s|%d|%d|%d",
                  st->encoding == OGS2_ENCODING_CP936 ? "CP936" :
                  st->encoding == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932",
-                 st->text_speed_level,
+                 (int[]){0, 20, 40, 60}[st->text_speed_level < 0 ? 0 :
+                     st->text_speed_level > 3 ? 3 : st->text_speed_level],
                  st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer",
                  st->volume, ogs2_engine_auto_mode(sh.eng),
                  ogs2_engine_skip_mode(sh.eng));
-    } else snprintf(buf, sizeof(buf), "CP932|2|Fit|100|0|0");
+    } else snprintf(buf, sizeof(buf), "CP932|40 ms|Fit|100|0|0");
     pthread_mutex_unlock(&sh.lock);
     return (*env)->NewStringUTF(env, buf);
 }

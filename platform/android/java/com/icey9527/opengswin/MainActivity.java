@@ -238,15 +238,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void renderLoop() {
-        long last = System.currentTimeMillis();
+        /* 与 iOS CADisplayLink 对齐：nanoTime 单调时钟 + 小数毫秒
+           进位（同 iOS _dtCarryMs），帧节拍按截止时刻补睡剩余
+           （旧实现工作后固定睡 16ms，实际帧率只有约 30-45fps，
+           逐字成串蹦出、观感与 iOS 不一致）。 */
+        long last = System.nanoTime();
+        double dtCarryMs = 0;
         int lastGen = Integer.MIN_VALUE;
         Paint bmpPaint = new Paint();
         bmpPaint.setFilterBitmap(true);
         while (running) {
-            long now = System.currentTimeMillis();
-            int dt = (int) Math.min(100, Math.max(0, now - last));
-            last = now;
-            nativeUpdate(dt);
+            long frameStart = System.nanoTime();
+            double elapsedMs = (frameStart - last) / 1000000.0 + dtCarryMs;
+            int dt;
+            last = frameStart;
+            if (elapsedMs > 100.0) {
+                dt = 100;
+                dtCarryMs = 0; /* 后台恢复不额外追赶，同 iOS */
+            } else {
+                dt = (int) Math.max(0, elapsedMs);
+                dtCarryMs = elapsedMs - dt;
+            }
+            /* 系统菜单打开时暂停推进，同 iOS 折叠面板；旧实现菜单
+               后文字照常逐字，用户调速度时正文已跑掉。 */
+            if (!menuOpen) nativeUpdate(dt);
             int gen = nativeFrame(pixels);
             boolean dirty = gen != lastGen || menuOpen || gen == -1;
             lastGen = gen;
@@ -265,7 +280,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     view.getHolder().unlockCanvasAndPost(c);
                 }
             }
-            try { Thread.sleep(16); } catch (InterruptedException ignored) {}
+            /* 补睡到 60Hz 截止时刻；工作已超时则不睡、下一帧 dt
+               按墙钟补齐，逐字平均速度不丢。 */
+            long remainNs = 16667000L - (System.nanoTime() - frameStart);
+            if (remainNs > 0) {
+                try {
+                    Thread.sleep(remainNs / 1000000L,
+                                 (int) (remainNs % 1000000L));
+                } catch (InterruptedException ignored) {}
+            }
         }
     }
 
