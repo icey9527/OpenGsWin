@@ -367,6 +367,23 @@ static void reset_backend_state(impl5 *im, int clear_snaps,
     im->dirty = 1;
 }
 
+/* 回想文本去掉名字标记 #F（正文格式 #F【名】#F\n正文，
+   消息窗由 textbox 解析，回想直接显示需剥标记）。 */
+static void backlog_clean(const char *text, char *out, size_t cap)
+{
+    size_t n = 0;
+    if (!cap)
+        return;
+    while (*text && n + 1 < cap) {
+        if (text[0] == '#' && text[1] == 'F') {
+            text += 2;
+            continue;
+        }
+        out[n++] = *text++;
+    }
+    out[n] = 0;
+}
+
 static void backlog_push(impl5 *im, const char *text, const char *voice,
                          int msg_id)
 {
@@ -380,9 +397,8 @@ static void backlog_push(impl5 *im, const char *text, const char *voice,
         idx = im->backlog_head;
         im->backlog_head = (im->backlog_head + 1) % BACKLOG_MAX;
     }
-    strncpy(im->backlog[idx].text, text,
-            sizeof(im->backlog[idx].text) - 1);
-    im->backlog[idx].text[sizeof(im->backlog[idx].text) - 1] = 0;
+    backlog_clean(text, im->backlog[idx].text,
+                  sizeof(im->backlog[idx].text));
     strncpy(im->backlog[idx].voice, voice ? voice : "",
             sizeof(im->backlog[idx].voice) - 1);
     im->backlog[idx].voice[sizeof(im->backlog[idx].voice) - 1] = 0;
@@ -906,8 +922,10 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             if (im->backlog_count > 0) {
                 int last = (im->backlog_head + im->backlog_count - 1) %
                            BACKLOG_MAX;
+                char clean[512];
+                backlog_clean(im->msg_buf, clean, sizeof(clean));
                 dup = im->backlog[last].msg_id == a0 &&
-                      strcmp(im->backlog[last].text, im->msg_buf) == 0;
+                      strcmp(im->backlog[last].text, clean) == 0;
             }
             if (!dup)
                 backlog_push(im, im->msg_buf,
