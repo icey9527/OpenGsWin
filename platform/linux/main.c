@@ -74,6 +74,7 @@ typedef struct {
     int finger_max;               /* 同时触点峰值 */
     Uint32 finger_start_ms;
     int fullscreen;
+    SDL_Window *win; /* 菜单全屏切换用 */
 } shell;
 
 /* SDL 音频回调：从引擎混音器拉 44100Hz 16-bit 立体声 PCM。 */
@@ -686,38 +687,71 @@ static const char *enc_name(ogs2_text_encoding enc)
            : enc == OGS2_ENCODING_UTF8 ? "UTF-8" : "CP932";
 }
 
-#define MENU_ITEMS 7
+#define MENU_ITEMS 15
+/* 壳系统菜单（与 Win/Mac Tab、iOS 折叠菜单同项同序同配色：
+   深色底 #12121C、细金边、奶油字、选中暖高亮；游戏内原版
+   菜单不动。只留有用项，无文字阴影/诊断项。） */
 static void draw_menu(shell *sh, uint16_t *fb)
 {
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
-    char line[96];
-    int i, x = 240, y = 150, w = 320, h = 308;
-    fill_rect(fb, x, y, w, h, ogs2_rgb565(16, 16, 48));
-    fill_rect(fb, x, y, w, 2, ogs2_rgb565(255, 255, 255));
-    fill_rect(fb, x, y + h - 2, w, 2, ogs2_rgb565(255, 255, 255));
-    draw_text(fb, x + 16, y + 12, "OpenGsWin MENU", ogs2_rgb565(255, 255, 0), 2);
+    static const char *labels[MENU_ITEMS] = {
+        "Encoding", "Text speed", "Scale", "Fullscreen", "Volume",
+        "Auto (A)", "Skip (K)", "Save", "Load", "Backlog",
+        "Hide", "Title", "Gallery", "Game settings", "Quit"
+    };
+    char val[32];
+    int i, x = 210, y = 20, w = 380, h = 46 + MENU_ITEMS * 32 + 34;
+    uint16_t gold = ogs2_rgb565(150, 128, 84);
+    fill_rect(fb, x, y, w, h, ogs2_rgb565(18, 18, 28));
+    fill_rect(fb, x, y, w, 1, gold);
+    fill_rect(fb, x, y + h - 1, w, 1, gold);
+    fill_rect(fb, x, y, 1, h, gold);
+    fill_rect(fb, x + w - 1, y, 1, h, gold);
+    draw_text(fb, x + 22, y + 14, "SYSTEM MENU",
+              ogs2_rgb565(232, 220, 190), 2);
     for (i = 0; i < MENU_ITEMS; i++) {
-        int ly = y + 52 + i * 34;
-        uint16_t col = i == sh->menu_sel ? ogs2_rgb565(255, 255, 0)
-                                         : ogs2_rgb565(255, 255, 255);
+        int ly = y + 46 + i * 32;
+        uint16_t col = i == sh->menu_sel ? ogs2_rgb565(250, 244, 224)
+                                         : ogs2_rgb565(216, 212, 202);
+        uint16_t vcol = i == sh->menu_sel ? ogs2_rgb565(240, 222, 170)
+                                          : ogs2_rgb565(190, 186, 174);
         switch (i) {
-        case 0: snprintf(line, sizeof(line), "Encoding: %s", enc_name(st->encoding)); break;
-        case 1: snprintf(line, sizeof(line), "Text speed: %d ms", st->text_speed_level * 20); break;
-        case 2: snprintf(line, sizeof(line), "Scale: %s",
+        case 0: snprintf(val, sizeof(val), "< %s >", enc_name(st->encoding)); break;
+        case 1: snprintf(val, sizeof(val), "< %d >", st->text_speed_level); break;
+        case 2: snprintf(val, sizeof(val), "< %s >",
                          st->scale == OGS2_SCALE_FIT ? "Fit" : "Integer"); break;
-        case 3: snprintf(line, sizeof(line), "Volume: %d", st->volume); break;
-        case 4: snprintf(line, sizeof(line), "Auto (A): %s",
+        case 3: snprintf(val, sizeof(val), "< %s >",
+                         sh->fullscreen ? "On" : "Off"); break;
+        case 4: snprintf(val, sizeof(val), "< %d >", st->volume); break;
+        case 5: snprintf(val, sizeof(val), "< %s >",
                          ogs2_engine_auto_mode(sh->eng) ? "On" : "Off"); break;
-        case 5: snprintf(line, sizeof(line), "Skip (K): %s",
+        case 6: snprintf(val, sizeof(val), "< %s >",
                          ogs2_engine_skip_mode(sh->eng) ? "On" : "Off"); break;
-        default: snprintf(line, sizeof(line), "Quit"); break;
+        case 7: snprintf(val, sizeof(val), "F1"); break;
+        case 8: snprintf(val, sizeof(val), "F2"); break;
+        case 9: snprintf(val, sizeof(val), "Wheel up"); break;
+        case 10: snprintf(val, sizeof(val), "R-click"); break;
+        case 11: snprintf(val, sizeof(val), "T"); break;
+        case 12: snprintf(val, sizeof(val), "F7"); break;
+        case 13: snprintf(val, sizeof(val), "F3"); break;
+        default: val[0] = '\0'; break;
         }
-        if (i == sh->menu_sel)
-            draw_text(fb, x + 16, ly, ">", col, 2);
-        draw_text(fb, x + 40, ly, line, col, 2);
+        if (i == sh->menu_sel) {
+            fill_rect(fb, x + 10, ly + 2, w - 20, 28,
+                      ogs2_rgb565(52, 48, 40));
+            fill_rect(fb, x + 10, ly + 2, w - 20, 1,
+                      ogs2_rgb565(120, 104, 70));
+            fill_rect(fb, x + 10, ly + 29, w - 20, 1,
+                      ogs2_rgb565(120, 104, 70));
+        }
+        draw_text(fb, x + 24, ly + 4, labels[i], col, 2);
+        if (val[0])
+            draw_text(fb, x + w - 24 - (int)strlen(val) * 16, ly + 4,
+                      val, vcol, 2);
     }
-    draw_text(fb, x + 16, y + h - 26, "Up/Down select  Left/Right change",
-              ogs2_rgb565(180, 180, 180), 1);
+    draw_text(fb, x + 22, y + h - 24,
+              "Up/Down select  Left/Right change  Tab close",
+              ogs2_rgb565(150, 148, 140), 1);
 }
 
 /* 菜单调整：dir=-1/+1；返回 1 表示退出游戏 */
@@ -728,7 +762,7 @@ static int menu_adjust(shell *sh, int dir)
     case 0:
         st->encoding = (ogs2_text_encoding)((st->encoding + dir + 3) % 3);
         break;
-    case 1: /* 文字速度档位 0/20/40/60ms，与组B tick 表一致 */
+    case 1:
         st->text_speed_level += dir;
         if (st->text_speed_level < 0) st->text_speed_level = 0;
         if (st->text_speed_level > 3) st->text_speed_level = 3;
@@ -738,13 +772,25 @@ static int menu_adjust(shell *sh, int dir)
                                                 : OGS2_SCALE_FIT;
         break;
     case 3:
+        sh->fullscreen = !sh->fullscreen;
+        if (sh->win)
+            SDL_SetWindowFullscreen(sh->win, sh->fullscreen
+                ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        break;
+    case 4:
         st->volume += dir * 10;
         if (st->volume < 0) st->volume = 0;
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
         break;
-    case 4: ogs2_engine_toggle_auto(sh->eng); break;
-    case 5: ogs2_engine_toggle_skip(sh->eng); break;
+    case 5: ogs2_engine_toggle_auto(sh->eng); break;
+    case 6: ogs2_engine_toggle_skip(sh->eng); break;
+    case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
+        static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
+        if (ogs2_engine_command(sh->eng, cmds[sh->menu_sel - 7]))
+            sh->menu_open = 0;
+        break;
+    }
     default:
         if (dir != 0)
             return 1;
@@ -1031,6 +1077,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
+    sh.win = win;
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     if (!ren)
         ren = SDL_CreateRenderer(win, -1, 0);
@@ -1294,6 +1341,24 @@ int main(int argc, char **argv)
                     break;
                 case SDL_CONTROLLER_BUTTON_START:
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
+                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 10);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_Y: /* 回想 backlog */
+                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 5);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* 滚轮上 */
+                    if (!sh.menu_open)
+                        ogs2_engine_wheel(sh.eng, -1, 400, 300);
+                    sh.force_draw = 1;
+                    break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* 滚轮下 */
+                    if (!sh.menu_open)
+                        ogs2_engine_wheel(sh.eng, 1, 400, 300);
+                    sh.force_draw = 1;
                     break;
                 default: break;
                 }

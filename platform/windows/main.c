@@ -11,7 +11,7 @@
    文字：无 font.atlas 时核心不画字形（缺字不画），壳层在 GDI
    贴屏后用系统黑体（SimHei 优先）逐字叠加，与 iOS UILabel
    叠加同几何；有图集时核心已画，不双写。
-   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/阴影，
+   设置：Tab 打开移植设置面板（编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题，
    鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
    “设置”或 F3（TITLE_B），两者互不替代。 */
 #define WIN32_LEAN_AND_MEAN
@@ -37,12 +37,12 @@
 
 /* Tab 设置面板几何（逻辑坐标，绘制与鼠标命中共用） */
 #define PANEL_X 210
-#define PANEL_Y 90
+#define PANEL_Y 20
 #define PANEL_W 380
 #define PANEL_TITLE_H 46
-#define PANEL_ROW_H 34
+#define PANEL_ROW_H 32
 #define PANEL_FOOT_H 34
-#define MENU_ITEMS 10
+#define MENU_ITEMS 15
 #define PANEL_H (PANEL_TITLE_H + MENU_ITEMS * PANEL_ROW_H + PANEL_FOOT_H)
 
 typedef struct {
@@ -755,7 +755,7 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
 }
 
 /* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
-   编码/缩放/全屏持久化 opengswin.ini，速度/音量/阴影写
+   编码/缩放/全屏持久化 opengswin.ini，速度/音量写
    System.sav 原版字段，改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
@@ -784,16 +784,16 @@ static int menu_adjust(shell *sh, int dir)
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
         break;
-    case 5:
-        st->text_shadow = !st->text_shadow;
-        break;
-    case 6: ogs2_engine_toggle_auto(sh->eng); break;
-    case 7: ogs2_engine_toggle_skip(sh->eng); break;
-    case 8: /* 原版游戏设置（TITLE_B）：打开成功才关面板，
-               被原版谓词挡下（转场/选择中等）保持面板不误关 */
-        if (ogs2_engine_command(sh->eng, 3))
+    case 5: ogs2_engine_toggle_auto(sh->eng); break;
+    case 6: ogs2_engine_toggle_skip(sh->eng); break;
+    case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
+        /* 存档/读档/回想/隐藏窗口/回标题/原版设置：成功才关面板，
+           被原版谓词挡下（转场/选择中等）保持面板不误关 */
+        static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
+        if (ogs2_engine_command(sh->eng, cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
+    }
     default:
         if (dir != 0)
             return 1;
@@ -1429,8 +1429,9 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
     static const WCHAR *labels[MENU_ITEMS] = {
         L"文字编码", L"文字速度", L"画面缩放", L"全屏",
-        L"主音量", L"文字阴影", L"自动阅读（A）", L"跳过（K）",
-        L"原版游戏设置", L"退出游戏"
+        L"主音量", L"自动阅读（A）", L"跳过（K）",
+        L"存档画面", L"读档画面", L"回想", L"隐藏窗口",
+        L"回标题", L"鉴赏", L"原版游戏设置", L"退出游戏"
     };
     WCHAR values[MENU_ITEMS][32];
     RECT pr;
@@ -1457,7 +1458,7 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     SelectObject(hdc, get_font(hdc, (int)(20 * scale + 0.5)));
     SetTextColor(hdc, RGB(232, 220, 190));
     TextOutW(hdc, pr.left + (int)(22 * scale),
-             pr.top + (int)(12 * scale), L"设置", 2);
+             pr.top + (int)(12 * scale), L"系统菜单", 4);
     SelectObject(hdc, get_font(hdc, (int)(13 * scale + 0.5)));
     SetTextColor(hdc, RGB(150, 148, 140));
     TextOutW(hdc, pr.left + (int)(76 * scale),
@@ -1470,13 +1471,18 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
              st->scale == OGS2_SCALE_FIT ? L"等比例填充" : L"整数倍");
     swprintf(values[3], 32, L"%ls", sh->fullscreen ? L"开" : L"关");
     swprintf(values[4], 32, L"%d", st->volume);
-    swprintf(values[5], 32, L"%ls", st->text_shadow ? L"开" : L"关");
-    swprintf(values[6], 32, L"%ls",
+    swprintf(values[5], 32, L"%ls",
              ogs2_engine_auto_mode(sh->eng) ? L"开" : L"关");
-    swprintf(values[7], 32, L"%ls",
+    swprintf(values[6], 32, L"%ls",
              ogs2_engine_skip_mode(sh->eng) ? L"开" : L"关");
-    swprintf(values[8], 32, L"F3");
-    swprintf(values[9], 32, L"");
+    swprintf(values[7], 32, L"F1");
+    swprintf(values[8], 32, L"F2");
+    swprintf(values[9], 32, L"滚轮上");
+    swprintf(values[10], 32, L"右键");
+    swprintf(values[11], 32, L"T");
+    swprintf(values[12], 32, L"F7");
+    swprintf(values[13], 32, L"F3");
+    swprintf(values[14], 32, L"");
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         RECT rr;
@@ -1506,7 +1512,7 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
         if (values[i][0]) {
             /* 值右对齐，左右各留 ◀ ▶ 提示可调（原版设置/退出除外） */
             WCHAR vbuf[40];
-            if (i < 8)
+            if (i < 7)
                 swprintf(vbuf, 40, L"◀ %ls ▶", values[i]);
             else
                 swprintf(vbuf, 40, L"%ls", values[i]);

@@ -1372,8 +1372,19 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [_statusLabel setTextAlignment:NSTextAlignmentCenter];
     [[self view] addSubview:_statusLabel];
 
-    menuBtn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    menuBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     [menuBtn setTitle:@"菜单" forState:UIControlStateNormal];
+    [menuBtn setBackgroundColor:
+        [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.85]];
+    [menuBtn setTitleColor:[UIColor colorWithRed:0.91 green:0.86
+                                             blue:0.75 alpha:1]
+                  forState:UIControlStateNormal];
+    [[menuBtn layer] setCornerRadius:6];
+    [[menuBtn layer] setBorderWidth:1];
+    [[menuBtn layer] setBorderColor:
+        [[UIColor colorWithRed:0.59 green:0.50 blue:0.33 alpha:1]
+            CGColor]];
+    [[menuBtn titleLabel] setFont:[UIFont systemFontOfSize:15]];
     [menuBtn setFrame:CGRectMake(0, 0, 64, 36)];
     [menuBtn addTarget:self action:@selector(toggleMenu)
       forControlEvents:UIControlEventTouchUpInside];
@@ -2235,13 +2246,34 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     ogs2_engine_tap(_engine, x + w / 2, y + h / 2);
 }
 
-/* 小菜单：编码 / 文字速度 / 缩放 / 音量点按循环切换，
-   存档/读档各一行 4 个槽位按钮（空槽读档按钮标题为「空N」） */
+/* 壳系统菜单统一视觉（与桌面 Tab 同配色，和游戏金边/深色
+   协调）：深色底、细金边、奶油字；不用系统 RoundedRect 蓝字。
+   游戏内原版菜单不动。 */
+- (void)styleShellButton:(UIButton *)btn
+{
+    [btn setBackgroundColor:
+        [UIColor colorWithRed:0.15 green:0.13 blue:0.11 alpha:0.95]];
+    [btn setTitleColor:[UIColor colorWithRed:0.93 green:0.91
+                                        blue:0.85 alpha:1]
+              forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor colorWithRed:0.94 green:0.87
+                                        blue:0.67 alpha:1]
+              forState:UIControlStateHighlighted];
+    [[btn layer] setCornerRadius:6];
+    [[btn layer] setBorderWidth:1];
+    [[btn layer] setBorderColor:
+        [[UIColor colorWithRed:0.47 green:0.41 blue:0.27 alpha:1]
+            CGColor]];
+    [[btn titleLabel] setFont:[UIFont systemFontOfSize:15]];
+}
+
+/* 小菜单：编码 / 文字速度 / 缩放 / 音量点按循环切换 */
 - (UIButton *)menuButton:(NSString *)title y:(CGFloat)y action:(SEL)action
 {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     [btn setTitle:title forState:UIControlStateNormal];
-    [btn setFrame:CGRectMake(10, y, 220, 36)];
+    [btn setFrame:CGRectMake(10, y, 240, 36)];
+    [self styleShellButton:btn];
     [btn addTarget:self action:action
   forControlEvents:UIControlEventTouchUpInside];
     return btn;
@@ -2300,93 +2332,81 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 {
     BOOL created = (_menuPanel == nil);
     if (created) {
-        int i;
         UIButton *btn;
         CGFloat panelH = [[self view] bounds].size.height - 50;
         if (panelH > 520) panelH = 520;
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
-            initWithFrame:CGRectMake(10, 40, 240, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(240, 712)];
+            initWithFrame:CGRectMake(10, 40, 260, panelH)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 520)];
         [_menuPanel setBackgroundColor:
-            [UIColor colorWithWhite:0.1 alpha:0.9]];
-        { /* 折叠菜单顶部显示 build hash，真机核对装的是哪一版 */
+            [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.94]];
+        [[_menuPanel layer] setCornerRadius:10];
+        [[_menuPanel layer] setBorderWidth:1];
+        [[_menuPanel layer] setBorderColor:
+            [[UIColor colorWithRed:0.59 green:0.50 blue:0.33 alpha:1]
+                CGColor]];
+        { /* 标题 + build（小字，真机核对版本） */
+            UILabel *title = [[UILabel alloc]
+                initWithFrame:CGRectMake(14, 8, 150, 24)];
+            [title setText:@"系统菜单"];
+            [title setTextColor:[UIColor colorWithRed:0.91 green:0.86
+                                                  blue:0.75 alpha:1]];
+            [title setBackgroundColor:[UIColor clearColor]];
+            [title setFont:[UIFont systemFontOfSize:17]];
+            [_menuPanel addSubview:title];
+            [title release];
             UILabel *buildLabel = [[UILabel alloc]
-                initWithFrame:CGRectMake(10, 6, 220, 22)];
-            [buildLabel setText:[NSString stringWithFormat:
-                @"OpenGsWin build %@", [self buildHash]]];
-            [buildLabel setTextColor:[UIColor colorWithWhite:0.75 alpha:1]];
+                initWithFrame:CGRectMake(150, 12, 100, 20)];
+            [buildLabel setText:[self buildHash]];
+            [buildLabel setTextAlignment:NSTextAlignmentRight];
+            [buildLabel setTextColor:
+                [UIColor colorWithWhite:0.55 alpha:1]];
             [buildLabel setBackgroundColor:[UIColor clearColor]];
-            [buildLabel setFont:[UIFont systemFontOfSize:13]];
+            [buildLabel setFont:[UIFont systemFontOfSize:11]];
             [_menuPanel addSubview:buildLabel];
             [buildLabel release];
         }
-        { /* 重播 logo / 首运行重置提前到菜单最前（诊断常用，
-               不用滚到底找）；首运行重置清 G70+G100 回 TITLE */
-            UIButton *logoBtn = [UIButton
-                buttonWithType:UIButtonTypeRoundedRect];
-            [logoBtn setTitle:@"重播logo" forState:UIControlStateNormal];
-            [logoBtn setFrame:CGRectMake(10, 36, 110, 36)];
-            [logoBtn addTarget:self action:@selector(cmdLogo)
-                forControlEvents:UIControlEventTouchUpInside];
-            [_menuPanel addSubview:logoBtn];
-            UIButton *resetBtn = [UIButton
-                buttonWithType:UIButtonTypeRoundedRect];
-            [resetBtn setTitle:@"首运行重置" forState:UIControlStateNormal];
-            [resetBtn setFrame:CGRectMake(125, 36, 110, 36)];
-            [resetBtn addTarget:self action:@selector(cmdFirstRunReset)
-                forControlEvents:UIControlEventTouchUpInside];
-            [_menuPanel addSubview:resetBtn];
-        }
-        btn = [self menuButton:@"" y:78 action:@selector(menuEncoding)];
-        [_menuPanel addSubview:btn];
-        [_menuButtons addObject:btn];
-        btn = [self menuButton:@"" y:120 action:@selector(menuSpeed)];
-        [_menuPanel addSubview:btn];
-        [_menuButtons addObject:btn];
-        btn = [self menuButton:@"" y:162 action:@selector(menuScale)];
-        [_menuPanel addSubview:btn];
-        [_menuButtons addObject:btn];
-        btn = [self menuButton:@"" y:204 action:@selector(menuVolume)];
-        [_menuPanel addSubview:btn];
-        [_menuButtons addObject:btn];
-        for (i = 0; i < OGS2_IOS_SAVE_SLOTS; i++) {
-            btn = [self slotButtonAtX:10 + i * 55 y:246
-                               action:@selector(onSaveSlot:) slot:i];
-            [_menuPanel addSubview:btn];
-            [_saveSlotButtons addObject:btn];
-            btn = [self slotButtonAtX:10 + i * 55 y:288
-                               action:@selector(onLoadSlot:) slot:i];
-            [_menuPanel addSubview:btn];
-            [_loadSlotButtons addObject:btn];
-        }
-        /* 原版菜单栏/顶部条/F键命令（折叠菜单加齐） */
+        /* 设置四项（点按循环） */
+        btn = [self menuButton:@"" y:40 action:@selector(menuEncoding)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:82 action:@selector(menuSpeed)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:124 action:@selector(menuScale)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:166 action:@selector(menuVolume)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        /* 常用命令两列：只留有用项。删：重播logo/首运行重置
+           （诊断）、上一选择肢、4 槽存读按钮（与存档画面重复）。 */
         {
             NSArray *cmds = [NSArray arrayWithObjects:
-                @"存档画面(F1)", @"读档画面(F2)", @"设置(F3)",
-                @"回想(滚轮上)", @"隐藏窗口(右键)", @"自动(A)",
-                @"快进(K)", @"回标题(T)", @"快存(S)", @"快读(L)",
-                @"上一选择肢", @"退出游戏", nil];
-            SEL acts[12] = { @selector(cmdSave), @selector(cmdLoad),
+                @"自动", @"跳过",
+                @"存档画面", @"读档画面",
+                @"设置", @"回想",
+                @"隐藏窗口", @"回标题",
+                @"快存", @"快读", @"鉴赏", nil];
+            SEL acts[11] = { @selector(cmdAuto), @selector(cmdSkip),
+                @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
-                @selector(cmdHide), @selector(cmdAuto),
-                @selector(cmdSkip), @selector(cmdTitle),
+                @selector(cmdHide), @selector(cmdTitle),
                 @selector(cmdQuickSave), @selector(cmdQuickLoad),
-                @selector(cmdPrevChoice), @selector(cmdExit) };
+                @selector(cmdGallery) };
             int ci;
-            for (ci = 0; ci < 12; ci++) {
-                UIButton *cb = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+            for (ci = 0; ci < 11; ci++) {
+                UIButton *cb = [UIButton buttonWithType:UIButtonTypeCustom];
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
-                [cb setFrame:CGRectMake(10 + (ci % 2) * 115,
-                                        330 + (ci / 2) * 42, 110, 36)];
+                [cb setFrame:CGRectMake(10 + (ci % 2) * 125,
+                                        214 + (ci / 2) * 42, 115, 36)];
+                [self styleShellButton:cb];
                 [cb addTarget:self action:acts[ci]
              forControlEvents:UIControlEventTouchUpInside];
                 [_menuPanel addSubview:cb];
             }
-            UIButton *hold = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-            [hold setTitle:@"按住快进(Ctrl)" forState:UIControlStateNormal];
-            [hold setFrame:CGRectMake(10, 582, 220, 36)];
+            UIButton *hold = [UIButton buttonWithType:UIButtonTypeCustom];
+            [hold setTitle:@"按住快进" forState:UIControlStateNormal];
+            [hold setFrame:CGRectMake(10, 466, 240, 36)];
+            [self styleShellButton:hold];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
             [hold addTarget:self action:@selector(ctrlUp)
@@ -2395,10 +2415,15 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"返回游戏列表" y:624
+        btn = [self menuButton:@"返回游戏列表" y:508
                         action:@selector(returnToLauncher)];
+        [btn setFrame:CGRectMake(10, 508, 115, 36)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"" y:666 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"退出游戏" y:508
+                        action:@selector(cmdExit)];
+        [btn setFrame:CGRectMake(135, 508, 115, 36)];
+        [_menuPanel addSubview:btn];
+        btn = [self menuButton:@"" y:550 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
@@ -2420,6 +2445,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     case 5:  return @"回想";
     case 6:  return @"隐藏窗口";
     case 7:  return @"重播logo";
+    case 10: return @"鉴赏";
     case 11: return @"退出游戏";
     case 12: return @"上一选择肢";
     case 13: return @"快存";
@@ -2508,6 +2534,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)cmdQuickSave { [self runCommand:13]; }
 - (void)cmdQuickLoad { [self runCommand:14]; }
 - (void)cmdPrevChoice { [self runCommand:12]; }
+- (void)cmdGallery { [self runCommand:10]; } /* SYSG400 鉴赏，触屏此前无入口 */
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
 {
@@ -2668,7 +2695,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         }
         if (panelH > 520) panelH = 520;
         if (panelH < 200) panelH = 200;
-        [_menuPanel setFrame:CGRectMake(px, py, 240, panelH)];
+        [_menuPanel setFrame:CGRectMake(px, py, 260, panelH)];
     }
     if (_launcherView && _launcherActive) {
         [_launcherView setFrame:[[self view] bounds]];
