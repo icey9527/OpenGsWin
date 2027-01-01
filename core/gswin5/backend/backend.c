@@ -1672,12 +1672,6 @@ static void wheel(void *p, int dir, int x, int y)
         break;
     case OGS5_WAIT_SEL: {
         int count = im->vm.sel_count;
-        if (x < 0) { /* 手柄确认：选当前 hover（无则第一项） */
-            int idx = im->sel_hover >= 0 ? im->sel_hover : 0;
-            if (count > 0 && ogs5_vm_choose(&im->vm, idx) == OGS2_OK)
-                im->wait_kind = OGS5_WAIT_NONE;
-            break;
-        }
         if (count > 0) {
             if (im->sel_hover < 0)
                 im->sel_hover = 0;
@@ -1715,6 +1709,10 @@ static void hover(void *p, int x, int y)
 {
     impl5 *im = (impl5 *)p;
     int idx;
+    if (x == -2 || x == -3) { /* 手柄左右：移菜单/选择肢光标 */
+        wheel(p, x == -2 ? -1 : 1, 400, 300);
+        return;
+    }
     if (im->wait_kind == OGS5_WAIT_SEL) {
         int count = im->vm.sel_count;
         int bh = 36, total = count * (bh + 8);
