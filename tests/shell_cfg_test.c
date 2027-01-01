@@ -94,6 +94,65 @@ int main(void)
     CHECK(ogs_cfg_get_int("", "fullscreen", 7) == 7);
     CHECK(ogs_cfg_get_int(NULL, "fullscreen", 7) == 7);
 
+    /* 六项 cfg 解析/格式化往返：编码/速度/缩放/音量/全屏/语言 */
+    {
+        ogs_shell_cfg cfg, back;
+        char text[512];
+        int n;
+        ogs_shell_cfg_init(&cfg);
+        CHECK(cfg.encoding == -1 && cfg.menu_language == -1);
+        ogs_shell_cfg_parse("", &cfg);
+        CHECK(cfg.encoding == -1 && cfg.volume == -1);
+        ogs_shell_cfg_parse(NULL, &cfg);
+        /* 旧 cfg（只有语言 / 桌面旧四键）兼容 */
+        ogs_shell_cfg_parse("# OpenGsWin shell settings\n"
+                            "menu_language=ja\n", &cfg);
+        CHECK(cfg.menu_language == OGS_MENU_LANG_JA);
+        CHECK(cfg.encoding == -1 && cfg.text_speed_level == -1);
+        ogs_shell_cfg_init(&cfg);
+        ogs_shell_cfg_parse("encoding=1\nscale=0\nfullscreen=1\n"
+                            "menu_language=en\n", &cfg);
+        CHECK(cfg.encoding == 1 && cfg.scale == 0 &&
+              cfg.fullscreen == 1 && cfg.volume == -1);
+        /* 全六键 + 空格/CRLF + 无效值丢弃 */
+        ogs_shell_cfg_init(&cfg);
+        ogs_shell_cfg_parse(" encoding = 2 \r\ntext_speed_level=3\n"
+                            "scale=1\nvolume=25\nfullscreen=0\n"
+                            "menu_language=zh\n", &cfg);
+        CHECK(cfg.encoding == 2 && cfg.text_speed_level == 3 &&
+              cfg.scale == 1 && cfg.volume == 25 &&
+              cfg.fullscreen == 0 &&
+              cfg.menu_language == OGS_MENU_LANG_ZH);
+        ogs_shell_cfg_parse("encoding=9\ntext_speed_level=4\n"
+                            "scale=2\nvolume=101\n", &cfg);
+        CHECK(cfg.encoding == 2 && cfg.text_speed_level == 3 &&
+              cfg.scale == 1 && cfg.volume == 25);
+        /* 逐键合并：ini 先读 cfg 覆盖（桌面） */
+        ogs_shell_cfg_parse("volume=80\nmenu_language=ja\n", &cfg);
+        CHECK(cfg.volume == 80 &&
+              cfg.menu_language == OGS_MENU_LANG_JA &&
+              cfg.encoding == 2);
+        /* 格式化往返；-1 键不写（编码未手动/手机全屏） */
+        n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
+        CHECK(n > 0 && (size_t)n == strlen(text));
+        ogs_shell_cfg_init(&back);
+        ogs_shell_cfg_parse(text, &back);
+        CHECK(back.encoding == cfg.encoding &&
+              back.text_speed_level == cfg.text_speed_level &&
+              back.scale == cfg.scale && back.volume == cfg.volume &&
+              back.fullscreen == cfg.fullscreen &&
+              back.menu_language == cfg.menu_language);
+        cfg.encoding = -1;
+        cfg.fullscreen = -1;
+        n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
+        CHECK(n > 0 && strstr(text, "encoding=") == NULL &&
+              strstr(text, "fullscreen=") == NULL &&
+              strstr(text, "text_speed_level=3") != NULL &&
+              strstr(text, "volume=80") != NULL);
+        CHECK(ogs_shell_cfg_format(&cfg, text, 8) == -1);
+        CHECK(ogs_shell_cfg_format(NULL, text, sizeof(text)) == -1);
+    }
+
     /* zh/ja 全部菜单字符串字形覆盖 */
     for (lang = 0; lang < 2; lang++) {
         for (item = 0; item < OGS_MI_COUNT; item++)

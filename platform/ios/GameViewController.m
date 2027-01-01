@@ -64,6 +64,11 @@
     UIButton *_menuListBtn;
     UIButton *_menuExitBtn;
     int _menuLang; /* 壳菜单语言 zh/ja/en，存 Documents/opengswin.cfg */
+    ogs_shell_cfg _shellCfg; /* 六项壳设置（编码/速度/缩放/音量/
+                                菜单语言；全屏恒开不存），同 cfg 全局 */
+    BOOL _encodingManual; /* cfg 有 encoding 键=用户手动改过，优先
+                             于 chs 自动 CP936 与 game.ini 编码 */
+    BOOL _hasChs;         /* 本游戏有 chs.pak（编码自动 CP936） */
     NSMutableArray *_saveSlotButtons;
     NSMutableArray *_loadSlotButtons;
     NSMutableArray *_choiceButtons;
@@ -369,8 +374,11 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
                 @"pak %@ kind=%@ size=%lu %@",
                 path, [self kindName:kind],
                 (unsigned long)[data length], ok ? @"OK" : @"加载失败"]];
-            if (ok)
+            if (ok) {
                 [_pakData addObject:data];
+                if (kind == OGS2_PAK_CHS)
+                    _hasChs = YES;
+            }
         }
     }
 }
@@ -935,10 +943,21 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     _started = YES;
     if (_atlas.data)
         ogs5_backend_set_atlas(_backend5->impl, &_atlas);
-    ogs2_engine_settings(_engine)->encoding = entry->has_encoding
-        ? entry->encoding : OGS2_ENCODING_CP936;
+    /* 壳设置读回：手动编码 > ini > 默认 CP936；缩放/速度/音量
+       取 cfg（GsWin5 无 System.sav，cfg 是唯一持久层） */
+    ogs2_engine_settings(_engine)->encoding = _encodingManual
+        ? (ogs2_text_encoding)_shellCfg.encoding
+        : entry->has_encoding ? entry->encoding : OGS2_ENCODING_CP936;
     ogs2_engine_settings(_engine)->scale =
         (ogs2_scale_mode)_gswin5Scale;
+    if (_shellCfg.text_speed_level >= 0) {
+        ogs2_engine_settings(_engine)->text_speed_level =
+            _shellCfg.text_speed_level;
+        ogs2_engine_settings(_engine)->text_speed =
+            _shellCfg.text_speed_level * 20;
+    }
+    if (_shellCfg.volume >= 0)
+        ogs2_engine_settings(_engine)->volume = _shellCfg.volume;
     ogs5_backend_set_encoding(_backend5->impl,
         (int)ogs2_engine_settings(_engine)->encoding);
     ogs5_backend_set_volume(_backend5->impl,
@@ -998,6 +1017,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
        Documents/game）若递归一层，会把子文件夹里别的游戏的 pak
        一并载入串包（同名 SCR/GRP 互相覆盖）；游戏目录内 pak 本就
        平铺，散文件子目录走 loose file 回调，不靠这里递归。 */
+    _hasChs = NO;
     for (i = 0; i < entry->root_count; i++)
         [self loadPaksFromDir:[roots objectAtIndex:(NSUInteger)i] depth:0];
     ogs2_engine_set_file_cb(_engine, loose_file_cb, self);
@@ -1025,6 +1045,25 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     }
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(_engine)->encoding = entry->encoding;
+    /* 壳设置读回（cfg 优先于 System.sav）：编码手动记录 >
+       chs.pak 自动 CP936 > ini > 默认 CP932，与桌面三端一致；
+       缩放/速度/音量取 cfg，缺键保留 System.sav/默认值 */
+    if (_hasChs)
+        ogs2_engine_settings(_engine)->encoding = OGS2_ENCODING_CP936;
+    if (_encodingManual)
+        ogs2_engine_settings(_engine)->encoding =
+            (ogs2_text_encoding)_shellCfg.encoding;
+    if (_shellCfg.scale >= 0)
+        ogs2_engine_settings(_engine)->scale =
+            (ogs2_scale_mode)_shellCfg.scale;
+    if (_shellCfg.text_speed_level >= 0) {
+        ogs2_engine_settings(_engine)->text_speed_level =
+            _shellCfg.text_speed_level;
+        ogs2_engine_settings(_engine)->text_speed =
+            _shellCfg.text_speed_level * 20;
+    }
+    if (_shellCfg.volume >= 0)
+        ogs2_engine_settings(_engine)->volume = _shellCfg.volume;
     if (entry->entry_script[0])
         _started = ogs2_engine_start_script(_engine,
                                             entry->entry_script) == OGS2_OK;
@@ -1518,7 +1557,12 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                               withIntermediateDirectories:YES
                                                attributes:nil error:NULL];
     NSData *d = [NSData dataWithBytes:data length:size];
-    return [d writeToFile:[self systemSavPath] atomically:YES];
+    BOOL ok = [d writeToFile:[self systemSavPath] atomically:YES];
+    /* 原版设置画面改速度/音量走此回调，同步刷新 cfg，
+       防 cfg 旧值重启时盖掉原版设置的新值 */
+    if (ok && _started && !_gswin5Active)
+        [self saveShellCfg];
+    return ok;
 }
 
 - (NSString *)msrfPath
@@ -1574,6 +1618,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             [self diagLog:[NSString stringWithFormat:
                 @"System.sav 写入失败 path=%@", [self systemSavPath]]];
     }
+    [self saveShellCfg]; /* cfg 与 System.sav 同步（后台/退出时） */
 }
 
 - (void)viewWillDisappear:(BOOL)animated
@@ -2318,21 +2363,38 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         @"opengswin.cfg"];
     NSString *text = [NSString stringWithContentsOfFile:path
         encoding:NSUTF8StringEncoding error:NULL];
-    char buf[16];
-    _menuLang = OGS_MENU_LANG_ZH;
-    if (text && ogs_cfg_get([text UTF8String], "menu_language",
-                            buf, sizeof(buf)))
-        _menuLang = ogs_menu_lang_from_code(buf);
+    ogs_shell_cfg_init(&_shellCfg);
+    if (text)
+        ogs_shell_cfg_parse([text UTF8String], &_shellCfg);
+    _menuLang = _shellCfg.menu_language >= 0
+        ? _shellCfg.menu_language : OGS_MENU_LANG_ZH;
+    _encodingManual = _shellCfg.encoding >= 0;
+    if (_shellCfg.scale >= 0)
+        _gswin5Scale = _shellCfg.scale;
 }
+/* 六项落 Documents/opengswin.cfg。未启动游戏时只更新语言、
+   其余保留读入值，防启动列表里切语言把速度/音量/缩放
+   覆盖成引擎默认值；全屏 iOS 恒开，不写该键。 */
 - (void)saveShellCfg
 {
     NSString *path = [_docsDir stringByAppendingPathComponent:
         @"opengswin.cfg"];
-    NSString *text = [NSString stringWithFormat:
-        @"# OpenGsWin shell settings\nmenu_language=%s\n",
-        ogs_menu_lang_code(_menuLang)];
-    [text writeToFile:path atomically:YES
-             encoding:NSUTF8StringEncoding error:NULL];
+    char text[512];
+    int n;
+    if (_started && _engine) {
+        ogs2_settings *st = ogs2_engine_settings(_engine);
+        _shellCfg.encoding = _encodingManual ? (int)st->encoding : -1;
+        _shellCfg.text_speed_level = st->text_speed_level;
+        _shellCfg.scale = (int)st->scale;
+        _shellCfg.volume = st->volume;
+        _gswin5Scale = (int)st->scale;
+    }
+    _shellCfg.fullscreen = -1;
+    _shellCfg.menu_language = _menuLang;
+    n = ogs_shell_cfg_format(&_shellCfg, text, sizeof(text));
+    if (n > 0)
+        [[NSString stringWithUTF8String:text] writeToFile:path
+            atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 - (void)menuLanguage
 {
@@ -2655,8 +2717,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 {
     ogs2_settings *s = ogs2_engine_settings(_engine);
     s->encoding = (ogs2_text_encoding)((s->encoding + 1) % 3);
+    _encodingManual = YES;
     if (_gswin5Active && _backend5)
         ogs5_backend_set_encoding(_backend5->impl, (int)s->encoding);
+    [self saveShellCfg]; /* 编码只在 cfg，改完即落盘防杀进程丢失 */
     [self refreshMenuTitles];
 }
 - (void)menuSpeed
@@ -2665,6 +2729,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (_gswin5Active) { [self unavailable5:@"文字速度"]; return; }
     s = ogs2_engine_settings(_engine);
     s->text_speed_level = (s->text_speed_level + 1) % 4; /* level 单源 */
+    s->text_speed = s->text_speed_level * 20;
+    [self saveShellCfg];
+    [self saveSystem]; /* 镜像 System.sav 260，与安卓/桌面一致即时落盘 */
     [self refreshMenuTitles];
 }
 - (void)menuScale
@@ -2673,6 +2740,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     s->scale = s->scale == OGS2_SCALE_INTEGER ? OGS2_SCALE_FIT
                                               : OGS2_SCALE_INTEGER;
     _gswin5Scale = (int)s->scale;
+    [self saveShellCfg]; /* 缩放只在 cfg，改完即落盘 */
     /* presentFrame 查 _lastScale，缩放切换下一帧即时重贴 */
     [self refreshMenuTitles];
 }
@@ -2686,6 +2754,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         ogs5_backend_set_volume(_backend5->impl, s->volume);
     else
         ogs2_engine_apply_volume(_engine);
+    [self saveShellCfg];
+    [self saveSystem]; /* 镜像 System.sav 268，即时落盘 */
     [self refreshMenuTitles];
 }
 

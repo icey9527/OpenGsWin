@@ -16,6 +16,7 @@
 
 #include "ogs2_engine.h"
 #include "ogs_launcher.h"
+#include "ogs_shell_cfg.h"
 
 #define MAX_PAKS 64
 #define MAX_ROOTS 8
@@ -37,6 +38,10 @@ typedef struct {
     ogs2_image covers[OGS_LAUNCHER_MAX_GAMES];
     int launcher_active;
     char launcher_status[256];
+    char cfg_path[PATH_MAX]; /* extFiles/opengswin.cfg（Java 传入） */
+    ogs_shell_cfg shell_cfg; /* 六项壳设置（全屏恒开不存） */
+    int encoding_manual;     /* cfg 有 encoding=用户手动改过 */
+    int has_chs;             /* 本游戏有 chs.pak，编码自动 CP936 */
     char roots[MAX_ROOTS][PATH_MAX];
     int root_count;
     char flat_roots[MAX_ROOTS][PATH_MAX];
@@ -158,13 +163,20 @@ static int save_write_cb(void *user, int slot, const uint8_t *data, size_t size)
     save_path(slot, path, sizeof(path));
     return write_file(path, data, size);
 }
+static void shell_cfg_save(void);
 static int system_write_cb(void *user, const uint8_t *data, size_t size)
 {
     char path[PATH_MAX];
+    int ok;
     (void)user;
     ensure_save_dir();
     snprintf(path, sizeof(path), "%s/System.sav", sh.save_dir);
-    return write_file(path, data, size);
+    ok = write_file(path, data, size);
+    /* 原版设置画面改速度/音量走此回调，同步刷新 cfg，
+       防 cfg 旧值重启时盖掉原版设置的新值 */
+    if (ok)
+        shell_cfg_save();
+    return ok;
 }
 static int msrf_load_cb(void *user, const uint8_t **data, size_t *size)
 {
@@ -214,6 +226,66 @@ static void system_save(void)
     free(buf);
 }
 
+/* ---- 壳设置 opengswin.cfg（编码/速度/缩放/音量/菜单语言；
+   全屏安卓恒开不存）。速度/音量另镜像 System.sav 260/268，
+   读回 cfg 优先。菜单语言由 Java 层切换并写同一文件，
+   native 写前重读语言键防覆盖。 ---- */
+static void shell_cfg_load(void)
+{
+    size_t size = 0;
+    uint8_t *data;
+    ogs_shell_cfg_init(&sh.shell_cfg);
+    sh.encoding_manual = 0;
+    if (!sh.cfg_path[0])
+        return;
+    data = read_file(sh.cfg_path, &size);
+    if (data) {
+        char *text = (char *)malloc(size + 1);
+        if (text) {
+            memcpy(text, data, size);
+            text[size] = '\0';
+            ogs_shell_cfg_parse(text, &sh.shell_cfg);
+            free(text);
+        }
+        free(data);
+    }
+    sh.encoding_manual = sh.shell_cfg.encoding >= 0;
+}
+static void shell_cfg_save(void)
+{
+    ogs2_settings *st;
+    char text[512];
+    int n;
+    size_t size = 0;
+    uint8_t *data;
+    if (!sh.started || !sh.eng || !sh.cfg_path[0])
+        return; /* 未启动时是默认值，写盘会污染手动编码记录 */
+    data = read_file(sh.cfg_path, &size);
+    if (data) { /* Java 可能刚切了菜单语言，只同步这一键 */
+        char *old = (char *)malloc(size + 1);
+        if (old) {
+            ogs_shell_cfg cur;
+            memcpy(old, data, size);
+            old[size] = '\0';
+            ogs_shell_cfg_init(&cur);
+            ogs_shell_cfg_parse(old, &cur);
+            if (cur.menu_language >= 0)
+                sh.shell_cfg.menu_language = cur.menu_language;
+            free(old);
+        }
+        free(data);
+    }
+    st = ogs2_engine_settings(sh.eng);
+    sh.shell_cfg.encoding = sh.encoding_manual ? (int)st->encoding : -1;
+    sh.shell_cfg.text_speed_level = st->text_speed_level;
+    sh.shell_cfg.scale = (int)st->scale;
+    sh.shell_cfg.volume = st->volume;
+    sh.shell_cfg.fullscreen = -1;
+    n = ogs_shell_cfg_format(&sh.shell_cfg, text, sizeof(text));
+    if (n > 0)
+        write_file(sh.cfg_path, (const uint8_t *)text, (size_t)n);
+}
+
 /* ---- 资源加载 ---- */
 static void load_dir(const char *dir)
 {
@@ -238,8 +310,13 @@ static void load_dir(const char *dir)
         if (size < 0x1C || (memcmp(data, "GswSys PACK 2.0", 15) != 0 &&
             memcmp(data, "OGS2 PACK 1.0", 13) != 0) ||
             sh.pak_count >= MAX_PAKS) { free(data); continue; }
-        if (ogs2_engine_add_pak(sh.eng, kind_for_name(e->d_name),
-                                data, size) != OGS2_OK) { free(data); continue; }
+        {
+            ogs2_pak_kind kind = kind_for_name(e->d_name);
+            if (ogs2_engine_add_pak(sh.eng, kind, data, size) !=
+                OGS2_OK) { free(data); continue; }
+            if (kind == OGS2_PAK_CHS)
+                sh.has_chs = 1;
+        }
         sh.paks[sh.pak_count].data = data;
         sh.paks[sh.pak_count].size = size;
         sh.pak_count++;
@@ -324,6 +401,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     sh.eng = ogs2_engine_new();
     if (!sh.eng) return 0;
     ogs2_engine_set_touch_mode(sh.eng, 1); /* backlog 单指下滑/点空白退出等 */
+    sh.has_chs = 0;
     ogs2_engine_settings(sh.eng)->scale = OGS2_SCALE_FIT;
     if (entry->save_dir[0])
         snprintf(sh.save_dir, sizeof(sh.save_dir), "%s/%s",
@@ -339,6 +417,25 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     system_load();
     if (entry->has_encoding)
         ogs2_engine_settings(sh.eng)->encoding = entry->encoding;
+    /* 壳设置读回（cfg 优先于 System.sav）：编码手动记录 >
+       chs.pak 自动 CP936 > ini > 默认 CP932，与桌面/iOS 一致；
+       缩放/速度/音量取 cfg，缺键保留 System.sav/默认值 */
+    if (sh.has_chs)
+        ogs2_engine_settings(sh.eng)->encoding = OGS2_ENCODING_CP936;
+    if (sh.encoding_manual)
+        ogs2_engine_settings(sh.eng)->encoding =
+            (ogs2_text_encoding)sh.shell_cfg.encoding;
+    if (sh.shell_cfg.scale >= 0)
+        ogs2_engine_settings(sh.eng)->scale =
+            (ogs2_scale_mode)sh.shell_cfg.scale;
+    if (sh.shell_cfg.text_speed_level >= 0) {
+        ogs2_engine_settings(sh.eng)->text_speed_level =
+            sh.shell_cfg.text_speed_level;
+        ogs2_engine_settings(sh.eng)->text_speed =
+            sh.shell_cfg.text_speed_level * 20;
+    }
+    if (sh.shell_cfg.volume >= 0)
+        ogs2_engine_settings(sh.eng)->volume = sh.shell_cfg.volume;
     if (entry->entry_script[0])
         sh.started = ogs2_engine_start_script(sh.eng, entry->entry_script) == OGS2_OK;
     else
@@ -434,7 +531,8 @@ static void rescan_and_maybe_launch(void)
 JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz,
                                            jobjectArray roots,
                                            jobjectArray flats,
-                                           jstring save_base)
+                                           jstring save_base,
+                                           jstring cfg_path)
 {
     int i, n;
     const char *s;
@@ -468,6 +566,10 @@ JNIEXPORT void JNICALL JNI_FN(nativeInit)(JNIEnv *env, jobject thiz,
     snprintf(sh.base_save_dir, sizeof(sh.base_save_dir), "%s", s);
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", s);
     (*env)->ReleaseStringUTFChars(env, save_base, s);
+    s = (*env)->GetStringUTFChars(env, cfg_path, NULL);
+    snprintf(sh.cfg_path, sizeof(sh.cfg_path), "%s", s ? s : "");
+    if (s) (*env)->ReleaseStringUTFChars(env, cfg_path, s);
+    shell_cfg_load();
     mkdirs(sh.base_save_dir);
     if (!sh.eng) {
         sh.eng = ogs2_engine_new();
@@ -595,7 +697,7 @@ JNIEXPORT void JNICALL JNI_FN(nativePause)(JNIEnv *env, jobject thiz)
 {
     (void)env; (void)thiz;
     pthread_mutex_lock(&sh.lock);
-    if (sh.eng && sh.started) system_save();
+    if (sh.eng && sh.started) { system_save(); shell_cfg_save(); }
     pthread_mutex_unlock(&sh.lock);
 }
 JNIEXPORT jint JNICALL JNI_FN(nativeState)(JNIEnv *env, jobject thiz)
@@ -652,8 +754,14 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
     {
         ogs2_settings *st = ogs2_engine_settings(sh.eng);
         switch (act) {
-        case 0: st->encoding = (ogs2_text_encoding)((st->encoding + 1) % 3); break;
-        case 1: st->text_speed_level = (st->text_speed_level + 1) % 4; break;
+        case 0:
+            st->encoding = (ogs2_text_encoding)((st->encoding + 1) % 3);
+            sh.encoding_manual = 1;
+            break;
+        case 1:
+            st->text_speed_level = (st->text_speed_level + 1) % 4;
+            st->text_speed = st->text_speed_level * 20;
+            break;
         case 2: st->scale = st->scale == OGS2_SCALE_FIT
                                  ? OGS2_SCALE_INTEGER : OGS2_SCALE_FIT; break;
         case 3:
@@ -671,9 +779,10 @@ JNIEXPORT void JNICALL JNI_FN(nativeMenu)(JNIEnv *env, jobject thiz, jint act)
         case 11: ogs2_engine_command(sh.eng, 4); break;
         default: break;
         }
-        /* 速度/音量进 System.sav（cfg260/268）：改完立即落盘，
-           同 iOS 周期+后台保存；旧实现只在暂停/回列表时存，
-           被杀进程后速度档回默认，与 iOS 选的档不一致。 */
+        /* 六项进 opengswin.cfg，速度/音量另镜像 System.sav
+           （config 260/268）：改完立即落盘，杀进程重启不丢。
+           旧实现编码/缩放不存、重启回默认。 */
+        if (act >= 0 && act <= 3) shell_cfg_save();
         if (act == 1 || act == 3) system_save();
     }
     pthread_mutex_unlock(&sh.lock);
