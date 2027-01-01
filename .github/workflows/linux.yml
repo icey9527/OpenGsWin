@@ -77,6 +77,25 @@ jobs:
         with:
           name: OpenGsWin-portmaster
           path: build/opengswin.zip
+      # 桌面 x86_64：复用冒烟步的宿主二进制（动态链接系统 libSDL2），
+      # 打成 tar.gz（opengswin + game/ 空目录 + README），可选下载。
+      - name: Package desktop x86_64 tarball
+        run: |
+          set -eu
+          test -x build/opengswin
+          file build/opengswin
+          mkdir -p build/desktop/opengswin-x86_64/game
+          cp build/opengswin build/desktop/opengswin-x86_64/
+          cp platform/linux/README.md build/desktop/opengswin-x86_64/
+          cp platform/portmaster/cover.png build/desktop/opengswin-x86_64/
+          tar -czf build/opengswin-linux-x86_64.tar.gz \
+            -C build/desktop opengswin-x86_64
+          tar -tzf build/opengswin-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin-linux-x86_64
+          path: build/opengswin-linux-x86_64.tar.gz
+          if-no-files-found: error
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4

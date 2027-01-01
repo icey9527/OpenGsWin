@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gameList>
+    <game>
+        <path>./OpenGsWin.sh</path>
+        <name>OpenGsWin</name>
+        <desc>Open-source GsWin visual novel engine reimplementation (GsWin2/GsWin5). Bring your own game pak files and put them in opengswin/game/, one subfolder per game or flat. No game data is included.</desc>
+        <image>./opengswin/cover.png</image>
+        <thumbnail>./opengswin/screenshot.png</thumbnail>
+        <genre>Visual Novel</genre>
+        <players>1</players>
+    </game>
+</gameList>
