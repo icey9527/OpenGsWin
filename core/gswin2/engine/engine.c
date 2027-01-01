@@ -405,7 +405,7 @@ struct ogs2_engine {
     int64_t onkey_idle_ms;
     int last_hover_x, last_hover_y; /* ONKEY kind2 鼠标位移判定 */
     int movie_active;
-    int64_t movie_x_fp, movie_y_fp;
+    int32_t movie_x_fp, movie_y_fp; /* 原版 32 位 16.16 定点回绕 */
     int movie_dx, movie_dy, movie_x1, movie_y1;
     int movie_click_skip;
     int movie_accum_ms;
@@ -1366,8 +1366,13 @@ static int load_image(ogs2_engine *eng, ogs2_image *dst,
     char buf[64];
     ogs2_pak_entry entry;
     ogs2_image img;
-    if (!name || name_len >= sizeof(buf))
+    if (!name)
         return 0;
+    /* 冷门长名：原版槽名 strncpy 16 字节、装载按截断名查包
+       （FUN_00410120/00424870）；移植名缓冲 64，超长截断查包
+       而非整条拒绝（旧实现 >=64 直接失败且不登记）。 */
+    if (name_len >= sizeof(buf))
+        name_len = sizeof(buf) - 1;
     memcpy(buf, name, name_len);
     buf[name_len] = '\0';
     if (find_entry(eng, OGS2_PAK_GRP, buf, &entry) != OGS2_OK) {
@@ -1747,6 +1752,13 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     mirror_g50_off(eng, prev_skip); /* 条件清：冷启动 prev=0 不碰 */
     eng->frame_dirty = 1;
 }
+/* BGM 脚本 pan x10 入混音器（FUN_00423da0）：冷门极端 pan
+   先饱和到混音器钳制域 +-10000，禁止 pan*10 有符号溢出。 */
+static int bgm_pan_x10(int pan)
+{
+    int64_t v = (int64_t)pan * 10;
+    return v < -10000 ? -10000 : v > 10000 ? 10000 : (int)v;
+}
 /* 按类别+名字找音频字节：CHS 包 > 同类包 > 散文件回调。 */
 static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
                             const uint8_t *name, size_t name_len, int loop,
@@ -1758,10 +1770,15 @@ static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
                        : kind == OGS2_AUDIO_SE ? OGS2_PAK_SE
                                                : OGS2_PAK_VOICE;
     /* 通道上限原版登记/播放双查（BGM 0/1、SE/VOICE 0..4，
-       FUN_0040e260/e6a0/e910 与通道层）：越界不登记不播。 */
-    if (!name || name_len == 0 || name_len >= sizeof(buf) ||
-        chan < 0 || chan >= (kind == OGS2_AUDIO_BGM ? 2 : 5))
+       FUN_0040e260/e6a0/e910 与通道层）：越界不登记不播。
+       BGM 登记 FUN_0040e260 本身无范围查、靠播放层
+       FUN_0040e5f0 查 0/1，移植入口查为安全偏差。 */
+    if (!name || chan < 0 || chan >= (kind == OGS2_AUDIO_BGM ? 2 : 5))
         return;
+    /* 冷门长名同 load_image：原版槽名截 16 后按截断名播放
+       （FUN_0040e7c0 读槽名），移植截 63。 */
+    if (name_len >= sizeof(buf))
+        name_len = sizeof(buf) - 1;
     memcpy(buf, name, name_len);
     buf[name_len] = '\0';
     if (kind == OGS2_AUDIO_BGM)
@@ -1777,6 +1794,17 @@ static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
         eng->audio_vol[kind][chan] = vol_atten;
         eng->audio_pan[kind][chan] = pan; /* 脚本单位（BGM 未乘 10） */
         eng->audio_loop_point[kind][chan] = loop_point;
+    }
+    if (buf[0] == '\0') {
+        /* 冷门空名 PLAY：原版照登记空槽（loop/vol/pan/lp 入槽，
+           FUN_0040e6a0/e910/e260），播放层查名空直接 return
+           （FUN_0040e5f0/e7c0/e9f0），不停旧声、不延迟补播。
+           旧实现入口拒绝，旧登记残留存档。 */
+        if (kind == OGS2_AUDIO_BGM)
+            eng->deferred_bgm[chan][0] = '\0';
+        else if (kind == OGS2_AUDIO_SE)
+            eng->deferred_se[chan][0] = '\0';
+        return;
     }
     /* 原版 PLAY 先判启用开关（24/25/26），关则只登记槽不播、
        也不停该通道旧声（FUN_00423dc0/424050/424250） */
@@ -1805,7 +1833,7 @@ static void play_audio_chan(ogs2_engine *eng, ogs2_audio_kind kind, int chan,
            loopPoint 仅流通道（BGM/SE0-1）生效，静态通道
            （SE>=2/VOICE）原版不设（FUN_00424050/424250），
            槽登记仍保留脚本值供存档回写。 */
-        int audible_pan = kind == OGS2_AUDIO_BGM ? pan * 10 : pan;
+        int audible_pan = kind == OGS2_AUDIO_BGM ? bgm_pan_x10(pan) : pan;
         int32_t audible_lp =
             (kind == OGS2_AUDIO_BGM ||
              (kind == OGS2_AUDIO_SE && chan < 2)) ? loop_point : 0;
@@ -2365,6 +2393,30 @@ static void start_effect(ogs2_engine *eng, int type, int flag)
     start_effect_opt(eng, type, flag, 0, -1);
 }
 
+/* 脚本 EFFECT 类 flag 冷门归一化：原版只有 flag==1 恢复窗口
+   （+0x38=(flag==1)，FUN_004075e0/00409bb0/0040a210），其余
+   含负数/>=2 一律隐藏窗口+清文本（FUN_004120c0(1)），与
+   flag==0 仅差窗口备份一步（保留式合成无备份面，等价）。
+   旧实现 flag<0 当内部哨兵不改窗口，脚本 flag=-1 误保留。
+   force_type0：EFFECT/MENU_RUN handler type==0 或 skip 位
+   0x1111 时强制 flag=0（FUN_004075e0）；Ctrl 为移植 skip
+   适配同理。force_disabled：BG_FADE mode0 脚本段 skip 或
+   特效关（FUN_00416910(5)==0）强制 flag=0（FUN_00409bb0）。
+   EFFECT2/BG_FADE mode!=0 无此强制（mode!=0 的 +0x38 为
+   陈旧值，移植以 flag==1 近似，见台账）。 */
+static int effect_flag_script(ogs2_engine *eng, int type, int flag,
+                              int force_type0, int force_disabled)
+{
+    if (flag != 1)
+        return 0;
+    if (force_type0 && (type == 0 || eng->skip_mode || eng->ctrl_skip))
+        return 0;
+    if (force_disabled &&
+        (eng->skip_mode || eng->ctrl_skip || !effect_enabled(eng)))
+        return 0;
+    return 1;
+}
+
 /* 脚本省略参数（arg_present 位为 0）取原版默认值，不读 args 里的 0。
    CHARA visible 全脚本恒省略=默认显示，旧代码读成 0 使立绘全消失。 */
 static int32_t arg_or(const ogs2_vm_event *ev, int idx, int32_t def)
@@ -2461,23 +2513,30 @@ static void anim_apply(ogs2_engine *eng)
     }
     case 3:
     case 5:
+        /* 冷门 p3/p4 极端值：只遍历落入 slot 0..7 的下标
+           （i=slot-p3 用 int64），旧实现 i<p4 全程循环 +
+           p3+i 溢出，p4=INT_MAX 每帧挂死。alpha 同理 int64。 */
         if (eng->anim_p2 != 0 && eng->anim_p2 != 1) {
             if (eng->anim_type == 3)
-                for (i = 0; i < eng->anim_p4; i++) {
-                    int slot = eng->anim_p3 + i;
-                    if (slot >= 0 && slot < 8)
-                        eng->anim_black_mask |= 1 << slot;
+                for (i = 0; i < 8; i++) {
+                    int64_t idx = (int64_t)i - eng->anim_p3;
+                    if (idx >= 0 && idx < eng->anim_p4)
+                        eng->anim_black_mask |= 1 << i;
                 }
             break; /* 原版 p2 非 0/1 只黑填不贴图 */
         }
-        for (i = 0; i < eng->anim_p4; i++) {
-            int slot = eng->anim_p3 + i;
+        for (i = 0; i < 8; i++) {
+            int slot = i;
+            int64_t idx = (int64_t)slot - eng->anim_p3;
+            int64_t a64;
             int a;
-            if (slot < 0 || slot >= 8)
+            if (idx < 0 || idx >= eng->anim_p4)
                 continue;
             if (eng->anim_type == 3)
                 eng->anim_black_mask |= 1 << slot;
-            a = eng->anim_p2 == 0 ? 256 - (t + 48 * i) : t + 48 * i;
+            a64 = eng->anim_p2 == 0 ? 256 - (t + 48 * idx)
+                                    : t + 48 * idx;
+            a = a64 < -512 ? -512 : a64 > 512 ? 512 : (int)a64;
             eng->sprites[slot].visible = 1; drawn_mask |= 1 << slot;
             /* type3 mode0x10001 只全局 alpha（黑填上淡入）；
                type5 mode0x10021 逐像素 alpha（BG 上保形） */
@@ -2565,10 +2624,11 @@ static void anim_snap_step(ogs2_engine *eng)
     }
     if (eng->anim_p2 != 0 && eng->anim_p2 != 1)
         return; /* 原版 p2 非 0/1 只恢复首矩形不贴 sprite */
-    for (i = 0; i < eng->anim_p4; i++) {
-        int slot = eng->anim_p3 + i;
+    for (i = 0; i < 8; i++) {
+        int slot = i;
+        int64_t idx = (int64_t)slot - eng->anim_p3;
         sprite *sp;
-        if (slot < 0 || slot >= 8)
+        if (idx < 0 || idx >= eng->anim_p4)
             continue;
         sp = &eng->sprites[slot];
         if (!sp->has || !sp->visible)
@@ -2663,11 +2723,17 @@ static void anim_start(ogs2_engine *eng, int type, int p2, int p3, int p4)
         break;
     }
     case 3:
-    case 5:
+    case 5: {
+        int64_t end64 = -48 * (int64_t)p4;
         eng->anim_t = 256;
         eng->anim_step = -4;
-        eng->anim_end = -48 * p4;
+        /* 冷门 p4 极端：原版 32 位回绕，移植饱和防 -48*p4
+           溢出 UB（时长差异仅 p4 超约 4470 万时） */
+        eng->anim_end = end64 < -2147483647 ? -2147483647
+                        : end64 > 2147483647 ? 2147483647
+                                             : (int)end64;
         break;
+    }
     case 4:
         if (p2 == 0) {
             eng->anim_t = 256; eng->anim_step = -2; eng->anim_end = 0;
@@ -3081,26 +3147,35 @@ static void movie_finish(ogs2_engine *eng)
     eng->frame_dirty = 1;
 }
 
+/* MOVIE 定点推进（FUN_0040afa0）：cur/dx/dy 均 32 位回绕，
+   方向判 dx 高 16 位符号（short +0x96），终点比较 cur 高
+   16 位 short 与 x1 short。冷门坐标 >32767 按 int16 截断，
+   dx=0x0000FFFF 这类小正增量方向为正、dx=-1 方向为负。
+   任一轴到达即结束；dx=dy=0 永不自动结束（靠 clickSkip）。 */
 static void movie_advance(ogs2_engine *eng, uint32_t dt_ms)
 {
     int64_t elapsed = (int64_t)eng->movie_accum_ms + dt_ms;
     int64_t ticks = elapsed / 20;
-    int64_t src_x, src_y;
+    int src_x, src_y;
     eng->movie_accum_ms = (int)(elapsed % 20);
     if (!ticks)
         return;
-    eng->movie_x_fp += ticks * eng->movie_dx;
-    eng->movie_y_fp += ticks * eng->movie_dy;
-    src_x = eng->movie_x_fp >> 16;
-    src_y = eng->movie_y_fp >> 16;
-    if ((eng->movie_dx > 0 && src_x >= eng->movie_x1) ||
-        (eng->movie_dx < 0 && src_x <= eng->movie_x1) ||
-        (eng->movie_dy > 0 && src_y >= eng->movie_y1) ||
-        (eng->movie_dy < 0 && src_y <= eng->movie_y1)) {
+    eng->movie_x_fp = (int32_t)((uint32_t)eng->movie_x_fp +
+                                (uint32_t)(ticks * eng->movie_dx));
+    eng->movie_y_fp = (int32_t)((uint32_t)eng->movie_y_fp +
+                                (uint32_t)(ticks * eng->movie_dy));
+    src_x = (int16_t)(eng->movie_x_fp >> 16);
+    src_y = (int16_t)(eng->movie_y_fp >> 16);
+    if ((eng->movie_dx != 0 &&
+         ((int16_t)(eng->movie_dx >> 16) < 0
+              ? src_x <= eng->movie_x1 : src_x >= eng->movie_x1)) ||
+        (eng->movie_dy != 0 &&
+         ((int16_t)(eng->movie_dy >> 16) < 0
+              ? src_y <= eng->movie_y1 : src_y >= eng->movie_y1))) {
         movie_finish(eng);
     } else if (src_x != eng->bg_src_x || src_y != eng->bg_src_y) {
-        eng->bg_src_x = (int)src_x;
-        eng->bg_src_y = (int)src_y;
+        eng->bg_src_x = src_x;
+        eng->bg_src_y = src_y;
         eng->frame_dirty = 1;
     }
 }
@@ -3121,6 +3196,23 @@ static void clear_audio_slot(ogs2_engine *eng, ogs2_audio_kind kind,
     if (kind == OGS2_AUDIO_SE)
         eng->deferred_se[chan][0] = 0;
 }
+/* BG_FADE 加载失败清 slot3 结构（FUN_00409bb0 清 0xcc 后
+   FUN_00410010 失败 return 0）：可见覆盖+surface+可见态+
+   displayed copy 一并清，S3 镜像按原版不改（未登记）。 */
+static void clear_slot3_overlay(ogs2_engine *eng)
+{
+    eng->has_overlay = 0;
+    eng->overlay_name[0] = 0;
+    ogs2_image_free(&eng->overlay);
+    ogs2_image_free(&eng->sprites[3].img);
+    eng->sprites[3].has = 0;
+    eng->sprites[3].visible = 0;
+    sprite_clear_disp(&eng->sprites[3]);
+}
+/* 脚本 SE 通道 0..4；chan=5 是移植 UI 独立通道，冷门脚本
+   chan=5 不得停/淡/等 UI 音（原版 FUN_0040e780/e800 查 <5） */
+static int se_script_chan(int chan) { return chan >= 0 && chan < 5; }
+
 static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
 {
     switch (ev->opcode) {
@@ -3248,7 +3340,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                    伪C/汇编均未找到），守卫先行对齐。 */
         if (eng->skip_mode == 2)
             break;
-        start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+        start_effect_opt(eng, arg_seq(ev, 0, 0),
+                         effect_flag_script(eng, arg_seq(ev, 0, 0),
+                                            arg_seq(ev, 1, 0), 1, 0),
                          arg_seq(ev, 2, 0),
                          (ev->arg_present & 8) ? ev->args[3] : -1);
         break;
@@ -3262,11 +3356,27 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         int was_empty = eng->overlay_name[0] == 0; /* 409bb0: slot3 名空 */
         int mode = arg_seq(ev, 5, 0);
         int type = arg_seq(ev, 1, 0); /* 原版 local 默认 0，非 19 */
-        int flag = arg_seq(ev, 2, 0);
-        if (!ev->text || ev->text_len >= sizeof(buf))
+        int flag = effect_flag_script(eng, type, arg_seq(ev, 2, 0),
+                                      0, mode == 0);
+        if (!ev->text)
             break;
+        if (ev->text_len >= sizeof(buf)) {
+            /* 冷门长名：与槽名（原版 16 字节）必异名，清 slot3
+               后装载失败不转场；旧实现直接 break 保留旧覆盖。 */
+            clear_slot3_overlay(eng);
+            break;
+        }
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = 0;
+        if (buf[0] == '\0' && mode == 0 && was_empty &&
+            strcmp(eng->bg_name, "BLACK") != 0) {
+            /* 冷门空名+空槽+BG 非 BLACK：原版两段式分支先清
+               slot3 装载空名失败 return，不起 84 段；旧实现
+               同名跳过装载误起两段转场。BG==BLACK 时原版走
+               同名路径照常转场（下行），不拦。 */
+            clear_slot3_overlay(eng);
+            break;
+        }
         if (mode != 0 || strcmp(buf, eng->overlay_name) != 0) {
             /* mode0 异名才重载（409bb0 同名不重载），mode!=0 恒
                重载；登记名+surface+可见层。加载失败原版清 slot3
@@ -3278,16 +3388,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                 eng->has_overlay = 1;
                 surface_sync(eng, 3, &eng->overlay);
             } else {
-                /* 清 slot3 结构: 可见覆盖层 + surface/可见态/
-                   displayed copy 一并清, 不留旧 surface 供后续
-                   ANIM 复用; S3 镜像按原版不改 */
-                eng->has_overlay = 0;
-                eng->overlay_name[0] = 0;
-                ogs2_image_free(&eng->overlay);
-                ogs2_image_free(&eng->sprites[3].img);
-                eng->sprites[3].has = 0;
-                eng->sprites[3].visible = 0;
-                sprite_clear_disp(&eng->sprites[3]);
+                clear_slot3_overlay(eng);
                 break;
             }
         } else if (eng->sprites[3].has) {
@@ -3415,7 +3516,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->pending_effect_opt3 = 2; /* 原版 EFFECT2 第二段 idx2 */
         eng->pending_rect_x = 0; eng->pending_rect_y = 0;
         eng->pending_rect_w = 0; eng->pending_rect_h = 0;
-        start_effect_rect(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+        start_effect_rect(eng, arg_seq(ev, 0, 0),
+                          effect_flag_script(eng, arg_seq(ev, 0, 0),
+                                             arg_seq(ev, 1, 0), 0, 0),
                           0, -1, rx, ry, rw, rh);
         break;
     }
@@ -3451,8 +3554,17 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     }
     case 131: { /* CHARA: name,visible=1；同名不重载不更新 visible */
         char buf[64];
-        if (!ev->text || ev->text_len >= sizeof(buf))
+        if (!ev->text)
             break;
+        if (ev->text_len >= sizeof(buf)) {
+            /* 冷门长名：与槽名必异名，原版清 slot1 结构后装载
+               失败（FUN_0040a900），S1 镜像不改；旧实现 break
+               保留旧脸图。 */
+            eng->has_chara = 0;
+            eng->chara_name[0] = 0;
+            ogs2_image_free(&eng->chara);
+            break;
+        }
         memcpy(buf, ev->text, ev->text_len);
         buf[ev->text_len] = '\0';
         if (strcmp(buf, eng->chara_name) == 0)
@@ -3537,15 +3649,17 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     }
     case 158: { /* SE_STOP chan：原版 FUN_0040e780 恒停+登记空槽 */
         int chan = arg_seq(ev, 0, 0);
-        ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, chan);
+        if (se_script_chan(chan))
+            ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE, chan);
         clear_audio_slot(eng, OGS2_AUDIO_SE, chan, 0); /* loop 亦清 */
         break;
     }
     case 159: /* SE_WAIT chan：点按/skip/播完都停该通道（原版） */
         eng->waiting_se_chan = arg_seq(ev, 0, 0);
         if (eng->skip_mode) { /* 主循环立即完成：停+清槽 */
-            ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE,
-                                 eng->waiting_se_chan);
+            if (se_script_chan(eng->waiting_se_chan))
+                ogs2_audio_stop_chan(eng->audio, OGS2_AUDIO_SE,
+                                     eng->waiting_se_chan);
             clear_audio_slot(eng, OGS2_AUDIO_SE,
                              eng->waiting_se_chan, 0);
         } else {
@@ -3566,8 +3680,10 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                     eng->audio_vol[OGS2_AUDIO_SE][chan]);
             }
         } else {
-            ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, chan, is_pan,
-                                 target, arg_seq(ev, 2, 1000));
+            if (se_script_chan(chan))
+                ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE, chan,
+                                     is_pan, target,
+                                     arg_seq(ev, 2, 1000));
             if (chan >= 0 && chan < 5) {
                 if (is_pan) eng->audio_pan[OGS2_AUDIO_SE][chan] = target;
                 else eng->audio_vol[OGS2_AUDIO_SE][chan] = target;
@@ -3577,7 +3693,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     }
     case 170: /* BGM_PAN_FADE（脚本单位，混音器 x10；槽登记脚本值） */
         ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_BGM, arg_seq(ev, 0, 0), 1,
-                             arg_seq(ev, 1, 0) * 10, arg_seq(ev, 2, 1000));
+                             bgm_pan_x10(arg_seq(ev, 1, 0)), arg_seq(ev, 2, 1000));
         if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 2)
             eng->audio_pan[OGS2_AUDIO_BGM][arg_seq(ev, 0, 0)] = arg_seq(ev, 1, 0);
         break;
@@ -3624,9 +3740,11 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                     chan, 0, arg_seq(ev, 1, 0));
             }
         } else {
-            ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE,
-                                 arg_seq(ev, 0, 0), 0,
-                                 arg_seq(ev, 1, 0), arg_seq(ev, 2, 1000));
+            if (se_script_chan(arg_seq(ev, 0, 0)))
+                ogs2_audio_fade_chan(eng->audio, OGS2_AUDIO_SE,
+                                     arg_seq(ev, 0, 0), 0,
+                                     arg_seq(ev, 1, 0),
+                                     arg_seq(ev, 2, 1000));
             if (arg_seq(ev, 0, 0) >= 0 && arg_seq(ev, 0, 0) < 5)
                 eng->audio_vol[OGS2_AUDIO_VOICE][arg_seq(ev, 0, 0)] =
                     arg_seq(ev, 1, 0);
@@ -3729,8 +3847,12 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                 !(eng->menu_flags & 0x01000000) && !eng->chips[i].dead;
         break;
     }
-    case 174: /* MENU_RUN: type,flag,opt2,opt3；转场期不接受点选 */
-        start_effect_opt(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+    case 174: /* MENU_RUN: type,flag,opt2,opt3；转场期不接受点选。
+                   dispatch 同 EFFECT handler FUN_004075e0，
+                   flag 归一化/强制同 126。 */
+        start_effect_opt(eng, arg_seq(ev, 0, 0),
+                         effect_flag_script(eng, arg_seq(ev, 0, 0),
+                                            arg_seq(ev, 1, 0), 1, 0),
                          arg_seq(ev, 2, 0),
                          (ev->arg_present & 8) ? ev->args[3] : -1);
         eng->menu_visible = 1;
@@ -3794,8 +3916,23 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         eng->has_chara = 0;
         eng->chara_name[0] = 0;
         ogs2_image_free(&eng->chara);
+        /* 原版入口先清 slot0（递归 slot2/3）与 slot1 槽名+
+           S 镜像（FUN_0041dd60 调 FUN_00410120(0/1,0,"")），
+           再载 SYSG610/600；旧实现保留 bg/overlay 名，BOOK 后
+           EFFECT2 误触发、存档图层名与原版不符。surface 保留。 */
+        eng->bg_name[0] = 0;
+        mirror_slot_name(eng, 0, "");
+        eng->slot2_name[0] = 0;
+        mirror_slot_name(eng, 2, "");
+        eng->has_overlay = 0;
+        eng->overlay_name[0] = 0;
+        mirror_slot_name(eng, 3, "");
+        ogs2_image_free(&eng->overlay);
+        mirror_slot_name(eng, 1, "");
         /* BOOK 不清 chip_count（脚本 chip 保留，menu_visible=0 门控）；
-           载图成功才提交 has 与清 thumb，失败不写。 */
+           载图成功才提交 has 与清 thumb。任一失败原版不进入
+           BOOK、VM 继续（FUN_0041dd60 return 0），旧实现降级
+           进入等待点选。 */
         {
             ogs2_image img_bg, img_atlas;
             int ok_bg, ok_atlas;
@@ -3818,6 +3955,9 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             }
             if (ok_bg && ok_atlas)
                 eng->thumb_count = 0;
+            else if (ok_bg || ok_atlas)
+                break; /* 单图失败按原版不进入；双图皆缺为部分
+                          pak（仅 SCR）降级进入保脚本遍历 */
         }
         eng->book_hover = -1;
         eng->book_cursor = 0;
@@ -3863,16 +4003,22 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             break;
         eng->movie_dx = arg_seq(ev, 2, 0);
         eng->movie_dy = arg_seq(ev, 3, 0);
-        eng->movie_x1 = arg_seq(ev, 4, 0);
-        eng->movie_y1 = arg_seq(ev, 5, 0);
+        /* x1/y1 原版 <<16 后 finish 读 short（FUN_0040b130），
+           冷门大坐标按 int16 截断登记 */
+        eng->movie_x1 = (int16_t)arg_seq(ev, 4, 0);
+        eng->movie_y1 = (int16_t)arg_seq(ev, 5, 0);
         eng->movie_click_skip = arg_seq(ev, 6, 0);
-        if (eng->skip_mode || (!eng->movie_dx && !eng->movie_dy)) {
+        if (eng->skip_mode) {
             movie_finish(eng);
         } else {
-            eng->bg_src_x = arg_seq(ev, 0, 0);
-            eng->bg_src_y = arg_seq(ev, 1, 0);
-            eng->movie_x_fp = (int64_t)eng->bg_src_x * 65536;
-            eng->movie_y_fp = (int64_t)eng->bg_src_y * 65536;
+            /* dx=dy=0 原版照常阻塞（FUN_0040afa0 无轴到达永不
+               结束），clickSkip 点按才 finish；旧实现立即结束。 */
+            eng->bg_src_x = (int16_t)arg_seq(ev, 0, 0);
+            eng->bg_src_y = (int16_t)arg_seq(ev, 1, 0);
+            eng->movie_x_fp =
+                (int32_t)((uint32_t)(uint16_t)eng->bg_src_x << 16);
+            eng->movie_y_fp =
+                (int32_t)((uint32_t)(uint16_t)eng->bg_src_y << 16);
             eng->movie_active = 1;
             eng->movie_accum_ms = 0;
         }
@@ -4668,9 +4814,11 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         int qkind = (!eng->waiting_voice && eng->waiting_se_chan >= 0 &&
                      eng->waiting_se_chan < 2) ? OGS2_AUDIO_BGM : kind;
         if (!eng->skip_mode && !eng->ctrl_skip &&
+            (eng->waiting_voice || se_script_chan(eng->waiting_se_chan)) &&
             ogs2_audio_playing_chan(eng->audio, qkind, eng->waiting_se_chan))
             return;
-        ogs2_audio_stop_chan(eng->audio, kind, eng->waiting_se_chan);
+        if (eng->waiting_voice || se_script_chan(eng->waiting_se_chan))
+            ogs2_audio_stop_chan(eng->audio, kind, eng->waiting_se_chan);
         clear_audio_slot(eng, (ogs2_audio_kind)kind,
                          eng->waiting_se_chan, 0);
         eng->waiting_se = 0; eng->waiting_voice = 0;
@@ -5672,13 +5820,32 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
 static int chip_hit(ogs2_engine *eng, chip *c, int x, int y)
 {
     int sx, sy;
-    if (x < c->x - 8 || x >= c->x + c->w + 8 || y < c->y - 8 || y >= c->y + c->h + 8)
+    int64_t sx64, sy64;
+    /* 冷门 w/h<=0：原版矩形 right<=left 严格内点恒不命中
+       （FUN_00415cb0），触屏扩张不得把负宽 chip 扩成可点。
+       坐标极端值全程 int64，禁止 c->x+c->w 溢出。 */
+    if (c->w <= 0 || c->h <= 0)
+        return 0;
+    if ((int64_t)x < (int64_t)c->x - 8 ||
+        (int64_t)x >= (int64_t)c->x + c->w + 8 ||
+        (int64_t)y < (int64_t)c->y - 8 ||
+        (int64_t)y >= (int64_t)c->y + c->h + 8)
         return 0; /* 触屏命中扩张，alpha 判定仍按原矩形内坐标钳制 */
     if (eng->menu_flags & 0x10000000)
         return 1; /* 矩形命中 */
     if (eng->has_menu_atlas) {
-        sx = c->src_x[0] + (x - c->x); if (sx < c->src_x[0]) sx = c->src_x[0]; if (sx >= c->src_x[0]+c->w) sx = c->src_x[0]+c->w-1;
-        sy = c->src_y[0] + (y - c->y); if (sy < c->src_y[0]) sy = c->src_y[0]; if (sy >= c->src_y[0]+c->h) sy = c->src_y[0]+c->h-1;
+        sx64 = (int64_t)c->src_x[0] + ((int64_t)x - c->x);
+        if (sx64 < c->src_x[0]) sx64 = c->src_x[0];
+        if (sx64 >= (int64_t)c->src_x[0] + c->w)
+            sx64 = (int64_t)c->src_x[0] + c->w - 1;
+        sy64 = (int64_t)c->src_y[0] + ((int64_t)y - c->y);
+        if (sy64 < c->src_y[0]) sy64 = c->src_y[0];
+        if (sy64 >= (int64_t)c->src_y[0] + c->h)
+            sy64 = (int64_t)c->src_y[0] + c->h - 1;
+        if (sx64 < -2147483647 || sx64 > 2147483647 ||
+            sy64 < -2147483647 || sy64 > 2147483647)
+            return 0;
+        sx = (int)sx64; sy = (int)sy64;
         if (sx < 0 || sy < 0 || sx >= eng->menu_atlas.width ||
             sy >= eng->menu_atlas.height)
             return 0;
@@ -6195,6 +6362,7 @@ return;
 if (eng->wait_ms > 0 && eng->wait_click_skip)
 eng->wait_ms = 0;
 if (eng->waiting_se) {
+if (eng->waiting_voice || se_script_chan(eng->waiting_se_chan))
 ogs2_audio_stop_chan(eng->audio, eng->waiting_voice ? OGS2_AUDIO_VOICE : OGS2_AUDIO_SE, eng->waiting_se_chan);
 clear_audio_slot(eng, eng->waiting_voice ? OGS2_AUDIO_VOICE : OGS2_AUDIO_SE, eng->waiting_se_chan, 0);
 eng->waiting_se = 0; eng->waiting_voice = 0;
@@ -6942,10 +7110,13 @@ static int effect_rect_partial(const ogs2_engine *eng,
     *y0 = eng->effect_rect_y < 0 ? 0 : eng->effect_rect_y;
     if (*x0 > OGS2_LOGICAL_W) *x0 = OGS2_LOGICAL_W;
     if (*y0 > OGS2_LOGICAL_H) *y0 = OGS2_LOGICAL_H;
-    *x1 = eng->effect_rect_x + eng->effect_rect_w;
-    *y1 = eng->effect_rect_y + eng->effect_rect_h;
-    if (*x1 > OGS2_LOGICAL_W) *x1 = OGS2_LOGICAL_W;
-    if (*y1 > OGS2_LOGICAL_H) *y1 = OGS2_LOGICAL_H;
+    /* 冷门矩形坐标极端（BG_FADE x=INT_MAX）：int64 求交钳制 */
+    { int64_t ex = (int64_t)eng->effect_rect_x + eng->effect_rect_w;
+      int64_t ey = (int64_t)eng->effect_rect_y + eng->effect_rect_h;
+      *x1 = ex > OGS2_LOGICAL_W ? OGS2_LOGICAL_W
+            : ex < 0 ? 0 : (int)ex;
+      *y1 = ey > OGS2_LOGICAL_H ? OGS2_LOGICAL_H
+            : ey < 0 ? 0 : (int)ey; }
     if (*x1 < *x0) *x1 = *x0;
     if (*y1 < *y0) *y1 = *y0;
     return 1; /* 完全出屏也是矩形转场：全帧恢复 */
@@ -8945,7 +9116,15 @@ int ogs2_engine_cursor_confirm(ogs2_engine *eng)
         c = &eng->chips[eng->hover_chip];
         if (c->dead)
             return 0;
-        ogs2_engine_tap(eng, c->x + c->w / 2, c->y + c->h / 2);
+        {   /* 冷门坐标极端：中心 int64 钳制防溢出 */
+            int64_t cx = (int64_t)c->x + c->w / 2;
+            int64_t cy = (int64_t)c->y + c->h / 2;
+            ogs2_engine_tap(eng,
+                            cx < -10000 ? -10000 : cx > 10000 ? 10000
+                                                              : (int)cx,
+                            cy < -10000 ? -10000 : cy > 10000 ? 10000
+                                                              : (int)cy);
+        }
         return 1;
     }
     if (eng->backlog_active) {
@@ -9599,12 +9778,12 @@ static void orig_write_layer(uint8_t *dst, const uint8_t *tmpl,
            尺寸未知（图片未加载）时保留模板 RECT */
         orig_wr32(dst + 0x20, (uint32_t)sx);
         orig_wr32(dst + 0x24, (uint32_t)sy);
-        orig_wr32(dst + 0x28, (uint32_t)(sx + w));
-        orig_wr32(dst + 0x2C, (uint32_t)(sy + h));
+        orig_wr32(dst + 0x28, (uint32_t)sx + (uint32_t)w);
+        orig_wr32(dst + 0x2C, (uint32_t)sy + (uint32_t)h);
         orig_wr32(dst + 0x30, (uint32_t)dx);
         orig_wr32(dst + 0x34, (uint32_t)dy);
-        orig_wr32(dst + 0x38, (uint32_t)(dx + w));
-        orig_wr32(dst + 0x3C, (uint32_t)(dy + h));
+        orig_wr32(dst + 0x38, (uint32_t)dx + (uint32_t)w);
+        orig_wr32(dst + 0x3C, (uint32_t)dy + (uint32_t)h);
     }
 }
 
