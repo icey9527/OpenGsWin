@@ -52,7 +52,9 @@ list(TRANSFORM CORE_SRCS PREPEND ${ROOT}/)
 add_executable(${PROJECT_NAME}
   ${ROOT}/platform/linux/main.c
   ${CORE_SRCS})
-target_include_directories(${PROJECT_NAME} PRIVATE ${ROOT}/core/include)
+target_include_directories(${PROJECT_NAME} PRIVATE
+  ${ROOT}/core/include
+  $ENV{VITASDK}/arm-vita-eabi/include/SDL2)
 target_compile_options(${PROJECT_NAME} PRIVATE -O2 -std=c99 -Wall -Wextra)
 target_link_libraries(${PROJECT_NAME}
   SDL2
