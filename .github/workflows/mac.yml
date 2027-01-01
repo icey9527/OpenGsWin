@@ -1,0 +1,42 @@
+name: macOS
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
+  workflow_dispatch:
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests (ASan)
+        run: make ASAN=1 test
+      - name: Build universal app
+        run: |
+          chmod +x platform/mac/build.sh
+          ./platform/mac/build.sh
+      - name: Verify app
+        run: |
+          plutil -lint build/mac/OpenGsWin.app/Contents/Info.plist
+          lipo -info build/mac/OpenGsWin.app/Contents/MacOS/OpenGsWin
+          codesign --verify --verbose build/mac/OpenGsWin.app
+          ./build/mac/OpenGsWin.app/Contents/MacOS/OpenGsWin --list-games
+      - name: Smoke test (30 frames, no game data)
+        run: |
+          perl -e 'alarm 30; exec @ARGV' -- \
+            ./build/mac/OpenGsWin.app/Contents/MacOS/OpenGsWin --frames 30
+      - name: Package zip
+        run: |
+          mkdir -p build/pkg/OpenGsWin/game
+          cp -R build/mac/OpenGsWin.app build/pkg/OpenGsWin/
+          cp platform/mac/README.md build/pkg/OpenGsWin/
+          ditto -c -k build/pkg/OpenGsWin build/OpenGsWin-mac.zip
+          unzip -l build/OpenGsWin-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin-mac
+          path: build/OpenGsWin-mac.zip
+          if-no-files-found: error
