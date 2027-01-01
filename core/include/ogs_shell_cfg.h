@@ -1,6 +1,7 @@
 /* 壳系统菜单 + opengswin.cfg 持久化（移植壳设置专用）。
    六项同存此 cfg：encoding=0|1|2（CP932/CP936/UTF-8，仅用户
-   手动改过才写，缺键走 chs.pak 自动 CP936 > game.ini > CP932）、
+   手动改过才写，缺键走 chs.pak 自动 CP936 > game.ini >
+   系统语言推断（zh->CP936/ja->CP932）> CP932）、
    text_speed_level=0..3、scale=0|1（整数倍/等比铺满）、
    volume=0..100、fullscreen=0|1（桌面；手机恒全屏不写）、
    menu_language=zh|ja|en（默认中文）。
@@ -69,6 +70,33 @@ static const char *const ogs_menu_footer[3] = {
     "Tab close · F3 game settings"
 };
 
+/* 系统语言推断编码：zh/936/GBK/Chinese -> 1(CP936)，
+   ja/932/Shift_JIS/Japanese -> 0(CP932)，其余 -1 不推断。
+   壳层传系统 locale/代码页字符串，缺手动记录时作默认，
+   用户不必每次进菜单重设编码。 */
+static int ogs_encoding_from_locale(const char *s)
+{
+    char buf[64];
+    size_t i, n;
+    if (!s || !s[0]) return -1;
+    n = strlen(s);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    buf[n] = '\0';
+    if (strncmp(buf, "zh", 2) == 0 || strstr(buf, "936") ||
+        strstr(buf, "gbk") || strstr(buf, "gb2312") ||
+        strstr(buf, "chinese") || strstr(buf, "hans") ||
+        strstr(buf, "hant"))
+        return 1;
+    if (strncmp(buf, "ja", 2) == 0 || strstr(buf, "932") ||
+        strstr(buf, "shift") || strstr(buf, "japanese") ||
+        strstr(buf, "sjis"))
+        return 0;
+    return -1;
+}
 static int ogs_menu_lang_clamp(int lang)
 {
     return (lang < 0 || lang > 2) ? OGS_MENU_LANG_ZH : lang;

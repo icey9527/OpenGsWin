@@ -538,7 +538,7 @@ static int title_code_rect(const ogs2_engine *eng, int code,
                            int *x, int *y, int *w, int *h);
 static void window_fade_step(ogs2_engine *eng, uint32_t dt_ms);
 static int open_confirm(ogs2_engine *eng, int kind);
-static int sysg400_open(ogs2_engine *eng);
+static int sysg400_open_ex(ogs2_engine *eng, int force);
 static void confirm_tap(ogs2_engine *eng, int x, int y);
 static void draw_confirm(ogs2_engine *eng);
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh);
@@ -3999,7 +3999,7 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
         open_title_a(eng, 0);
         break;
     case 209: /* SYSG400 鉴赏（FUN_0041cec0 初始化，同窗口按钮4） */
-        sysg400_open(eng);
+        sysg400_open_ex(eng, 0);
         break;
     case 210: /* TITLE_B 设置 */
         open_title_b(eng);
@@ -6126,7 +6126,11 @@ static int win_btn_enabled(ogs2_engine *eng, int btn)
    effect18 转场。原版任一载图失败不进入；移植降级：400 缺失
    不进入（现行为），401/402 缺失保持现行为整图进入（无图块/
    无悬停，退出 chip 仍可点），不崩溃。 */
-static int sysg400_open(ogs2_engine *eng)
+/* force=1 壳菜单长按后门：保留下层 chip/thumb（主菜单/系统画面
+   退出后原样恢复），鉴赏内全解锁（含块19）仅作弊状态，
+   不改 V 变量、不写存档，退出即恢复原解锁集。force=2 只保留下层不解锁（主菜单普通
+   进入，修 waiting_menu 时窗口按钮谓词挡死鉴赏）。 */
+static int sysg400_open_ex(ogs2_engine *eng, int force)
 {
     int i;
     if (!eng->has_sysg400) {
@@ -6143,14 +6147,20 @@ static int sysg400_open(ogs2_engine *eng)
         load_image(eng, &eng->sysg402,
                    (const uint8_t *)"SYSG402", 7, NULL))
         eng->has_sysg402 = 1;
-    /* 入口清脚本 chip（与 BOOK 不清相反） */
-    eng->chip_count = 0;
-    eng->menu_visible = 0;
-    eng->hover_chip = -1;
-    eng->menu_cursor = 0;
-    eng->pending_menu_hover0 = 0;
-    eng->thumb_count = 0;
+    if (!force) {
+        /* 入口清脚本 chip（与 BOOK 不清相反） */
+        eng->chip_count = 0;
+        eng->menu_visible = 0;
+        eng->hover_chip = -1;
+        eng->menu_cursor = 0;
+        eng->pending_menu_hover0 = 0;
+        eng->thumb_count = 0;
+    }
     sysg400_compute_unlocked(eng);
+    if (force == 1) { /* 作弊全解锁：只改本次鉴赏解锁集 */
+        for (i = 0; i < 20; i++)
+            eng->sysg_unlocked[i] = i >= 7; /* 块19 替代 0-6，同原版全解锁 */
+    }
     eng->sysg_hover = -1;
     eng->sysg_desc_alpha = 0;
     eng->sysg_exit_hover = 0;
@@ -6217,7 +6227,7 @@ static int win_btn_tap(ogs2_engine *eng, int x, int y)
         play_ui_se(eng, "SSE003");
         break;
     case 4:
-        if (!sysg400_open(eng))
+        if (!sysg400_open_ex(eng, 0))
             return 0; /* 载图失败不进入，落穿 */
         break;
     case 5:
@@ -6901,6 +6911,15 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
         eng->frame_dirty = 1;
         return 1;
     }
+    if (cmd == 16) { /* 壳菜单长按后门：强制进鉴赏+全解锁，
+                        不受主菜单/系统画面/BTN_EN 谓词挡 */
+        if (eng->sysg400_active || eng->done)
+            return 0;
+        eng->backlog_active = 0;
+        eng->effect_type = -1;
+        eng->frame_dirty = 1;
+        return sysg400_open_ex(eng, 1);
+    }
     if (cmd == 10 && eng->sysg400_active)
         return 0; /* 原版 F7 谓词 FUN_0040ff40 排除鉴赏态，不 toggle */
     if ((cmd >= 1 && cmd <= 4) || cmd == 11) {
@@ -7020,14 +7039,23 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
                 eng->window_hidden || eng->confirm_kind)
                 return 0;
             eng->frame_dirty = 1;
-            return sysg400_open(eng);
+            return sysg400_open_ex(eng, 0);
+        }
+        if (eng->waiting_menu) { /* 主菜单壳菜单进鉴赏：保留 chip，
+                                    退出恢复主菜单（原版主菜单本有
+                                    鉴赏项，窗口按钮谓词不该挡死） */
+            if (eng->done || eng->effect_type >= 0 ||
+                eng->backlog_active || eng->confirm_kind)
+                return 0;
+            eng->frame_dirty = 1;
+            return sysg400_open_ex(eng, 2);
         }
         if (command_blocked(eng) && !eng->waiting_choice)
             return 0;
         if (!win_btn_enabled(eng, 4))
             return 0;
         eng->frame_dirty = 1;
-        return sysg400_open(eng);
+        return sysg400_open_ex(eng, 0);
     }
     return 0;
 }

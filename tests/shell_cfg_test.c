@@ -81,6 +81,16 @@ int main(void)
     CHECK(ogs_menu_str(0, -1)[0] == '\0');
     CHECK(ogs_menu_str(0, OGS_MI_COUNT)[0] == '\0');
 
+    /* 系统语言推断编码 */
+    CHECK(ogs_encoding_from_locale("zh_CN.UTF-8") == 1);
+    CHECK(ogs_encoding_from_locale("zh-Hans") == 1);
+    CHECK(ogs_encoding_from_locale("936") == 1);
+    CHECK(ogs_encoding_from_locale("ja_JP.UTF-8") == 0);
+    CHECK(ogs_encoding_from_locale("ja") == 0);
+    CHECK(ogs_encoding_from_locale("en_US.UTF-8") == -1);
+    CHECK(ogs_encoding_from_locale(NULL) == -1);
+    CHECK(ogs_encoding_from_locale("") == -1);
+
     /* cfg 解析：空格/CRLF/行首匹配/缺键 */
     CHECK(ogs_cfg_get("encoding=1\nmenu_language=ja\n",
                       "menu_language", buf, sizeof(buf)) &&

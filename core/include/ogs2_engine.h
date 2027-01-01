@@ -110,7 +110,8 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
    8自动 9快进 10鉴赏 11退出确认 12上一选择肢(Ctrl+R)
    13快存(S，槽103) 14快读(L，槽103)
    15首运行重置（壳层诊断：清 G70+G100 回 TITLE，logo+OP 重演，
-   壳层随后须落盘 System.sav）。存/读/设置/确认可在系统
+   壳层随后须落盘 System.sav）16强制鉴赏（壳菜单长按后门：
+   不受谓词挡、鉴赏内全解锁作弊，不改变量不写存档）。存/读/设置/确认可在系统
    画面间直接切换（原版顶部菜单），存档需 BTN_EN 允许。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);

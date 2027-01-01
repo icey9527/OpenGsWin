@@ -1198,6 +1198,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             [self diagLog:@"System.sav 读取失败，保留原文件，"
                           @"用默认设置启动"];
     }
+    if ([self systemEncoding] >= 0) /* 系统语言推断作默认 */
+        ogs2_engine_settings(_engine)->encoding =
+            (ogs2_text_encoding)[self systemEncoding];
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
         ogs2_engine_settings(_engine)->encoding = entry->encoding;
     /* 壳设置读回（cfg 优先于 System.sav）：编码手动记录 >
@@ -2595,6 +2598,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 {
     return [NSString stringWithUTF8String:ogs_menu_str(_menuLang, item)];
 }
+- (int)systemEncoding
+{
+    NSString *lang = [[NSLocale preferredLanguages] firstObject];
+    return ogs_encoding_from_locale(lang ? [lang UTF8String] : NULL);
+}
 - (void)loadShellCfg
 {
     NSString *path = [_docsDir stringByAppendingPathComponent:
@@ -2789,6 +2797,15 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 [self styleShellButton:cb];
                 [cb addTarget:self action:acts[ci]
              forControlEvents:UIControlEventTouchUpInside];
+                if (ci == 10) { /* 鉴赏长按后门：强制进+全解锁 */
+                    UILongPressGestureRecognizer *glp =
+                        [[UILongPressGestureRecognizer alloc]
+                            initWithTarget:self
+                            action:@selector(cmdGalleryForce:)];
+                    [glp setMinimumPressDuration:0.6];
+                    [cb addGestureRecognizer:glp];
+                    [glp release];
+                }
                 [_menuPanel addSubview:cb];
                 [_menuCmdButtons addObject:cb];
             }
@@ -2927,6 +2944,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)cmdQuickLoad { [self runCommand:14]; }
 - (void)cmdPrevChoice { [self runCommand:12]; }
 - (void)cmdGallery { [self runCommand:10]; } /* SYSG400 鉴赏，触屏此前无入口 */
+- (void)cmdGalleryForce:(UILongPressGestureRecognizer *)g
+{
+    if ([g state] == UIGestureRecognizerStateBegan)
+        [self runCommand:16]; /* 长按强制进鉴赏+全解锁（不写存档） */
+}
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
 {
