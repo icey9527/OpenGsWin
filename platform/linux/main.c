@@ -1,4 +1,10 @@
-/* OpenGsWin Linux / PortMaster / PSV 壳：SDL2 软件渲染。
+/* OpenGsWin Linux / PortMaster / PSV / PS2 壳：SDL2 软件渲染。
+   PS2（__PS2__，ps2dev SDL2）：GS 640x448，pak 放
+   mass:/OpenGsWin/game/（USB），存档 mass:/OpenGsWin/saves/；
+   32MB 内存 pak 走文件后端按条目读；GS 纹理无 RGB565，
+   贴屏前转 ABGR1555；手柄 ×确认 ○取消 □鉴赏 △回想
+   Start/Select 系统菜单 L1/R1 滚轮 L2/R2 按住快进；正文图集
+   优先游戏目录 font.atlas，否则 mass:/OpenGsWin/font.atlas。
    PSV（__vita__，VitaSDK SDL2）：960x544 全屏，pak 放
    ux0:data/OpenGsWin/game/（或平铺 ux0:data/OpenGsWin/），
    存档 ux0:data/OpenGsWin/saves/；无 mmap，pak 走核心文件
@@ -37,7 +43,7 @@
 #define PATH_MAX MAX_PATH
 #endif
 #define ogs_mkdir(p) mkdir(p)
-#elif defined(__vita__)
+#elif defined(__vita__) || defined(__PS2__)
 #include <fcntl.h>
 #define ogs_mkdir(p) mkdir(p, 0777)
 #else
@@ -57,6 +63,20 @@
 #include "font_ascii.h"
 #include "font_menu_cjk.h"
 
+#ifdef __PS2__
+/* EE 无 __sync 原子内建（链接缺 __sync_lock_test_and_set_4）：
+   单核 + 锁只护短临界区，用 volatile 读写顶替。SDL 音频线程
+   与主线程同在 EE 上分时，抢占窗口极小；真机若音频卡死再
+   换 DisableIntc 版。 */
+int __sync_lock_test_and_set_4(volatile int *ptr, int value)
+{
+    int old = *ptr;
+    *ptr = value;
+    return old;
+}
+void __sync_lock_release_4(volatile int *ptr) { *ptr = 0; }
+#endif
+
 #define MAX_PAKS 64
 
 typedef struct {
@@ -70,7 +90,7 @@ static void blob_release(blob *b)
 {
     if (!b->data)
         return;
-#if !defined(_WIN32) && !defined(__vita__)
+#if !defined(_WIN32) && !defined(__vita__) && !defined(__PS2__)
     if (b->mapped)
         munmap(b->data, b->size);
     else
@@ -101,6 +121,7 @@ typedef struct {
     int choice_sel;
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
+    uint16_t *tex_buf; /* PS2 ABGR1555 转换缓冲，其余平台不用 */
     int force_draw;
     uint32_t last_gen; /* 帧代次未变且无叠加变化时跳过复制/比较/贴屏 */
     int last_sel;
@@ -211,7 +232,7 @@ static int pak_header_is_pak(const uint8_t *head)
            memcmp(head, "OGS2 PACK 1.0", 13) == 0;
 }
 
-#if !defined(_WIN32) && !defined(__vita__)
+#if !defined(_WIN32) && !defined(__vita__) && !defined(__PS2__)
 static uint32_t pak_rd32le(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -239,7 +260,7 @@ static size_t pak_index_end(const uint8_t *head, size_t size)
 }
 #endif /* !_WIN32 && !__vita__ */
 
-#ifndef __vita__ /* PSV 走文件后端，不用 pak_map */
+#if !defined(__vita__) && !defined(__PS2__) /* PSV/PS2 文件后端，不用 pak_map */
 /* 打开一个 pak：先读头判 magic，是 pak 才 mmap(PROT_READ,
    MAP_PRIVATE) 按需分页——不整包读入、不占堆，条目用到哪页
    fault 哪页，内存紧时内核可直接回收干净页。mmap 失败（如
@@ -325,7 +346,7 @@ static int pak_map(const char *path, size_t size, blob *out)
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
    旧自定名 slotN.sav（N=槽+1）迁移读取：info/load 先找 data%02d
    再找旧名，写入一律原版名。章节/日期读存档结构体（不用 mtime）。 */
-#endif /* !__vita__ */
+#endif /* !__vita__ && !__PS2__ */
 
 static void ensure_save_dir(shell *sh)
 {
@@ -539,8 +560,8 @@ static void load_dir(shell *sh, const char *dir)
         if ((off_t)size != st.st_size)
             continue;
         kind = kind_for_name(e->d_name);
-#ifdef __vita__
-        /* PSV 无 mmap：只读头验 magic，条目按需从文件读 */
+#if defined(__vita__) || defined(__PS2__)
+        /* PSV/PS2 无 mmap：只读头验 magic，条目按需从文件读 */
         {
             FILE *fp = fopen(path, "rb");
             uint8_t head[PAK_HEADER_SIZE];
@@ -586,6 +607,9 @@ static void exe_dir(char *out, size_t cap)
 {
 #ifdef __vita__
     snprintf(out, cap, "ux0:data/OpenGsWin");
+    return;
+#elif defined(__PS2__)
+    snprintf(out, cap, "mass:/OpenGsWin");
     return;
 #else
     char *slash;
@@ -846,10 +870,14 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     ogs2_engine_set_msrf_cb(sh->eng, msrf_load_cb, msrf_write_cb, sh);
     for (i = 0; i < entry->root_count; i++)
         load_dir(sh, entry->roots[i]);
-#ifdef __vita__
-    if (!sh->atlas.data) { /* vpk 内置 CP936 子集图集兜底 */
+#if defined(__vita__) || defined(__PS2__)
+    if (!sh->atlas.data) { /* 内置/同目录 CP936 子集图集兜底 */
         size_t asize = 0;
+#ifdef __PS2__
+        uint8_t *adata = read_file("mass:/OpenGsWin/font.atlas", &asize);
+#else
         uint8_t *adata = read_file("app0:font.atlas", &asize);
+#endif
         if (adata && ogs2_atlas_load(adata, asize, &sh->atlas) != OGS2_OK)
             free(adata);
     }
@@ -1332,6 +1360,54 @@ static void action_move(shell *sh, int dir, int vertical)
     sh->force_draw = 1;
 }
 
+#ifdef __PS2__
+/* PS2 原始 joystick 按钮位（pad btns 位序，SDL 直通） */
+enum {
+    PS2_BTN_SELECT = 0, PS2_BTN_L3, PS2_BTN_R3, PS2_BTN_START,
+    PS2_BTN_UP, PS2_BTN_RIGHT, PS2_BTN_DOWN, PS2_BTN_LEFT,
+    PS2_BTN_L2, PS2_BTN_R2, PS2_BTN_L1, PS2_BTN_R1,
+    PS2_BTN_TRIANGLE, PS2_BTN_CIRCLE, PS2_BTN_CROSS, PS2_BTN_SQUARE
+};
+/* 游戏内手柄：×确认 ○取消 □鉴赏 △回想 Start/Select 菜单
+   L1/R1 滚轮，方向同 action_move，菜单开时左右调整。
+   返回 1 表示退出。 */
+static int ps2_joy_button(shell *sh, int btn)
+{
+    switch (btn) {
+    case PS2_BTN_CROSS: return action_confirm(sh);
+    case PS2_BTN_CIRCLE: return action_cancel(sh);
+    case PS2_BTN_SQUARE:
+        if (!sh->menu_open) ogs2_engine_command(sh->eng, 10);
+        break;
+    case PS2_BTN_TRIANGLE:
+        if (!sh->menu_open) ogs2_engine_command(sh->eng, 5);
+        break;
+    case PS2_BTN_START: case PS2_BTN_SELECT:
+        sh->menu_open = !sh->menu_open;
+        break;
+    case PS2_BTN_UP: action_move(sh, -1, 1); break;
+    case PS2_BTN_DOWN: action_move(sh, 1, 1); break;
+    case PS2_BTN_LEFT:
+        if (sh->menu_open) { if (menu_adjust(sh, -1)) return 1; }
+        else action_move(sh, -1, 0);
+        break;
+    case PS2_BTN_RIGHT:
+        if (sh->menu_open) { if (menu_adjust(sh, 1)) return 1; }
+        else action_move(sh, 1, 0);
+        break;
+    case PS2_BTN_L1:
+        if (!sh->menu_open) ogs2_engine_wheel(sh->eng, -1, 400, 300);
+        break;
+    case PS2_BTN_R1:
+        if (!sh->menu_open) ogs2_engine_wheel(sh->eng, 1, 400, 300);
+        break;
+    default: break;
+    }
+    sh->force_draw = 1;
+    return 0;
+}
+#endif
+
 /* 启动列表绘制：核心画卡片/封面；无字形图集时壳层叠 ASCII 名。 */
 static void draw_launcher(shell *sh)
 {
@@ -1368,6 +1444,33 @@ static void draw_launcher(shell *sh)
                   ogs2_rgb565(150, 150, 170), 1);
 }
 
+/* 贴一帧：PS2 GS 纹理只认 ABGR1555/8888，RGB565 先逐像素
+   转 1555（R5G5B5+A1，绿丢 1 位）；其余平台直贴。 */
+static void present_frame(shell *sh, SDL_Renderer *ren, SDL_Texture *tex,
+                          const SDL_Rect *dst)
+{
+    const uint16_t *src = sh->fb_copy;
+#ifdef __PS2__
+    int i, n = OGS2_LOGICAL_W * OGS2_LOGICAL_H;
+    if (!sh->tex_buf)
+        sh->tex_buf = (uint16_t *)malloc((size_t)n * 2);
+    if (sh->tex_buf) {
+        for (i = 0; i < n; i++) {
+            uint16_t c = sh->fb_copy[i];
+            sh->tex_buf[i] = (uint16_t)(0x8000u | ((c >> 11) & 0x1Fu) |
+                                        (((c >> 6) & 0x1Fu) << 5) |
+                                        ((c & 0x1Fu) << 10));
+        }
+        src = sh->tex_buf;
+    }
+#endif
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    SDL_RenderClear(ren);
+    SDL_UpdateTexture(tex, NULL, src, OGS2_LOGICAL_W * 2);
+    SDL_RenderCopy(ren, tex, NULL, dst);
+    SDL_RenderPresent(ren);
+}
+
 /* 加载画面：扫描/启动前先出窗贴一帧（与无游戏画面同配色），
    慢磁盘上也不黑屏无响应。fb_copy 须已分配。 */
 static void present_loading(shell *sh, SDL_Renderer *ren,
@@ -1390,11 +1493,7 @@ static void present_loading(shell *sh, SDL_Renderer *ren,
     dst.h = (int)(OGS2_LOGICAL_H * scale);
     dst.x = (win_w - dst.w) / 2;
     dst.y = (win_h - dst.h) / 2;
-    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-    SDL_RenderClear(ren);
-    SDL_UpdateTexture(tex, NULL, sh->fb_copy, OGS2_LOGICAL_W * 2);
-    SDL_RenderCopy(ren, tex, NULL, &dst);
-    SDL_RenderPresent(ren);
+    present_frame(sh, ren, tex, &dst);
     memcpy(sh->fb_prev, sh->fb_copy, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
 }
 
@@ -1459,6 +1558,10 @@ int main(int argc, char **argv)
     ogs_mkdir("ux0:data/OpenGsWin");
     ogs_mkdir("ux0:data/OpenGsWin/game");
     ogs_mkdir("ux0:data/OpenGsWin/saves");
+#elif defined(__PS2__)
+    ogs_mkdir("mass:/OpenGsWin");
+    ogs_mkdir("mass:/OpenGsWin/game");
+    ogs_mkdir("mass:/OpenGsWin/saves");
 #endif
     snprintf(sh.base_save_dir, sizeof(sh.base_save_dir), "%s/saves", dir);
     snprintf(sh.save_dir, sizeof(sh.save_dir), "%s", sh.base_save_dir);
@@ -1466,7 +1569,7 @@ int main(int argc, char **argv)
     /* 资源根低->高优先：XDG/home、exe 同目录 game/、exe 同目录与
        当前目录平铺 pak、--game-dir。game/ 扫描子文件夹 ini +
        平铺探测；同目录只探平铺（docs/launcher.md）。 */
-#ifndef __vita__
+#if !defined(__vita__) && !defined(__PS2__)
     {
         const char *home = getenv("HOME");
         const char *xdg = getenv("XDG_DATA_HOME");
@@ -1511,6 +1614,8 @@ int main(int argc, char **argv)
                                SDL_WINDOWPOS_CENTERED,
 #ifdef __vita__
                                960, 544,
+#elif defined(__PS2__)
+                               640, 448,
 #else
                                OGS2_LOGICAL_W, OGS2_LOGICAL_H,
 #endif
@@ -1538,7 +1643,12 @@ int main(int argc, char **argv)
             SDL_Quit();
             return 1;
         }
-        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB565,
+        tex = SDL_CreateTexture(ren,
+#ifdef __PS2__
+                                SDL_PIXELFORMAT_ABGR1555,
+#else
+                                SDL_PIXELFORMAT_RGB565,
+#endif
                                 SDL_TEXTUREACCESS_STREAMING,
                                 OGS2_LOGICAL_W, OGS2_LOGICAL_H);
         sh.fb_copy = (uint16_t *)malloc(OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
@@ -1566,7 +1676,7 @@ int main(int argc, char **argv)
     /* exe 同目录平铺 pak（原版游戏文件夹形态），game/ 兼容保留；
        优先级高于 game/，低于显式 --game-dir */
     scan_flat(&sh, dir);
-#ifndef __vita__
+#if !defined(__vita__) && !defined(__PS2__)
     {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof(cwd)) && strcmp(cwd, dir) != 0)
@@ -1626,7 +1736,16 @@ int main(int argc, char **argv)
         sh.launcher_active = 1;
     }
     if (!sh.started && !sh.launcher_active) {
-#ifdef __vita__
+#ifdef __PS2__
+        snprintf(sh.status, sizeof(sh.status),
+                 "No game data found.\n\n"
+                 "Copy pak files to USB:\n\n"
+                 "  mass:/OpenGsWin/game/<game>/\n"
+                 "    game.ini + pak files\n\n"
+                 "or flat into mass:/OpenGsWin/game/\n\n"
+                 "then restart.\n\n"
+                 "Start: menu    Circle: quit");
+#elif defined(__vita__)
         snprintf(sh.status, sizeof(sh.status),
                  "No game data found.\n\n"
                  "Copy pak files to:\n\n"
@@ -1691,6 +1810,11 @@ int main(int argc, char **argv)
                     break;
             }
         }
+#ifdef __PS2__
+        /* PS2 SDL 无 GameController 映射，走原始 joystick 按钮 */
+        if (!pad && SDL_NumJoysticks() > 0)
+            SDL_JoystickOpen(0);
+#endif
         if (sh.started)
             apply_saved_fullscreen(&sh);
     }
@@ -1784,6 +1908,24 @@ int main(int argc, char **argv)
                     }
                     sh.force_draw = 1;
                     break;
+#ifdef __PS2__
+                case SDL_JOYBUTTONDOWN:
+                    switch (ev.jbutton.button) {
+                    case PS2_BTN_CROSS:
+                        sel = ogs_launcher_ui_selected(&sh.ui);
+                        if (sel)
+                            launch_entry(&sh, sel);
+                        break;
+                    case PS2_BTN_CIRCLE: running = 0; break;
+                    case PS2_BTN_UP: ogs_launcher_ui_move(&sh.ui, 0, -1); break;
+                    case PS2_BTN_DOWN: ogs_launcher_ui_move(&sh.ui, 0, 1); break;
+                    case PS2_BTN_LEFT: ogs_launcher_ui_move(&sh.ui, -1, 0); break;
+                    case PS2_BTN_RIGHT: ogs_launcher_ui_move(&sh.ui, 1, 0); break;
+                    default: break;
+                    }
+                    sh.force_draw = 1;
+                    break;
+#endif
                 case SDL_MOUSEBUTTONDOWN:
                 case SDL_FINGERDOWN: {
                     int mx, my, lx, ly, idx;
@@ -1954,6 +2096,20 @@ int main(int argc, char **argv)
                 default: break;
                 }
                 break;
+#ifdef __PS2__
+            case SDL_JOYBUTTONDOWN:
+                if (ev.jbutton.button == PS2_BTN_L2 ||
+                    ev.jbutton.button == PS2_BTN_R2)
+                    ogs2_engine_set_ctrl_skip(sh.eng, 1); /* 按住快进 */
+                else if (ps2_joy_button(&sh, ev.jbutton.button))
+                    running = 0;
+                break;
+            case SDL_JOYBUTTONUP:
+                if (ev.jbutton.button == PS2_BTN_L2 ||
+                    ev.jbutton.button == PS2_BTN_R2)
+                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                break;
+#endif
             case SDL_CONTROLLERDEVICEADDED:
                 if (!pad)
                     pad = SDL_GameControllerOpen(ev.cdevice.which);
@@ -2055,12 +2211,7 @@ int main(int argc, char **argv)
             if (sh.force_draw ||
                 memcmp(sh.fb_copy, sh.fb_prev,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2) != 0) {
-                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-                SDL_RenderClear(ren);
-                SDL_UpdateTexture(tex, NULL, sh.fb_copy,
-                                  OGS2_LOGICAL_W * 2);
-                SDL_RenderCopy(ren, tex, NULL, &dst);
-                SDL_RenderPresent(ren);
+                present_frame(&sh, ren, tex, &dst);
                 memcpy(sh.fb_prev, sh.fb_copy,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
                 sh.force_draw = 0;
@@ -2109,12 +2260,7 @@ int main(int argc, char **argv)
             if (sh.force_draw ||
                 memcmp(sh.fb_copy, sh.fb_prev,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2) != 0) {
-                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-                SDL_RenderClear(ren);
-                SDL_UpdateTexture(tex, NULL, sh.fb_copy,
-                                  OGS2_LOGICAL_W * 2);
-                SDL_RenderCopy(ren, tex, NULL, &dst);
-                SDL_RenderPresent(ren);
+                present_frame(&sh, ren, tex, &dst);
                 memcpy(sh.fb_prev, sh.fb_copy,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
                 sh.force_draw = 0;
@@ -2142,6 +2288,7 @@ int main(int argc, char **argv)
     if (sh.started)
         system_save(&sh);
     free(sh.fb_copy);
+    free(sh.tex_buf);
     free(sh.fb_prev);
     free(sh.load_buf);
     ogs2_engine_free(sh.eng);
