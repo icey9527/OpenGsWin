@@ -522,6 +522,7 @@ static int title_code_rect(const ogs2_engine *eng, int code,
                            int *x, int *y, int *w, int *h);
 static void window_fade_step(ogs2_engine *eng, uint32_t dt_ms);
 static int open_confirm(ogs2_engine *eng, int kind);
+static int sysg400_open(ogs2_engine *eng);
 static void confirm_tap(ogs2_engine *eng, int x, int y);
 static void draw_confirm(ogs2_engine *eng);
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh);
@@ -3418,6 +3419,36 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
                           0, -1, rx, ry, rw, rh);
         break;
     }
+    case 243: { /* EFFECT2 slot2 版（FUN_0040a5f0，与 129 同构）：
+                   slot2 名空 no-op；非空清名+隐藏 slot2 可见层，
+                   surface 保留供 ANIM；第一段 type/flag 只转
+                   slot2 矩形，第二段 type87 全帧。高速 skip
+                   （flags 0x10）只清名不转场（129 无此分支）。 */
+        int rx, ry, rw, rh;
+        if (eng->slot2_name[0] == 0)
+            break;
+        if (eng->sprites[2].has) {
+            rx = eng->sprites[2].dst_x; ry = eng->sprites[2].dst_y;
+            rw = eng->sprites[2].img.width;
+            rh = eng->sprites[2].img.height;
+        } else {
+            rx = 0; ry = 0; rw = 800; rh = 600;
+        }
+        eng->slot2_name[0] = 0;
+        mirror_slot_name(eng, 2, "");
+        eng->sprites[2].visible = 0;
+        sprite_clear_disp(&eng->sprites[2]);
+        if (eng->skip_mode == 2)
+            break;
+        eng->pending_effect_type = 87;
+        eng->pending_effect_flag = 1;
+        eng->pending_effect_opt3 = 2;
+        eng->pending_rect_x = 0; eng->pending_rect_y = 0;
+        eng->pending_rect_w = 0; eng->pending_rect_h = 0;
+        start_effect_rect(eng, arg_seq(ev, 0, 0), arg_seq(ev, 1, 0),
+                          0, -1, rx, ry, rw, rh);
+        break;
+    }
     case 131: { /* CHARA: name,visible=1；同名不重载不更新 visible */
         char buf[64];
         if (!ev->text || ev->text_len >= sizeof(buf))
@@ -3448,6 +3479,20 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             mirror_slot_name(eng, 1, "");
             ogs2_image_free(&eng->chara);
         }
+        break;
+    case 86: /* 清 backlog（dispatch 0x56：FUN_00414760 释放
+                历史缓冲并清计数/头；同 TITLE 装载时调用） */
+        eng->backlog_count = 0;
+        eng->backlog_next = 0;
+        eng->backlog_page = 0;
+        eng->backlog_hover = -1;
+        break;
+    case 134: /* 清 slot4 名（dispatch 0x86：FUN_00410120(4,0,"")；
+                 surface 保留供 ANIM，同 132） */
+        eng->slot4_name[0] = '\0';
+        mirror_slot_name(eng, 4, "");
+        eng->sprites[4].visible = 0;
+        sprite_clear_disp(&eng->sprites[4]);
         break;
     case 150: { /* 窗口显隐（FUN_0040aa20）：arg!=0 显示、
                    ==0 隐藏，均走淡变并阻塞 VM（状态0x87） */
@@ -3719,11 +3764,23 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
             eng->menu_default_desc_len = ln;
         }
         break;
+    case 207: /* 存档系统画面（FUN_004182e0 SYSG100，与 208 读档
+                 SYSG101 同画面 save_mode=1） */
+        open_title_a(eng, 1);
+        break;
     case 208: /* TITLE_A 读档（脚本入口恒读档，清残留 save_mode） */
         open_title_a(eng, 0);
         break;
+    case 209: /* SYSG400 鉴赏（FUN_0041cec0 初始化，同窗口按钮4） */
+        sysg400_open(eng);
+        break;
     case 210: /* TITLE_B 设置 */
         open_title_b(eng);
+        break;
+    case 211: /* SYSG500 退出确认框（FUN_0041a240，状态 0xe3；
+                 缺图时 open_confirm 返回 -1 不进入，同原版
+                 载图失败不进入，脚本继续） */
+        open_confirm(eng, 2);
         break;
     case 212: { /* BOOK_SEL: V[52]=0 六书，!=0 一书；结果写 V[51] */
         int32_t mode = 0;
@@ -4651,7 +4708,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             handle_stub(eng, &ev);
             if (eng->effect_type >= 0 || eng->anim_active ||
                 eng->waiting_menu || eng->window_fade_block ||
-                eng->waiting_book || eng->waiting_title || eng->waiting_se || eng->movie_active)
+                eng->waiting_book || eng->waiting_title || eng->waiting_se || eng->movie_active ||
+                eng->sysg400_active || eng->confirm_kind)
                 return;
             continue;
         }
@@ -4714,6 +4772,29 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             }
             if (ev.opcode == 77) { /* TIMER_RST */
                 eng->timer_base_ms = eng->elapsed_ms;
+                continue;
+            }
+            if (ev.opcode == 79) { /* elapsed>ms 跳标签（FUN_00405b90：
+                                      严格大于；标签缺失原版重执行
+                                      死循环，移植忽略继续） */
+                if (ev.text &&
+                    eng->elapsed_ms - eng->timer_base_ms > ev.arg)
+                    ogs2_vm_jump_label(eng->vm, ev.text, ev.text_len);
+                continue;
+            }
+            if (ev.opcode == 80) { /* 本地时间刷新 G[51..55] */
+                apply_local_time_g51_55(eng);
+                continue;
+            }
+            if (ev.opcode == 145) { /* SEL_START type0 窗口：已开清
+                                       文本，未开瞬时显示（4116c0） */
+                if (eng->window_visible)
+                    ogs2_textbox_clear(&eng->box);
+                else {
+                    eng->window_visible = 1;
+                    eng->window_hidden = 0;
+                    eng->window_shown_once = 1;
+                }
                 continue;
             }
             if (ev.opcode == 78) { /* WAIT：仅skip入口绕过, Ctrl不绕(原版L2018) */

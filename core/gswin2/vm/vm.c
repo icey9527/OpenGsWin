@@ -47,6 +47,11 @@ typedef struct ogs2_frame {
     uint32_t if_count;
     uint32_t gosub_ip;
     int gosub_valid;
+    /* SEL_START(145/146) 记录点：149 跳回此处重收集（原版全局
+       this+0x11fc 指令索引 + e4c+4 type；移植按帧存，避免跨
+       脚本 CALL 后 149 跳到异脚本同索引的原版全局 bug）。 */
+    uint32_t sel_ip;
+    int sel_type; /* 145=0 默认色 0xfafafa，146=1 默认色 0xa2a2a2 */
 } ogs2_frame;
 
 typedef struct ogs2_choice {
@@ -792,6 +797,8 @@ static ogs2_err push_script(ogs2_vm *vm, const ogs2_scw *scw,
     frame->if_count = 0;
     frame->gosub_ip = 0;
     frame->gosub_valid = 0;
+    frame->sel_ip = 0;
+    frame->sel_type = 0;
     frame_set_name(frame, name, name_len);
     vm->script_gen++;
     return OGS2_OK;
@@ -1136,8 +1143,54 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
 
     switch (instr.opcode) {
     case 2: /* END */
+    case 11: /* END 变体（dispatch 0xb 与 2 同落 caseD_2 停机） */
         vm->done = 1;
         return OGS2_VM_DONE;
+    case 5: case 24: case 142: case 183:
+    case 223: case 224: case 226: case 227:
+        /* dispatch 直接 break 的纯 no-op（仅 Advance IP） */
+        break;
+    case 194: /* handler FUN_00406340 恒 return 1，无副作用 */
+        break;
+    case 206: /* FUN_004067d0 拼 "%s\\%s" 路径后丢弃恒 return 0，
+                 dispatch 两种分支都 Advance：原版死代码 no-op。
+                 字符串求值失败亦然，不停机。 */
+        break;
+    case 79: { /* elapsed>ms 跳标签（FUN_00405b90：首参 ms、次参
+                  标签；now-TIMER_RST 基准>ms 才跳，严格大于）。
+                  时钟在引擎侧，VM 发事件由引擎判定跳转。 */
+        int32_t ms = 0;
+        uint8_t label[OGS2_VM_NAME_MAX];
+        size_t label_len = 0;
+        argc = read_args(instr.body, instr.body_len, args, counts, 16);
+        if (argc != 2) {
+            err = OGS2_ERR_FORMAT;
+            break;
+        }
+        err = eval_int(vm, scw, args[0], counts[0], &ms);
+        if (err == OGS2_OK)
+            err = arg_label(vm, scw, args[1], counts[1],
+                            label, sizeof(label) - 1, &label_len);
+        if (err != OGS2_OK)
+            break;
+        label[label_len] = '\0';
+        {
+            ogs2_vm_status st =
+                vm_event(ev, instr.opcode, ms, NULL, 0, NULL, 0);
+            if (ev) {
+                memcpy(ev->text_buf, label, label_len);
+                ev->text = ev->text_buf;
+                ev->text_len = label_len;
+                ev->args[0] = ms;
+                ev->arg_count = 1;
+                ev->arg_present = 1;
+            }
+            return st;
+        }
+    }
+    case 80: /* 本地时间写 G[51..55]（FUN_00401a30：月/日/时/分/
+                星期，引擎已有同款 helper，发事件复用） */
+        return vm_event(ev, instr.opcode, -1, NULL, 0, NULL, 0);
     case 76: /* CLR_FLAG */
         vm->sys_flag = 0;
         return vm_event(ev, instr.opcode, 0, NULL, 0, NULL, 0);
@@ -1289,6 +1342,8 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame->if_count = 0;
             frame->gosub_valid = 0;
             frame->gosub_ip = 0;
+            frame->sel_ip = 0;
+            frame->sel_type = 0;
             clear_choices(vm);
             vm->collecting = 0;
             vm->script_gen++;
@@ -1302,6 +1357,8 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             frame->if_count = 0;
             frame->gosub_valid = 0;
             frame->gosub_ip = 0;
+            frame->sel_ip = 0;
+            frame->sel_type = 0;
             clear_choices(vm);
             vm->collecting = 0;
             vm->script_gen++;
@@ -1371,9 +1428,23 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
     case 144: /* RETSUB：单槽不清，槽初值0跳首指令（原版） */
         frame->ip = frame->gosub_valid ? frame->gosub_ip : 0;
         break;
-    case 146: /* SEL_START */
+    case 145: /* SEL_START type0：默认色 0xfafafa；窗口已开清文本、
+                 未开则显示（dispatch 0x91：win+0x6c4 非0 走
+                 WIN_CLR 412f40，否则 4116c0 显示），引擎侧处理 */
+    case 146: /* SEL_START type1：默认色 0xa2a2a2 */
         clear_choices(vm);
         vm->collecting = 1;
+        frame->sel_ip = frame->ip - 1; /* 本条指令索引（149 跳回） */
+        frame->sel_type = instr.opcode == 146 ? 1 : 0;
+        if (instr.opcode == 145)
+            return vm_event(ev, instr.opcode, 0, NULL, 0, NULL, 0);
+        break;
+    case 149: /* 跳回最近 SEL_START 重收集（dispatch 0x95：
+                  ip=指令表[this+0x11fc]；未记录时原版初值 0
+                  跳首指令，移植 sel_ip 初值同为 0） */
+        frame->ip = frame->sel_ip;
+        vm->collecting = 0;
+        vm->pending_choice = 0;
         break;
     case 148: { /* SEL_ITEM：文本、标签、[颜色] */
         ogs2_choice *choice;
@@ -1416,7 +1487,9 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             break;
         label[label_len] = '\0';
         memcpy(choice->label, label, label_len + 1);
-        choice->color = 0xA2A2A2; /* type1默认灰，第三参是颜色 */
+        choice->color = frame->sel_type ? 0xA2A2A2u : 0xFAFAFAu;
+        /* FUN_00407020：type0 默认 0xfafafa、type1 默认 0xa2a2a2，
+           第三参是颜色 */
         if (argc >= 3 && counts[2] > 0) {
             int32_t color = 0;
             err = eval_int(vm, scw, args[2], counts[2], &color);
@@ -2122,7 +2195,7 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                 out->if_taken[j] = (uint8_t)(fr->ifs[j].taken != 0);
             }
         }
-        /* 选择肢等待/收集中：顶帧 ip 回退到 SEL_START(146)，读档后
+        /* 选择肢等待/收集中：顶帧 ip 回退到 SEL_START(145/146)，读档后
            重新收集（原版结构体无选择肢状态）。找不到则保持原 ip。 */
         if ((vm->pending_choice || vm->collecting) && vm->frame_count > 0) {
             const ogs2_frame *fr = &vm->frames[vm->frame_count - 1];
@@ -2132,7 +2205,7 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                 ip--;
                 if (ogs2_scw_instr_at(fr->scw, ip, &instr) != OGS2_OK)
                     break;
-                if (instr.opcode == 146) {
+                if (instr.opcode == 145 || instr.opcode == 146) {
                     frames[vm->frame_count - 1].ip = ip;
                     frames[vm->frame_count - 1].ip_offset = instr.offset;
                     break;

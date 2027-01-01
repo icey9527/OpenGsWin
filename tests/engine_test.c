@@ -6021,8 +6021,342 @@ static void test_cold_audio_save(void)
     ogs2_engine_free(e);
     free(scw_a); free(scw_m); free(wav); free(atlas); free(pak);
 }
+
+/* ---------- 冷门 opcode A 组引擎侧（79/80/86/134/145/207/209/211/243） ---------- */
+static void tb_node2(tbuf *b, int kind, int subkind, int32_t value,
+                     uint32_t op)
+{
+    int i;
+    uint8_t h[4] = {(uint8_t)kind, (uint8_t)(kind >> 8),
+                    (uint8_t)subkind, (uint8_t)(subkind >> 8)};
+    tb(b, h, 4);
+    tb32(b, (uint32_t)value);
+    tb32(b, op);
+    for (i = 0; i < 5; i++) tb32(b, 0);
+}
+/* make_scw 的带标签版（79 跳标签用）：labels 为 (名, 指令下标) 对 */
+static uint8_t *make_scw_l(const uint32_t *ops, tbuf *bodies, int count,
+                           const char **strings, int nstr,
+                           const char **label_names,
+                           const int *label_instr, int nlabel,
+                           size_t *out_len)
+{
+    tbuf raw = {0, 0, 0};
+    uint32_t offs[256], str_offs[256], str_lens[256], lab_offs[16];
+    size_t code_off, strings_off, names_off;
+    int i;
+    uint8_t *file;
+    for (i = 0; i < count + nstr + nlabel; i++) {
+        tb32(&raw,0); tb32(&raw,0); tb32(&raw,0); tb32(&raw,0);
+    }
+    code_off = raw.len;
+    for (i = 0; i < count; i++) {
+        offs[i] = (uint32_t)(raw.len - code_off);
+        tb32(&raw, ops[i]);
+        tb32(&raw, 24 + (uint32_t)bodies[i].len);
+        tb32(&raw, 0); tb32(&raw, (uint32_t)i); tb32(&raw, 0); tb32(&raw, 0);
+        tb(&raw, bodies[i].d, bodies[i].len);
+    }
+    strings_off = raw.len;
+    for (i = 0; i < nstr; i++) {
+        size_t l = strlen(strings[i]) + 1;
+        str_offs[i] = (uint32_t)(raw.len - strings_off);
+        str_lens[i] = (uint32_t)l;
+        tb(&raw, strings[i], l);
+    }
+    names_off = raw.len;
+    for (i = 0; i < nlabel; i++) {
+        size_t l = strlen(label_names[i]) + 1;
+        lab_offs[i] = (uint32_t)(raw.len - names_off);
+        tb(&raw, label_names[i], l);
+    }
+    for (i = 0; i < count; i++) memcpy(raw.d + i * 16, &offs[i], 4);
+    for (i = 0; i < nstr; i++) {
+        memcpy(raw.d + (count + i) * 16, &str_offs[i], 4);
+        memcpy(raw.d + (count + i) * 16 + 8, &str_lens[i], 4);
+    }
+    for (i = 0; i < nlabel; i++) {
+        uint8_t *e = raw.d + (count + nstr + i) * 16;
+        uint32_t target = offs[label_instr[i]];
+        memcpy(e, &lab_offs[i], 4);
+        memcpy(e + 4, &target, 4);
+    }
+    file = (uint8_t *)calloc(1, 0xC8 + raw.len);
+    memcpy(file, "SCW for GswSys", 14);
+    {
+        uint32_t v;
+        v = 0x03000003; memcpy(file + 0x10, &v, 4);
+        v = 0; memcpy(file + 0x14, &v, 4);
+        v = (uint32_t)raw.len; memcpy(file + 0x18, &v, 4);
+        memcpy(file + 0x1C, &v, 4);
+        v = 1; memcpy(file + 0x24, &v, 4);
+        v = (uint32_t)count; memcpy(file + 0x28, &v, 4);
+        v = (uint32_t)nstr; memcpy(file + 0x2C, &v, 4);
+        v = (uint32_t)nlabel; memcpy(file + 0x30, &v, 4);
+        v = (uint32_t)(strings_off - code_off); memcpy(file + 0x34, &v, 4);
+        v = (uint32_t)(names_off - strings_off); memcpy(file + 0x38, &v, 4);
+        v = (uint32_t)(raw.len - names_off); memcpy(file + 0x3C, &v, 4);
+    }
+    memcpy(file + 0xC8, raw.d, raw.len);
+    free(raw.d);
+    *out_len = 0xC8 + raw.len;
+    return file;
+}
+static void cold_msg(tbuf *b, int str_idx)
+{
+    tb32(b, (uint32_t)str_idx);
+    tb32(b, 0xFFFFFFFFu);
+}
+static int cold_msg_is(ogs2_engine *e, const char *want)
+{
+    size_t len = 0;
+    const uint8_t *txt = ogs2_engine_msg_text(e, &len);
+    return txt && len == strlen(want) && memcmp(txt, want, len) == 0;
+}
+
+static void test_cold_opcode(void)
+{
+    /* 字符串表：0 hi 1 ok 2 bad 3 BGIMG 4 SPR 5 LA */
+    const char *strs[] = {"hi", "ok", "bad", "BGIMG", "SPR", "LA"};
+    uint32_t ops[16];
+    tbuf bodies[16];
+    int n, i;
+    uint8_t *scw_a, *scw_b, *scw_c, *scw_d, *scw_e, *scw_f, *scw_g;
+    size_t la, lb, lc, ld, le, lf, lg;
+    uint8_t *bg, *spr, *sys;
+    size_t lbg, lspr, lsys;
+    uint8_t *pak;
+    size_t lpak;
+    pak_entry_in entries[16];
+    ogs2_engine *e;
+
+    /* A: SET G51=0; MSG hi; 86 清 backlog; 80 刷时间;
+          IF G51==0 -> MSG bad; MSG ok; END; MSG bad; END */
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 96;
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 8, 1, 51, 0x1D);
+    tb32(&bodies[n], 0x2F);
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 1, 1, 0, 0x1D); n++;
+    ops[n] = 103; cold_msg(&bodies[n], 0); n++;
+    ops[n] = 86; n++;
+    ops[n] = 80; n++;
+    ops[n] = 152; /* IF G51==0 跳到下标 7 */
+    tb32(&bodies[n], (uint32_t)n); tb32(&bodies[n], 0);
+    tb32(&bodies[n], 7); tb32(&bodies[n], 0);
+    tb32(&bodies[n], 0); tb32(&bodies[n], 0);
+    tb32(&bodies[n], 1);
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 8, 1, 51, 0x1D);
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 1, 1, 0, 0x38); /* G51!=0 落入 ok，假跳 bad */
+    tb32(&bodies[n], 1); tb32(&bodies[n], 0); n++;
+    ops[n] = 103; cold_msg(&bodies[n], 1); n++; /* 5 ok */
+    ops[n] = 2; n++;                            /* 6 */
+    ops[n] = 103; cold_msg(&bodies[n], 2); n++; /* 7 bad */
+    ops[n] = 2; n++;
+    scw_a = make_scw(ops, bodies, n, strs, 6, &la);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* B: 79 已超时跳 ok；C: 79 未超时落 bad。
+       77 TIMER_RST; 88 WAIT_ALT 60; 79 ms,LA; MSG bad; END; LA: MSG ok; END */
+    {
+        const char *lab[] = {"LA"};
+        int lab_i[] = {5};
+        memset(bodies, 0, sizeof(bodies)); n = 0;
+        ops[n] = 77; n++;
+        ops[n] = 88; tb_arg_int(&bodies[n], 60); tb_arg_omit(&bodies[n]); n++;
+        ops[n] = 79; tb_arg_int(&bodies[n], 10);
+        tb32(&bodies[n], 1); tb_node2(&bodies[n], 32, 32, 5, 0x1D); n++;
+        ops[n] = 103; cold_msg(&bodies[n], 2); n++;
+        ops[n] = 2; n++;
+        ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+        ops[n] = 2; n++;
+        scw_b = make_scw_l(ops, bodies, n, strs, 6, lab, lab_i, 1, &lb);
+        for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+        memset(bodies, 0, sizeof(bodies)); n = 0;
+        ops[n] = 77; n++;
+        ops[n] = 88; tb_arg_int(&bodies[n], 60); tb_arg_omit(&bodies[n]); n++;
+        ops[n] = 79; tb_arg_int(&bodies[n], 100000);
+        tb32(&bodies[n], 1); tb_node2(&bodies[n], 32, 32, 5, 0x1D); n++;
+        ops[n] = 103; cold_msg(&bodies[n], 2); n++;
+        ops[n] = 2; n++;
+        ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+        ops[n] = 2; n++;
+        scw_c = make_scw_l(ops, bodies, n, strs, 6, lab, lab_i, 1, &lc);
+        for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    }
+
+    /* D: 207 存档画面; MSG ok; END（pak 无 SYSG101，读档模式会失败） */
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 207; n++;
+    ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    scw_d = make_scw(ops, bodies, n, strs, 6, &ld);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    /* E: 209 鉴赏; MSG ok; END */
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 209; n++;
+    ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    scw_e = make_scw(ops, bodies, n, strs, 6, &le);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    /* F: 211 退出确认; MSG ok; END */
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 211; n++;
+    ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    scw_f = make_scw(ops, bodies, n, strs, 6, &lf);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    /* G: BG 蓝; SPRITE slot4 绿; 97 S[4]="SPR"; 134 清 slot4;
+          243 名空 no-op; 145; SEL_ITEM ok->LA; SEL_END; LA: MSG ok; END */
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 118; tb_arg_str(&bodies[n], 3);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]);
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 119; tb_arg_int(&bodies[n], 4); tb_arg_str(&bodies[n], 4);
+    tb_arg_int(&bodies[n], 300); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 97;
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 16, 1, 4, 0x1D);
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 2, 2, 4, 0x2F); n++;
+    ops[n] = 134; n++;
+    ops[n] = 243; tb_arg_int(&bodies[n], 11); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 145; n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 1);
+    tb32(&bodies[n], 1); tb_node2(&bodies[n], 32, 32, 5, 0x1D);
+    tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 147; n++;
+    ops[n] = 103; cold_msg(&bodies[n], 1); n++;
+    ops[n] = 2; n++;
+    {
+        const char *lab[] = {"LA"};
+        int lab_i[] = {8};
+        scw_g = make_scw_l(ops, bodies, n, strs, 6, lab, lab_i, 1, &lg);
+    }
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    spr = make_grp_solid(64, 64, 24, 0, 255, 0, 255, &lspr);
+    sys = make_grp_solid(800, 600, 24, 255, 0, 0, 255, &lsys);
+    entries[0] = (pak_entry_in){"COLDA", scw_a, la};
+    entries[1] = (pak_entry_in){"COLDB", scw_b, lb};
+    entries[2] = (pak_entry_in){"COLDC", scw_c, lc};
+    entries[3] = (pak_entry_in){"COLDD", scw_d, ld};
+    entries[4] = (pak_entry_in){"COLDE", scw_e, le};
+    entries[5] = (pak_entry_in){"COLDF", scw_f, lf};
+    entries[6] = (pak_entry_in){"COLDTG", scw_g, lg};
+    entries[7] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[8] = (pak_entry_in){"SPR", spr, lspr};
+    entries[9] = (pak_entry_in){"SYSG100", sys, lsys};
+    entries[10] = (pak_entry_in){"SYSG102", sys, lsys};
+    entries[11] = (pak_entry_in){"SYSG103", sys, lsys};
+    entries[12] = (pak_entry_in){"SYSG400", sys, lsys};
+    entries[13] = (pak_entry_in){"SYSG401", sys, lsys};
+    entries[14] = (pak_entry_in){"SYSG402", sys, lsys};
+    entries[15] = (pak_entry_in){"SYSG500", sys, lsys};
+    pak = make_pak(entries, 16, &lpak);
+
+    /* A: 86/80 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDA") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    CHECK(cold_msg_is(e, "hi"));
+    CHECK(ogs2_engine_backlog_count(e) == 1);
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 20);
+    ogs2_engine_tap(e, 400, 300);
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 20);
+    CHECK(cold_msg_is(e, "ok")); /* 80 已把 G51 刷成当前月份 */
+    CHECK(ogs2_engine_backlog_count(e) == 1); /* 86 清掉 hi，只剩 ok */
+    ogs2_engine_free(e);
+
+    /* B/C: 79 超时跳 / 未超时不跳 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDB") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    ogs2_engine_update(e, 100);
+    CHECK(cold_msg_is(e, "ok"));
+    ogs2_engine_free(e);
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDC") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    ogs2_engine_update(e, 100);
+    CHECK(cold_msg_is(e, "bad"));
+    ogs2_engine_free(e);
+
+    /* D: 207 存档画面阻塞，取消后继续脚本 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDD") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    CHECK(ogs2_engine_title_active(e) == 1);
+    CHECK(!ogs2_engine_msg_active(e));
+    ogs2_engine_cancel(e, 400, 300);
+    ogs2_engine_update(e, 0);
+    CHECK(ogs2_engine_title_active(e) == 0);
+    CHECK(cold_msg_is(e, "ok"));
+    ogs2_engine_free(e);
+
+    /* E: 209 鉴赏阻塞，取消后继续 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDE") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    CHECK(ogs2_engine_sysg400_active(e));
+    CHECK(!ogs2_engine_msg_active(e));
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 20); /* 入场转场 */
+    ogs2_engine_tap(e, 700, 573); /* 退出 chip */
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 20);
+    CHECK(!ogs2_engine_sysg400_active(e));
+    CHECK(cold_msg_is(e, "ok"));
+    ogs2_engine_free(e);
+
+    /* F: 211 退出确认，点否后继续 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDF") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    CHECK(ogs2_engine_confirm_active(e) == 2);
+    CHECK(!ogs2_engine_msg_active(e));
+    ogs2_engine_tap(e, 418 + 35, 290 + 13); /* 否按钮 */
+    ogs2_engine_update(e, 0);
+    CHECK(ogs2_engine_confirm_active(e) == 0);
+    CHECK(cold_msg_is(e, "ok"));
+    ogs2_engine_free(e);
+
+    /* G: 134 清 S[4] 镜像 / 243 名空 no-op / 145 选择肢 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "COLDTG") == OGS2_OK);
+    ogs2_engine_update(e, 0);
+    {
+        const uint8_t *sv;
+        size_t sv_len = 99;
+        CHECK(ogs2_engine_get_str_var(e, 4, &sv, &sv_len) == OGS2_OK);
+        CHECK(sv_len == 0); /* 134 已清（97 刚写入 SPR） */
+    }
+    CHECK(ogs2_engine_choice_count(e) == 1);
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 20); /* 入场动画 */
+    {
+        int x, y, w, h;
+        ogs2_engine_choice_rect(e, 0, &x, &y, &w, &h);
+        ogs2_engine_hover(e, x + w / 2, y + h / 2);
+        ogs2_engine_tap(e, x + w / 2, y + h / 2);
+    }
+    for (i = 0; i < 120; i++) ogs2_engine_update(e, 20);
+    CHECK(cold_msg_is(e, "ok"));
+    ogs2_engine_free(e);
+
+    free(pak); free(bg); free(spr); free(sys);
+    free(scw_a); free(scw_b); free(scw_c); free(scw_d);
+    free(scw_e); free(scw_f); free(scw_g);
+    printf("cold opcode engine: ok\n");
+}
+
 int main(int argc, char **argv)
 {
+    test_cold_opcode();
     test_cold_audio_save();
     test_auto_backlog();
     test_dialog_audit();
