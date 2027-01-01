@@ -671,13 +671,12 @@ void ogs2_fb_blit_rect_key(ogs2_fb *fb, const ogs2_image *img,
         return;
     for (yy = 0; yy < h; yy++) {
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
-        const uint8_t *sa = img->alpha
-            ? img->alpha + (size_t)(sy + yy) * img->width + sx : NULL;
         uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
         for (xx = 0; xx < w; xx++)
-            /* 色键色或 alpha==0 均透明：混合图集里非色键色的
-               全透明像素也不能以原色盖住下层。 */
-            if (src[xx] != img->colorkey && (!sa || sa[xx] != 0))
+            /* 纯色键（原版 mode 0x10000000）：不看 alpha。
+               SYSG013 等待光标行 alpha 全零、按钮行非零，旧实现
+               alpha==0 跳过使真包光标永不可见。 */
+            if (src[xx] != img->colorkey)
                 dst[xx] = src[xx];
     }
 }

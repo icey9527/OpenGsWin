@@ -425,6 +425,7 @@ struct ogs2_engine {
     size_t msg_page_start;    /* MSG 分页起始显示字符 */
     size_t msg_page_end;      /* MSG 当前页末（满4行等待清屏） */
     int msg_text_index;       /* 当前 MSG 字符串索引 */
+    int msg_opcode;           /* 当前 MSG opcode 103/104（104 强制速度/无光标） */
     /* 已读分表（MSRF.DAT，原版 FUN_00426f80/427180）：每脚本独立
        bitset，name 为大写截断 16B 脚本名，bytes=ceil(字符串总数/8)。
        read_cur 为当前脚本表下标，-1 无。旧全局单表不迁移。 */
@@ -452,6 +453,7 @@ struct ogs2_engine {
         char overlay_name[64]; int has_overlay; int overlay_alpha;
         int window_visible;
         uint8_t *msg; size_t msg_len; int msg_visible;
+        uint8_t *msg_name; size_t msg_name_len;
         int backlog_count; int backlog_next;
     } prev_choice, pending_choice;
     uint32_t image_fail_count; /* 图片加载失败计数（不再静默） */
@@ -1032,7 +1034,9 @@ void ogs2_engine_free(ogs2_engine *eng)
     free(eng->msg_copy);
     free(eng->name_copy);
     free(eng->prev_choice.vm_buf); free(eng->prev_choice.msg);
+    free(eng->prev_choice.msg_name);
     free(eng->pending_choice.vm_buf); free(eng->pending_choice.msg);
+    free(eng->pending_choice.msg_name);
     free(eng->sys_extra);
     free(eng->data_struct);
     ogs2_image_free(&eng->bg);
@@ -1345,10 +1349,12 @@ static void mirror_slot_name(ogs2_engine *eng, int slot, const char *name)
                             strlen(name));
 }
 
+static void msg_page_setup(ogs2_engine *eng);
+static void msg_recompute_total(ogs2_engine *eng);
 /* 上一选择肢快照：pending 在选择入口拍，选中提交为 prev。 */
 static void snap_clear(struct prev_choice_snap *sn)
 {
-    free(sn->vm_buf); free(sn->msg);
+    free(sn->vm_buf); free(sn->msg); free(sn->msg_name);
     memset(sn, 0, sizeof(*sn));
 }
 static void snap_take(ogs2_engine *eng, struct prev_choice_snap *sn)
@@ -1382,6 +1388,13 @@ static void snap_take(ogs2_engine *eng, struct prev_choice_snap *sn)
             memcpy(sn->msg, eng->box.text, eng->box.text_len);
             sn->msg_len = eng->box.text_len;
             sn->msg_visible = eng->box.visible;
+        }
+    }
+    if (eng->box.name && eng->box.name_len) {
+        sn->msg_name = (uint8_t *)malloc(eng->box.name_len);
+        if (sn->msg_name) {
+            memcpy(sn->msg_name, eng->box.name, eng->box.name_len);
+            sn->msg_name_len = eng->box.name_len;
         }
     }
 }
@@ -1429,6 +1442,21 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
             eng->msg_copy_len = sn->msg_len;
             ogs2_textbox_set(&eng->box, eng->msg_copy, sn->msg_len,
                              eng->settings.encoding);
+            free(eng->name_copy); eng->name_copy = NULL;
+            eng->name_copy_len = 0;
+            if (sn->msg_name && sn->msg_name_len) {
+                eng->name_copy = (uint8_t *)malloc(sn->msg_name_len);
+                if (eng->name_copy) {
+                    memcpy(eng->name_copy, sn->msg_name,
+                           sn->msg_name_len);
+                    eng->name_copy_len = sn->msg_name_len;
+                    eng->box.name = eng->name_copy;
+                    eng->box.name_len = sn->msg_name_len;
+                }
+            }
+            eng->msg_opcode = 103;
+            msg_recompute_total(eng);
+            msg_page_setup(eng);
             eng->box.shown_chars = eng->box.total_chars;
             eng->box.visible = sn->msg_visible;
         }
@@ -3438,10 +3466,62 @@ static size_t msg_display_total1(const ogs2_engine *eng)
     }
     return count;
 }
+/* #B 雙流（原版 FUN_00413170 雙緩衝 + FUN_00413620 每 tick
+   雙流各進一字）：第一流=首個 #B 之前，第二流=最後一個 #B
+   之後（再次 #B 覆蓋第二流，中段丟棄）。shown_chars 為並行
+   tick 計數，shown1=min(shown,total1)、shown2=min(shown,total2)；
+   total_chars=max(total1,total2)。 */
+static size_t msg_b_last(const ogs2_engine *eng)
+{
+    size_t i, last;
+    if (!eng->box.text)
+        return 0;
+    last = eng->box.text_len;
+    for (i = 0; i + 1 < eng->box.text_len; i++)
+        if (eng->box.text[i] == '#' && eng->box.text[i + 1] == 'B')
+            last = i;
+    return last;
+}
+static size_t msg_display_count_range(const ogs2_engine *eng,
+                                      size_t from, size_t to)
+{
+    size_t pos = from, count = 0;
+    if (!eng->box.text || to > eng->box.text_len)
+        return 0;
+    while (pos < to) {
+        size_t adv = 1;
+        uint32_t key = ogs2_text_decode_next(eng->settings.encoding,
+                                             eng->box.text + pos,
+                                             to - pos, &adv);
+        pos += adv ? adv : 1;
+        if (pos < to && ogs2_text_is_control(key, eng->box.text[pos])) {
+            pos++;
+            continue;
+        }
+        count++;
+    }
+    return count;
+}
+static void msg_stream_totals(const ogs2_engine *eng,
+                              size_t *t1, size_t *t2)
+{
+    size_t first = msg_stream1_len(eng), last = msg_b_last(eng);
+    *t1 = msg_display_count_range(eng, 0, first);
+    *t2 = last < eng->box.text_len
+              ? msg_display_count_range(eng, last + 2,
+                                        eng->box.text_len)
+              : 0;
+}
+static void msg_recompute_total(ogs2_engine *eng)
+{
+    size_t t1, t2;
+    msg_stream_totals(eng, &t1, &t2);
+    eng->box.total_chars = t1 > t2 ? t1 : t2;
+}
 static size_t msg_page_compute(ogs2_engine *eng, size_t start)
 {
     size_t pos = 0, count = 0, len = msg_stream1_len(eng);
-    int cx = 0, cy = 0;
+    int units = 0, cy = 0; /* 行寬單位：半角1/全角2（原版字節計數） */
     int max_lines = eng->box.name ? 3 : 4;
     while (pos < len) {
         size_t adv = 1;
@@ -3459,7 +3539,7 @@ static size_t msg_page_compute(ogs2_engine *eng, size_t start)
         }
         if (key == '\n') {
             count++;
-            cx = 0;
+            units = 0;
             cy++;
             if (cy >= max_lines)
                 return count;
@@ -3470,15 +3550,17 @@ static size_t msg_page_compute(ogs2_engine *eng, size_t start)
             continue;
         }
         {
-            int step = key < 0x80 ? 12 : 24;
-            if (cx + step > 21 * 24 &&
-                !ogs2_text_is_kinsoku(eng->settings.encoding, key)) {
-                cx = 0;
+            int half = key < 0x80;
+            if (units >= 41 &&
+                !(units < 43 &&
+                  (half ||
+                   ogs2_text_is_kinsoku(eng->settings.encoding, key)))) {
+                units = 0;
                 cy++;
                 if (cy >= max_lines)
                     return count; /* 本字起新页 */
             }
-            cx += step;
+            units += half ? 1 : 2;
             count++;
         }
     }
@@ -3714,7 +3796,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
          合成时无条件 frame_dirty=1，静止等待也每帧全屏重合成
          +壳层重绘，是闪屏/费电根因之一。 */
         int waiting_done = eng->waiting_msg && !eng->window_hidden &&
-            !eng->backlog_active &&
+            !eng->backlog_active && !eng->auto_mode &&
+            eng->msg_opcode != 104 &&
+            !eng->waiting_title && !eng->waiting_book &&
+            !eng->book_retained && !eng->waiting_menu &&
             eng->box.shown_chars >= msg_page_target(eng);
         int f;
         if (waiting_done)
@@ -3912,16 +3997,28 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         msg_finish(eng);
     } else if (eng->waiting_msg) {
         int speed = text_speed_ms(&eng->settings); /* level 单源 */
+        if (eng->auto_mode || eng->msg_opcode == 104)
+            speed = 40; /* 原版強制 level2（FUN_004041a0 case0x67/68） */
         if (eng->skip_mode == 1)
             speed = 0;
-        ogs2_textbox_update(&eng->box, dt_ms, speed);
-        if (eng->box.shown_chars > msg_page_target(eng))
-            eng->box.shown_chars = msg_page_target(eng); /* 分页等待 */
+        int just_done = 0;
+        {
+            int was_done = eng->box.shown_chars >= msg_page_target(eng);
+            ogs2_textbox_update(&eng->box, dt_ms, speed);
+            if (eng->box.shown_chars > msg_page_target(eng))
+                eng->box.shown_chars = msg_page_target(eng);
+            if (!was_done &&
+                eng->box.shown_chars >= msg_page_target(eng)) {
+                eng->msg_auto_ms = 0; /* 定時從打完幀起算 */
+                just_done = 1;
+            }
+        }
         if (eng->box.shown_chars != eng->last_shown) {
             eng->last_shown = eng->box.shown_chars;
             eng->frame_dirty = 1;
         }
-        if (eng->auto_mode && !eng->window_hidden &&
+        if ((eng->auto_mode || eng->msg_opcode == 104) &&
+            !eng->window_hidden &&
             !eng->waiting_book &&
             eng->box.shown_chars >= msg_page_target(eng)) {
             /* 组A 自动等待：表索引 clamp(组A-1)，有语音/无语音两表 */
@@ -3931,8 +4028,10 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             int need;
             if (lvl < 0) lvl = 0;
             if (lvl > 2) lvl = 2;
-            need = eng->msg_has_voice ? voice_ms[lvl] : plain_ms[lvl];
-            eng->msg_auto_ms += (int32_t)dt_ms;
+            need = eng->msg_opcode == 104 ? 2600 /* 0xa28 定時推進 */
+                   : eng->msg_has_voice ? voice_ms[lvl] : plain_ms[lvl];
+            if (!just_done)
+                eng->msg_auto_ms += (int32_t)dt_ms;
             if (eng->msg_auto_ms >= need) {
                 eng->msg_auto_ms = 0;
                 if (msg_advance_page(eng))
@@ -4092,6 +4191,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             if (ev.opcode == 103 || ev.opcode == 104) { /* MSG */
                 ogs2_textbox_set(&eng->box, ev.text, ev.text_len,
                                  eng->settings.encoding);
+                eng->msg_opcode = ev.opcode;
+                msg_recompute_total(eng);
                 eng->window_visible = 1;
                 eng->last_shown = 0;
                 if (ev.text)
@@ -5758,7 +5859,7 @@ size_t len, size_t start, size_t shown, int x0, int y0, uint16_t color,
 int alpha)
 {
 size_t pos = 0, count = 0;
-int cx = 0, cy = 0;
+int cx = 0, cy = 0, units = 0; /* 行寬單位半角1/全角2 */
 while (pos < len && count < shown) {
 size_t adv = 1;
 uint32_t key = ogs2_text_decode_next(eng->settings.encoding,
@@ -5773,6 +5874,7 @@ if (count <= start)
 continue; /* 分页：本页之前的字符不清屏不画 */
 if (key == '\n') {
 cx = 0;
+units = 0;
 cy++;
 continue;
 }
@@ -5781,9 +5883,13 @@ continue;
 {
 int half = key < 0x80; /* 单字节半角步进 12，双字节 24（原版固定步进） */
 int step = half ? 12 : 24;
-if (cx + step > 21 * 24 &&
-    !ogs2_text_is_kinsoku(eng->settings.encoding, key)) {
-cx = 0; /* 禁则字符不落行首，挂在本行末 */
+/* 原版 FUN_004139c0 字節容量：行單位>=41 才考慮換行，
+   <43 且次字半角/禁則不換（半角一行 43、全角 21+禁則掛尾） */
+if (units >= 41 &&
+    !(units < 43 &&
+      (half || ogs2_text_is_kinsoku(eng->settings.encoding, key)))) {
+cx = 0;
+units = 0;
 cy++;
 }
 if (cy >= 4)
@@ -5795,6 +5901,7 @@ step, 24, ogs2_rgb565(32, 32, 32));
 ogs2_text_draw_glyph_alpha(&eng->fb, eng->atlas, key,
 x0 + cx, y0 + cy * 26, step, 24, color, alpha);
 cx += step;
+units += half ? 1 : 2;
 }
 }
 return cy + 1;
@@ -6476,7 +6583,7 @@ ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 160);
 /* 消息窗口：框图 SYSG001 若在 GRP 包则贴，否则半透明黑底。
    WIN_CLR 后框图保留（window_visible），系统画面/菜单不画。
    backlog 保留窗口层：框图/脸图/按钮/文本照画，条目压其上。 */
-if (lower && (eng->window_visible || eng->waiting_msg || eng->box.text) &&
+if (lower && eng->window_visible &&
 !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->window_hidden &&
 !eng->waiting_menu) {
 int drew_win = 0;
@@ -6535,7 +6642,7 @@ if (lower && eng->has_chara && eng->chara_visible && !eng->window_hidden &&
 !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu)
 ogs2_fb_blit_alpha(&eng->fb, &eng->chara, 0,
 OGS2_LOGICAL_H - eng->chara.height, 255);
-if (lower && eng->box.visible && eng->box.text && !eng->window_hidden && !eng->waiting_menu && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
+if (lower && eng->window_visible && eng->box.visible && eng->box.text && !eng->window_hidden && !eng->waiting_menu && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 int x0 = ogs2_engine_msg_text_x(eng);
 uint32_t argb = ogs2_engine_msg_color(eng);
 int dim = eng->confirm_kind ? 96 : 256;
@@ -6543,7 +6650,7 @@ uint16_t color = ogs2_rgb565(((argb >> 16) & 255) * dim / 256,
 ((argb >> 8) & 255) * dim / 256, (argb & 255) * dim / 256);
 int lines = 0;
 if (eng->box.name) { /* 名字行瞬显：【名字】 */
-uint8_t buf[128];
+uint8_t buf[512];
 size_t n = 0;
 if (eng->box.name_len + 8 < sizeof(buf)) {
 /* 按编码写死 */
@@ -6565,6 +6672,8 @@ buf[n++] = 0x81; buf[n++] = 0x7A;
 }
 lines = draw_text_run(eng, buf, n, 0, (size_t)-1,
 x0, TEXT_Y, color);
+} else {
+lines = 1; /* 超長名字不畫但正文仍下移一行 */
 }
 }
 {
@@ -6573,7 +6682,7 @@ const uint8_t *t1 = ogs2_engine_msg_text(eng, &len1);
 const uint8_t *t2 = ogs2_engine_msg_text2(eng, &len2);
 draw_text_run(eng, t1, len1, eng->msg_page_start,
 ogs2_engine_msg_shown1(eng), x0,
-TEXT_Y + (lines? 26: 0), color);
+TEXT_Y + lines * 26, color);
 if (t2) { /* #B 第二流 y=508，独立颜色 */
 uint32_t argb2 = ogs2_engine_msg_color2(eng);
 uint16_t color2 = ogs2_rgb565(((argb2 >> 16) & 255) * dim / 256,
@@ -6583,7 +6692,7 @@ TEXT_Y2, color2);
 }
 }
 }
-if (lower && eng->waiting_msg && eng->window_visible && !eng->window_hidden && !eng->backlog_active && eng->box.shown_chars >= msg_page_target(eng)) {
+if (lower && eng->waiting_msg && eng->window_visible && !eng->window_hidden && !eng->backlog_active && !eng->auto_mode && eng->msg_opcode != 104 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained && !eng->waiting_menu && eng->box.shown_chars >= msg_page_target(eng)) {
 /* 等待光标（复逆确证）：图 SYSG013（FUN_004110e0 加载到
 this+0x110），FUN_00411fa0 汇编 dst=(0x2b2,0x21c)=(690,540)
 右下角、src=(帧*25,0) 25x25、模式 0x10000000 色键、每 6 tick
@@ -6727,24 +6836,6 @@ static size_t msg_b_split(const ogs2_engine *eng)
     return eng->box.text_len;
 }
 
-static size_t display_count(const ogs2_engine *eng,
-                            const uint8_t *text, size_t len)
-{
-    size_t pos = 0, count = 0;
-    while (pos < len) {
-        size_t adv = 1;
-        uint32_t key = ogs2_text_decode_next(eng->settings.encoding,
-                                             text + pos, len - pos, &adv);
-        pos += adv ? adv : 1;
-        if (pos < len && ogs2_text_is_control(key, text[pos])) {
-            pos++;
-            continue;
-        }
-        count++;
-    }
-    return count;
-}
-
 const uint8_t *ogs2_engine_msg_text(const ogs2_engine *eng, size_t *len)
 {
 if (len)
@@ -6754,7 +6845,8 @@ return eng->box.text;
 
 const uint8_t *ogs2_engine_msg_text2(const ogs2_engine *eng, size_t *len)
 {
-    size_t split = msg_b_split(eng);
+    /* 第二流取最後一個 #B 之後（再次 #B 覆蓋，FUN_00413170） */
+    size_t split = msg_b_last(eng);
     if (!eng->box.text || split >= eng->box.text_len) {
         if (len)
             *len = 0;
@@ -6767,8 +6859,9 @@ const uint8_t *ogs2_engine_msg_text2(const ogs2_engine *eng, size_t *len)
 
 size_t ogs2_engine_msg_shown1(const ogs2_engine *eng)
 {
-    size_t total1 = display_count(eng, eng->box.text, msg_b_split(eng));
-    return eng->box.shown_chars < total1 ? eng->box.shown_chars : total1;
+    size_t t1, t2;
+    msg_stream_totals(eng, &t1, &t2);
+    return eng->box.shown_chars < t1 ? eng->box.shown_chars : t1;
 }
 
 size_t ogs2_engine_msg_page_start(const ogs2_engine *eng)
@@ -6778,9 +6871,10 @@ size_t ogs2_engine_msg_page_start(const ogs2_engine *eng)
 
 size_t ogs2_engine_msg_shown2(const ogs2_engine *eng)
 {
-    size_t total1 = display_count(eng, eng->box.text, msg_b_split(eng));
-    return eng->box.shown_chars > total1
-               ? eng->box.shown_chars - total1 : 0;
+    /* 並行逐字：第二流與第一流同 tick 推進（FUN_00413620） */
+    size_t t1, t2;
+    msg_stream_totals(eng, &t1, &t2);
+    return eng->box.shown_chars < t2 ? eng->box.shown_chars : t2;
 }
 
 const uint8_t *ogs2_engine_msg_name(const ogs2_engine *eng, size_t *len)
@@ -7424,6 +7518,8 @@ static ogs2_err engine_load_legacy(ogs2_engine *eng,
     if (eng->msg_copy_len > 0) {
         ogs2_textbox_set(&eng->box, eng->msg_copy, eng->msg_copy_len,
                          eng->settings.encoding);
+        eng->msg_opcode = 103;
+        msg_recompute_total(eng);
         if (eng->name_copy_len > 0) {
             eng->box.name = eng->name_copy;
             eng->box.name_len = eng->name_copy_len;
@@ -9176,6 +9272,8 @@ static ogs2_err orig_data_load(ogs2_engine *eng, const uint8_t *buf,
             eng->msg_copy_len = blen;
             ogs2_textbox_set(&eng->box, eng->msg_copy, eng->msg_copy_len,
                              eng->settings.encoding);
+            eng->msg_opcode = 103;
+            msg_recompute_total(eng);
             eng->box.shown_chars = eng->box.total_chars;
             msg_page_setup(eng);
             while (!msg_page_is_last(eng) &&
