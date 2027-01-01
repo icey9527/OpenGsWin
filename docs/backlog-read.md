@@ -7,7 +7,7 @@
 - 条目环形 200（FUN_00414790/14910）：text 384B / voice 32B /
   文本索引 / 语音索引，head 环绕覆盖最旧。预处理
   FUN_00413170+4133c0：#B 切第二流后拼接（分隔串 DAT_0045fb48
-  未确证，用 '\n'）、#N/#M 展开名字输入名（this+0x6a0/0x6b0，
+  exe .data 实读 "\n" 确证）、#N/#M 展开名字输入名（this+0x6a0/0x6b0，
   `ogs2_engine_set_player_names`，未设为空）、#D/#S 原版消费
   脚本后续节点（全角数字/字符串），本游戏不用且 VM 事件无此
   操作数，展开为空标注；其余 #X 保留（#F 绘制剥）。截断
@@ -29,6 +29,23 @@
 - 存档序列化 backlog 本体由另一路负责；本路只做内存呈现与
   条目结构，load 后置去重标志。合并时注意条目结构已改为
   固定环形数组（原 malloc 数组已删）。
+
+## AUTO 与 backlog（2027-01-01 专项）
+
+- 记录时机：MSG 到达即入环（FUN_00409860 调 FUN_00414790），
+  auto/skip 推进同理；逐字中途进 backlog 可见当前句全文。
+- auto 定时墙钟：FUN_004041a0 case 0x6c/0x6d 用 timeGetTime
+  时间戳（start this+0x393ac、need this+0x393b0），backlog
+  处理 FUN_0040c970 在 MSG switch 前 return 冻结画面但不重置
+  时间戳——backlog 里待的时间计入 auto 等待，待久退出即推进
+  （已修：armed 时 backlog 期间累积 msg_auto_ms；等语音阶段
+  定时未启动则不计）。语音在 backlog 期间继续播，重播占语音
+  通道、auto 等其播完（原版同通道）。
+- 门控不对称是原版：skip 谓词 FUN_0040fee0 含 backlog 位
+  this+0x1c 挡，auto 谓词 FUN_0040ff10 不含——backlog 中可
+  开关 auto、不可开 skip。btn3 进入只查条数>1
+  （FUN_0040d180）+窗口按钮总门，滚轮上另查窗口可见/非转场。
+- 读档/重置清 msg_auto_armed（防无 auto 自动推进）。
 
 ## 已读分表 MSRF.DAT
 

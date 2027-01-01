@@ -879,7 +879,8 @@ static void clear_load_transient(ogs2_engine *eng)
     eng->effect_flag = 0; eng->effect_progress = 0;
     eng->effect_end = 0; eng->effect_step = 0; eng->effect_accum_ms = 0;
     eng->effect_opt2 = 0;
-    eng->msg_has_voice = 0; eng->msg_auto_ms = 0; eng->pause_ms = -1;
+    eng->msg_has_voice = 0; eng->msg_auto_ms = 0; eng->msg_auto_armed = 0;
+    eng->pause_ms = -1;
     eng->desc_mode = 0; eng->menu_default_desc_len = 0;
     eng->menu_default_desc[0] = 0;
     for (i = 0; i < 7; i++) eng->win_btn_state[i] = 0;
@@ -3633,7 +3634,7 @@ static int backlog_shown(const ogs2_engine *eng, int index)
 }
 /* MSG 预处理（原版 FUN_00413170 双缓冲 + FUN_004133c0 拼接）：
    #B 切第二流（再次 #B 覆盖第二流），拼接分隔串 DAT_0045fb48
-   未确证，此处用 '\n'；#N/#M 展开名字输入名；#D/#S 原版消费脚本
+   （exe .data 实读为 "\n"，确证）；#N/#M 展开名字输入名；#D/#S 原版消费脚本
    后续节点求值（全角数字/字符串），本游戏不用且 VM 事件无此
    操作数，展开为空并标注；其余 #X 原样保留（#F 绘制时剥）。
    结果截断 383B+NUL（原版 strncpy 0x180）。 */
@@ -3682,7 +3683,7 @@ static void backlog_preprocess(ogs2_engine *eng, const uint8_t *text,
         for (k = 0; k < n1 && o < 383; k++)
             out[o++] = buf1[k];
         if (n2 > 0 && o < 383)
-            out[o++] = '\n'; /* 分隔串未确证 */
+            out[o++] = '\n'; /* DAT_0045fb48="\n" 确证 */
         for (k = 0; k < n2 && o < 383; k++)
             out[o++] = buf2[k];
         out[o] = '\0';
@@ -3917,6 +3918,14 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         }
         return;
     }
+    if (eng->backlog_active && eng->msg_auto_armed)
+        /* 原版 auto 定时是 timeGetTime 墙钟（FUN_004041a0 case
+           0x6c/0x6d：start=0x393ac、need=0x393b0），backlog
+           处理 FUN_0040c970 在 MSG switch 前 return 冻结画面，
+           但不重置时间戳：backlog 里待的时间计入 auto 等待，
+           待久了退出即推进。定时未启动（等语音）则不计，退出后
+           语音已完才起表。 */
+        eng->msg_auto_ms += (int32_t)dt_ms;
     if (eng->waiting_title || eng->confirm_kind || eng->backlog_active)
         return;
     if (eng->movie_active) {

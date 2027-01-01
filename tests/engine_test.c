@@ -5529,8 +5529,56 @@ static void test_dialog_audit(void)
     free(bg); free(cur); free(pak);
 }
 
+/* auto+backlog: 原版 auto 定時 timeGetTime 牆鐘, backlog 期間
+   計入等待 (FUN_004041a0 case0x6c/0x6d + FUN_0040c970 凍結
+   畫面不重置時間戳); 待久退出即推進。 */
+static void test_auto_backlog(void)
+{
+    const char *strs[3] = {"Hi", "Yo", "End"};
+    uint32_t ops[4]; tbuf bodies[4];
+    uint8_t *scw, *pak; size_t l1, lpak;
+    pak_entry_in entries[1]; int n = 0, i;
+    const uint8_t *t; size_t tl = 0;
+    memset(bodies, 0, sizeof(bodies));
+    for (i = 0; i < 3; i++) {
+        ops[n] = 103; tb32(&bodies[n], (uint32_t)i);
+        tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    }
+    ops[n] = 2; n++;
+    scw = make_scw(ops, bodies, n, strs, 3, &l1);
+    for (i = 0; i < 4; i++) free(bodies[i].d);
+    entries[0] = (pak_entry_in){"AB1", scw, l1};
+    pak = make_pak(entries, 1, &lpak);
+    {
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "AB1") == OGS2_OK);
+        ogs2_engine_update(e, 16); /* Hi 到達, backlog=1 */
+        ogs2_engine_tap(e, 400, 300);
+        ogs2_engine_update(e, 16); /* Yo 到達, backlog=2 */
+        CHECK(ogs2_engine_backlog_count(e) == 2);
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        ogs2_engine_update(e, 16); /* 定時啟動 armed */
+        CHECK(ogs2_engine_command(e, 5) == 1); /* 進 backlog */
+        CHECK(ogs2_engine_backlog_active(e));
+        ogs2_engine_update(e, 2000); /* backlog 內待 2s > need1500 */
+        t = ogs2_engine_msg_text(e, &tl);
+        CHECK(tl == 2 && t[0] == 'Y'); /* 凍結畫面未推進 */
+        ogs2_engine_cancel(e, 400, 300); /* 右鍵退出 */
+        CHECK(!ogs2_engine_backlog_active(e));
+        ogs2_engine_update(e, 16); /* 牆鐘到期即推進到 End */
+        ogs2_engine_update(e, 16);
+        t = ogs2_engine_msg_text(e, &tl);
+        CHECK(tl == 3 && t[0] == 'E');
+        ogs2_engine_free(e);
+    }
+    free(scw); free(pak);
+}
+
 int main(int argc, char **argv)
 {
+    test_auto_backlog();
     test_dialog_audit();
     test_secondary_paths();
     test_lifecycle2();
