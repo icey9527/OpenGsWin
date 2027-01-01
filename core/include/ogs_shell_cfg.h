@@ -1,9 +1,16 @@
-/* 壳系统菜单语言 + opengswin.cfg 持久化（移植壳设置专用，
-   不塞原版 System.sav/存档）。菜单语言默认中文，可在系统
-   菜单里切中文/日文/英文，存 cfg 的 menu_language=zh|ja|en。
-   编码/缩放/全屏等壳设置同存此 cfg（旧 opengswin.ini 兼容读）。 */
+/* 壳系统菜单 + opengswin.cfg 持久化（移植壳设置专用）。
+   六项同存此 cfg：encoding=0|1|2（CP932/CP936/UTF-8，仅用户
+   手动改过才写，缺键走 chs.pak 自动 CP936 > game.ini > CP932）、
+   text_speed_level=0..3、scale=0|1（整数倍/等比铺满）、
+   volume=0..100、fullscreen=0|1（桌面；手机恒全屏不写）、
+   menu_language=zh|ja|en（默认中文）。
+   速度/音量同时镜像进原版 System.sav config 260/268 保 PC
+   互通；读回时 cfg 优先于 System.sav（壳菜单改的值重启不丢），
+   原版设置画面改速度/音量经 system_write_cb 同步刷新 cfg，
+   两边不打架。旧 opengswin.ini 兼容读（桌面逐键兜底）。 */
 #ifndef OGS_SHELL_CFG_H
 #define OGS_SHELL_CFG_H
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -122,5 +129,70 @@ static int ogs_cfg_get_int(const char *text, const char *key, int dflt)
 {
     char buf[32];
     return ogs_cfg_get(text, key, buf, sizeof(buf)) ? atoi(buf) : dflt;
+}
+
+/* 壳设置六项；-1=缺键/无效（不覆盖现值）。各端同键同义，
+   解析/格式化单源，防各端手写 fprintf 漂移丢键。 */
+typedef struct {
+    int encoding;         /* 0 CP932 / 1 CP936 / 2 UTF-8 */
+    int text_speed_level; /* 0..3（0/20/40/60 ms/字） */
+    int scale;            /* 0 整数倍 / 1 等比铺满 */
+    int volume;           /* 0..100 */
+    int fullscreen;       /* 0/1，手机恒全屏为 -1 不写 */
+    int menu_language;    /* OGS_MENU_LANG_* */
+} ogs_shell_cfg;
+
+static void ogs_shell_cfg_init(ogs_shell_cfg *cfg)
+{
+    cfg->encoding = cfg->text_speed_level = cfg->scale = -1;
+    cfg->volume = cfg->fullscreen = cfg->menu_language = -1;
+}
+/* 逐键合并解析（桌面 ini 先读 cfg 覆盖靠多次调用）；无效值丢弃 */
+static void ogs_shell_cfg_parse(const char *text, ogs_shell_cfg *cfg)
+{
+    char buf[32];
+    int v;
+    if (!text || !cfg) return;
+    v = ogs_cfg_get_int(text, "encoding", -1);
+    if (v >= 0 && v <= 2) cfg->encoding = v;
+    v = ogs_cfg_get_int(text, "text_speed_level", -1);
+    if (v >= 0 && v <= 3) cfg->text_speed_level = v;
+    v = ogs_cfg_get_int(text, "scale", -1);
+    if (v == 0 || v == 1) cfg->scale = v;
+    v = ogs_cfg_get_int(text, "volume", -1);
+    if (v >= 0 && v <= 100) cfg->volume = v;
+    v = ogs_cfg_get_int(text, "fullscreen", -1);
+    if (v >= 0) cfg->fullscreen = v != 0;
+    if (ogs_cfg_get(text, "menu_language", buf, sizeof(buf)))
+        cfg->menu_language = ogs_menu_lang_from_code(buf);
+}
+/* 写出全部已设键（-1 跳过）；返回字节数，缓冲不足返回 -1 */
+static int ogs_shell_cfg_format(const ogs_shell_cfg *cfg,
+                                char *out, int out_size)
+{
+    int n = 0;
+    if (!cfg || !out || out_size < 2) return -1;
+    out[0] = '\0';
+#define OGS_CFG_PUT(...) do { \
+        int w = snprintf(out + n, (size_t)(out_size - n), __VA_ARGS__); \
+        if (w < 0 || w >= out_size - n) return -1; \
+        n += w; \
+    } while (0)
+    OGS_CFG_PUT("# OpenGsWin shell settings\n");
+    if (cfg->encoding >= 0 && cfg->encoding <= 2)
+        OGS_CFG_PUT("encoding=%d\n", cfg->encoding);
+    if (cfg->text_speed_level >= 0 && cfg->text_speed_level <= 3)
+        OGS_CFG_PUT("text_speed_level=%d\n", cfg->text_speed_level);
+    if (cfg->scale == 0 || cfg->scale == 1)
+        OGS_CFG_PUT("scale=%d\n", cfg->scale);
+    if (cfg->volume >= 0 && cfg->volume <= 100)
+        OGS_CFG_PUT("volume=%d\n", cfg->volume);
+    if (cfg->fullscreen >= 0)
+        OGS_CFG_PUT("fullscreen=%d\n", cfg->fullscreen ? 1 : 0);
+    if (cfg->menu_language >= 0)
+        OGS_CFG_PUT("menu_language=%s\n",
+                    ogs_menu_lang_code(cfg->menu_language));
+#undef OGS_CFG_PUT
+    return n;
 }
 #endif

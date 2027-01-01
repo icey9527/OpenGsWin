@@ -114,6 +114,15 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y);
    画面间直接切换（原版顶部菜单），存档需 BTN_EN 允许。 */
 int ogs2_engine_command(ogs2_engine *eng, int cmd);
 int ogs2_engine_backlog_active(const ogs2_engine *eng);
+/* 触屏模式（iOS/安卓壳开启，桌面鼠标保持原版语义）：backlog
+   单指下滑到最新即退出、点空白退出、箭头/滚动条命中扩张、
+   长按取消落在 chip/选择肢/窗口按钮上不误触发。呈现不变。 */
+void ogs2_engine_set_touch_mode(ogs2_engine *eng, int on);
+int ogs2_engine_touch_mode(const ogs2_engine *eng);
+/* backlog 页偏移（0=最新）；拖动中（backlog 滚动条/TITLE_B
+   滑杆）供壳层抬手时抑制下滑/点按结算。 */
+int ogs2_engine_backlog_page(const ogs2_engine *eng);
+int ogs2_engine_dragging(const ogs2_engine *eng);
 /* backlog 当前页 3 条（index 0 上=最旧，2 下=最新；原版
    FUN_0040d1d0 条目数组 [prevprev,prev,current]）。文本已预处理
    展开 #B/#N/#D/#S/#M 并截断 384B。无条目返回 0。 */
