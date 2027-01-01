@@ -385,11 +385,16 @@ static void test_extreme_and_mask(void)
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(fb.px[0] == 0x001F);
     /* 中间帧 LUT（0x430c50）：progress=128,soft=64 时 m=127 全新、
-       m=160（k=33）t=123 近半、m=192（k=65>=64）全旧；
+       m=128（k=1）t=255-floor(255/64)=252 近全新（ceil 公式给
+       251，汇编 idiv 向零截断确证 floor）、m=160（k=33）
+       t=124 近半、m=192（k=65>=64）全旧；
        旧公式在 m=128 即全旧，爬升区错位一个 softness */
     for (i = 0; i < 16; i++) mask.index[i] = 127;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(fb.px[0] == 0x001F);
+    for (i = 0; i < 16; i++) mask.index[i] = 128;
+    ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
+    CHECK(((fb.px[0] >> 11) & 31) == 0 && (fb.px[0] & 31) >= 30);
     for (i = 0; i < 16; i++) mask.index[i] = 160;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(((fb.px[0] >> 11) & 31) >= 14 &&

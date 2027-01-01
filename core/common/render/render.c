@@ -887,13 +887,16 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
                 m = (r + g + bl) / 3;
             }
             /* 掩膜 LUT（mode 0x80001 虚表+0x20 实现 0x430c50 建表、
-               worker 0x433c90 查表）：progress=cur(1..255) 时
-               m<cur 全新画面；m=cur-1+k（k>=1）alpha 索引
-               255-ceil(255k/softness)，k>=softness 为旧画面。
-               即爬升区在 m∈[cur,cur+softness)，旧公式
-               (progress-m)*255/softness 把爬升区错放在
-               [cur-softness,cur)。cur=256 原版委托不透明贴新
-               画面，终态全亮；cur=0 不绘制。 */
+               worker 0x433c90 查表，2027-01-01 汇编逐指令复核）：
+               progress=cur(1..255) 时 m<cur 全新画面（LUT 前 cur-1
+               项填 255，m=cur-1 爬升首项亦 255）；m=cur-1+k
+               （1<=k<softness）建表循环 ecx=-255k、idiv softness
+               向零截断再 dec，即 alpha=255-floor(255k/softness)
+               （旧移植写 ceil，爬升区每像素差 1）；k>=softness
+               填 0 旧画面。softness 原版钳 0..511，=0 时爬升循环
+               不跑、硬边（m<cur 全新其余全旧），此处钳 >=1 后
+               k>=1 即 t=0 等价。cur=256 原版委托不透明贴新画面，
+               终态全亮；cur=0 不绘制。 */
             if (progress <= 0)
                 t = 0;
             else if (progress >= 256)
@@ -905,7 +908,7 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
                 else if (k >= softness)
                     t = 0;
                 else
-                    t = 255 - (255 * k + softness - 1) / softness;
+                    t = 255 - 255 * k / softness;
             }
             dst->px[i] = t == 0 ? a->px[i]
                          : t == 255 ? b->px[i]
