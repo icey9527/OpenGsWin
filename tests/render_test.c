@@ -164,17 +164,22 @@ static ogs2_image solid_image(int w, int h, uint8_t r, uint8_t g, uint8_t b,
 
 static void test_edge_alpha(void)
 {
-    /* T001/LBGA030 752x400：按原版对比图量测的长渐隐与压角曲线。 */
+    /* T001/LBGA030 752x400：Wine 原版截图反推的椭圆渐隐曲线。
+       原版量测 alpha：中心行 x=25/50/75 约 0.14/0.63/0.98，
+       中心列 y=30/50/70 约 0.27/0.73/0.98。 */
     ogs2_image img = solid_image(752, 400, 255, 255, 255, 255);
     CHECK(ogs2_image_add_edge_alpha(&img) == 1);
     CHECK(img.alpha != NULL && img.has_alpha);
-    CHECK(img.alpha[200 * 752] == 0);
+    CHECK(img.alpha[200 * 752] <= 5);
     CHECK(img.alpha[200 * 752 + 376] == 255);
-    CHECK(img.alpha[200 * 752 + 75] >= 80 &&
-          img.alpha[200 * 752 + 75] <= 120);
+    CHECK(img.alpha[200 * 752 + 50] >= 120 &&
+          img.alpha[200 * 752 + 50] <= 170);
+    CHECK(img.alpha[200 * 752 + 75] >= 200);
     CHECK(img.alpha[200 * 752 + 170] == 255);
-    CHECK(img.alpha[55 * 752 + 376] >= 110 &&
-          img.alpha[55 * 752 + 376] <= 145);
+    CHECK(img.alpha[50 * 752 + 376] >= 170 &&
+          img.alpha[50 * 752 + 376] <= 220);
+    CHECK(img.alpha[30 * 752 + 376] >= 40 &&
+          img.alpha[30 * 752 + 376] <= 90);
     CHECK(img.alpha[60 * 752 + 75] < img.alpha[200 * 752 + 75] / 2);
     ogs2_image_free(&img);
 }

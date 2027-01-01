@@ -142,12 +142,13 @@ ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
     return OGS2_OK;
 }
 
-/* BG_FADE overlay 四边渐隐 alpha：原版 alpha 平面生成 worker 在
-   伪 C 缺失段（vtable+0x30=0x430fb0 只拷贝 alpha 平面），曲线
-   按用户原版对比图逐像素量测 T001/LBGA030 亮度包络定标：
-   横向渐隐 170px、纵向 110px smoothstep 相乘（x=100 处约
-   0.42、y=80 处约 0.57，与原版 0.45/0.55 吻合；旧 75/55
-   矩形感明显，用户真机两次反馈不对）。 */
+/* BG_FADE overlay 椭圆渐隐 alpha：2027-01-01 Wine 原版实跑
+   T001/LBGA030 截图与源图逐像素比值反推 alpha 平面，拟合
+   alpha=smoothstep(2*(1-q2))，q2=(dx/rx)^2+(dy/ry)^2，
+   rx=380/752*w、ry=185/400*h（752x400 时 MAE 0.015；旧四边
+   170/110 smoothstep 乘积 MAE 0.081，侧边过暗）。原版 alpha
+   平面生成 worker 在伪 C 缺失段（vtable+0x30=0x430fb0 只把
+   alpha 平面拷入像素高字节再混合），公式为量测拟合非确证。 */
 int ogs2_image_add_edge_alpha(ogs2_image *img)
 {
     size_t pixels;
@@ -165,23 +166,30 @@ int ogs2_image_add_edge_alpha(ogs2_image *img)
         return 0;
     memcpy(px, img->px, pixels * 2);
     alpha = (uint8_t *)(px + pixels);
-    for (y = 0; y < img->height; y++) {
-        int dy = y < img->height - 1 - y ? y : img->height - 1 - y;
-        int fy = dy * 255 / 110;
-        if (fy > 255)
-            fy = 255;
-        fy = fy * fy * (765 - 2 * fy) / 65025; /* smoothstep */
-        for (x = 0; x < img->width; x++) {
-            int dx = x < img->width - 1 - x ? x : img->width - 1 - x;
-            int fx = dx * 255 / 170;
-            if (fx > 255)
-                fx = 255;
-            fx = fx * fx * (765 - 2 * fx) / 65025;
-            {
-                int a = fx * fy / 255;
-                /* 再过一层 smoothstep 压角部，椭圆感（原版角部
-                   比四边乘积更暗，对比图量测） */
-                a = a * a * (765 - 2 * a) / 65025;
+    {
+        /* rx/ry 按 752x400 定标比例缩放；q2 以 1/256 定点计算：
+           dx2=(2x-(w-1))，rx2=2*rx=760/752*w，项=(dx2/rx2)^2。 */
+        int rx2 = img->width * 760 / 752;
+        int ry2 = img->height * 370 / 400;
+        if (rx2 <= 0)
+            rx2 = 1;
+        if (ry2 <= 0)
+            ry2 = 1;
+        for (y = 0; y < img->height; y++) {
+            int dy2 = 2 * y - (img->height - 1);
+            int qy = dy2 * dy2 * 256 / (ry2 * ry2);
+            for (x = 0; x < img->width; x++) {
+                int dx2 = 2 * x - (img->width - 1);
+                int q2 = dx2 * dx2 * 256 / (rx2 * rx2) + qy;
+                /* t=2*(1-q2/256)，以 0..255 表示：t255=2*(256-q2) */
+                int t = 2 * (256 - q2);
+                int a;
+                if (t <= 0)
+                    a = 0;
+                else if (t >= 255)
+                    a = 255;
+                else
+                    a = t * t * (765 - 2 * t) / 65025; /* smoothstep */
                 alpha[(size_t)y * (size_t)img->width + x] = (uint8_t)a;
             }
         }

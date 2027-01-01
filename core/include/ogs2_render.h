@@ -30,9 +30,8 @@ typedef struct ogs2_image {
 ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img);
 void ogs2_image_free(ogs2_image *img);
 /* BG_FADE 覆盖层（LBG* 752x400 8bpp 无 alpha）原版呈椭圆暗角：
-   四边渐隐 alpha（2027-01-01 原版对比图亮度包络复测：
-   横向 170px、纵向 110px smoothstep 相乘后再 smoothstep
-   压角；旧 75/55px 矩形感明显，用户真机反馈后更正）。
+   椭圆渐隐 alpha=smoothstep(2*(1-q2))（2027-01-01 Wine 原版
+   T001 截图与源图逐像素比值反推拟合，见 render.c）。
    已有 alpha 平面时不动。返回 1 成功/已有，0 失败。 */
 int ogs2_image_add_edge_alpha(ogs2_image *img);
 
