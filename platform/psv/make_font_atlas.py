@@ -49,7 +49,8 @@ def main():
             continue
         seen.add(key)
         img = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(img).text((0, 0), ch, font=font, fill=255)
+        ImageDraw.Draw(img).text((0, 0), ch, font=font, fill=255,
+                                  anchor="lt")  # 顶对齐，防 ascender 溢出裁底
         entries.append((key, img.tobytes()))
     entries.sort(key=lambda e: e[0])
     with open(out, "wb") as f:

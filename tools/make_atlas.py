@@ -31,7 +31,8 @@ def main():
         if k is None:
             continue
         img = Image.new('L', (w, h), 0)
-        ImageDraw.Draw(img).text((0, 0), ch, font=font, fill=255)
+        ImageDraw.Draw(img).text((0, 0), ch, font=font, fill=255,
+                                  anchor="lt")  # 顶对齐，防 ascender 溢出裁底
         entries.append((k, img.tobytes()))
     entries.sort(key=lambda e: e[0])
     with open(a.out, 'wb') as f:
