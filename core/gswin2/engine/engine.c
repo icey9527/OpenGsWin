@@ -390,6 +390,7 @@ struct ogs2_engine {
     int backlog_hover; /* 悬停条目 0..2，-1 无（原版 0x39b98） */
     int backlog_ev;    /* 进入时 EV 背景（条目 x=150，否则 210） */
     int backlog_dedup_next; /* 读档后首条去重（原版 e40/FUN_00414860） */
+    int touch_mode;
     int backlog_drag;       /* 滚动条拖动中（原版 FUN_0040ced0/cf60） */
     int backlog_hold_dir;   /* 箭头按住：-1 向旧 +1 向新 0 无 */
     int backlog_hold_accum_ms;
@@ -6593,6 +6594,15 @@ void ogs2_engine_wheel(ogs2_engine *eng, int dir, int x, int y)
         eng->waiting_pause = 0;
 }
 int ogs2_engine_backlog_active(const ogs2_engine *eng){ return eng ? eng->backlog_active : 0; }
+void ogs2_engine_set_touch_mode(ogs2_engine *eng, int on)
+{ if (eng) eng->touch_mode = on != 0; }
+int ogs2_engine_touch_mode(const ogs2_engine *eng)
+{ return eng ? eng->touch_mode : 0; }
+int ogs2_engine_backlog_page(const ogs2_engine *eng)
+{ return eng ? eng->backlog_page : 0; }
+int ogs2_engine_dragging(const ogs2_engine *eng)
+{ return eng && (eng->backlog_drag || eng->slider_drag >= 0 ||
+                 eng->slider_hold >= 0); }
 int ogs2_engine_window_hidden(const ogs2_engine *eng){ return eng ? eng->window_hidden : 0; }
 int ogs2_engine_msg_visible(const ogs2_engine *eng){
     return eng && eng->box.visible && eng->box.text && !eng->window_hidden &&
