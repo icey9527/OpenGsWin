@@ -63,6 +63,20 @@
 #include "font_ascii.h"
 #include "font_menu_cjk.h"
 
+#ifdef __PS2__
+/* EE 无 __sync 原子内建（链接缺 __sync_lock_test_and_set_4）：
+   单核 + 锁只护短临界区，用 volatile 读写顶替。SDL 音频线程
+   与主线程同在 EE 上分时，抢占窗口极小；真机若音频卡死再
+   换 DisableIntc 版。 */
+int __sync_lock_test_and_set_4(volatile int *ptr, int value)
+{
+    int old = *ptr;
+    *ptr = value;
+    return old;
+}
+void __sync_lock_release_4(volatile int *ptr) { *ptr = 0; }
+#endif
+
 #define MAX_PAKS 64
 
 typedef struct {

@@ -57,4 +57,9 @@ target_compile_options(${PROJECT_NAME}.elf PRIVATE
   -O2 -std=c99 -Wall -Wextra)
 # SDL2::SDL2 静态库的传递依赖（gsKit/pad/audsrv 等）由其
 # CMake config 带入；m 兜底。
+# SDL2main 提供 PS2 的 main（IOP 复位+文件系统驱动加载后调
+# SDL_main）；没有这个目标时退回只链 SDL2
+if(TARGET SDL2::SDL2main)
+  target_link_libraries(${PROJECT_NAME}.elf PRIVATE SDL2::SDL2main)
+endif()
 target_link_libraries(${PROJECT_NAME}.elf PRIVATE SDL2::SDL2 m)
