@@ -1177,6 +1177,11 @@ void ogs2_engine_free(ogs2_engine *eng)
     free(eng->prev_choice.msg_name);
     free(eng->pending_choice.vm_buf); free(eng->pending_choice.msg);
     free(eng->pending_choice.msg_name);
+    for (i = 0; i < 200; i++) {
+        free(eng->backlog_snap[i].vm_buf);
+        free(eng->backlog_snap[i].msg);
+        free(eng->backlog_snap[i].msg_name);
+    }
     free(eng->sys_extra);
     free(eng->data_struct);
     ogs2_image_free(&eng->bg);
