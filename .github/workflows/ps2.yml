@@ -1,0 +1,66 @@
+name: PS2
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
+  workflow_dispatch:
+concurrency:
+  group: ps2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ps2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container: ps2dev/ps2dev:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup dependencies
+        run: |
+          apk update
+          apk add cmake gmp mpc1 mpfr4 ninja pkgconf make git \
+            python3 py3-pillow font-noto-cjk zip
+      - name: Ensure SDL2 (build from source if not in ports)
+        run: |
+          if [ -f "$PS2DEV/ports/lib/cmake/SDL2/SDL2Config.cmake" ] || \
+             [ -f "$PS2DEV/ports/lib64/cmake/SDL2/SDL2Config.cmake" ]; then
+            echo "SDL2 already in ports"
+          else
+            git clone --depth 1 --branch SDL2 \
+              https://github.com/libsdl-org/SDL.git /tmp/SDL
+            cmake -S /tmp/SDL -B /tmp/SDL/build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE=$PS2DEV/share/ps2dev.cmake \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=$PS2DEV/ports
+            cmake --build /tmp/SDL/build --parallel
+            cmake --install /tmp/SDL/build
+          fi
+          ls "$PS2DEV/ports/lib/cmake/SDL2/" || \
+            ls "$PS2DEV/ports/lib64/cmake/SDL2/"
+      - name: Generate CP936 font atlas (same as PSV)
+        run: |
+          mkdir -p build/ps2
+          FONT=$(ls /usr/share/fonts/noto/NotoSansCJK-Regular.ttc \
+                    /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+                    2>/dev/null | head -1)
+          echo "font: $FONT"
+          python3 platform/psv/make_font_atlas.py "$FONT" \
+            build/ps2/font.atlas
+          ls -la build/ps2/font.atlas
+      - name: Build ELF (ps2dev)
+        run: |
+          cmake -B build/ps2 -S platform/ps2 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$PS2DEV/share/ps2dev.cmake
+          cmake --build build/ps2 --parallel
+          ls -la build/ps2/OpenGsWin.elf
+          file build/ps2/OpenGsWin.elf || true
+      - name: Package zip (ELF + font.atlas + README)
+        run: |
+          mkdir -p build/ps2/pkg/OpenGsWin
+          cp build/ps2/OpenGsWin.elf build/ps2/font.atlas \
+             platform/ps2/README.md build/ps2/pkg/OpenGsWin/
+          cd build/ps2/pkg && zip -r ../OpenGsWin-ps2.zip OpenGsWin
+          ls -la ../OpenGsWin-ps2.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGsWin-ps2
+          path: build/ps2/OpenGsWin-ps2.zip
+          if-no-files-found: error
