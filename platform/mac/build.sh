@@ -24,7 +24,7 @@ for arch in $ARCHS; do
     out="build/mac/OpenGsWin.$arch"
     echo "== $arch (macosx-version-min=$minver) =="
     # shellcheck disable=SC2086
-    $CC -O2 -Wall -Wextra -Icore/include \
+    $CC -Os -Wall -Wextra -Icore/include \
         -arch "$arch" -mmacosx-version-min="$minver" \
         $CORE platform/mac/main.m \
         -framework Cocoa -framework AudioToolbox -lm \
@@ -42,6 +42,7 @@ else
     cp $SLICES "$APP/Contents/MacOS/OpenGsWin"
 fi
 chmod +x "$APP/Contents/MacOS/OpenGsWin"
+strip "$APP/Contents/MacOS/OpenGsWin" || true
 cp platform/mac/Info.plist "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 # ad-hoc 签名：arm64 切片无签名无法运行，lipo 后需重签
