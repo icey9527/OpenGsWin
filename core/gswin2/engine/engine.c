@@ -244,6 +244,8 @@ struct ogs2_engine {
     int confirm_hover;      /* 0 是 1 否，-1 无 */
     int confirm_cursor;     /* 方向光标 0/1，hover 清除时保留（初值0） */
     int confirm_switch_bright; /* e2/e3 互切：面板矩形快照 alpha160 混回 */
+    int confirm_entering;   /* effect83 压暗渐变中，面板未出现 */
+    int effect_snapshot_fb; /* 下次转场快照取整帧 fb（含压暗/面板） */
     ogs2_image confirm_img; /* SYSG500 */
     int has_confirm_img;
     int exit_requested;     /* 退出确认是：壳层据此结束（原版 WM_CLOSE） */
@@ -2088,6 +2090,12 @@ static void effect_snapshot_display(ogs2_engine *eng, int keep_prev)
 {
     if (keep_prev)
         return;
+    if (eng->effect_snapshot_fb) {
+        eng->effect_snapshot_fb = 0;
+        memcpy(eng->prev_fb.px, eng->fb.px,
+               (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
+        return;
+    }
     if (eng->frame_gen == 0)
         ogs2_fb_clear(&eng->prev_fb, 0); /* 尚无显示帧：原版显示面为空 */
     else
@@ -2391,6 +2399,23 @@ static void start_effect_opt(ogs2_engine *eng, int type, int flag,
 static void start_effect(ogs2_engine *eng, int type, int flag)
 {
     start_effect_opt(eng, type, flag, 0, -1);
+}
+
+/* 系统画面进出转场（原版 effect18 交叉淡化）：TITLE_A/B/鉴赏
+   idx2 步长16 约400ms，确认框否回游戏 idx3 步长32 约200ms。
+   此前移植整屏硬切，是按钮点击后太直愣的主因。 */
+static void system_transition(ogs2_engine *eng, int opt3)
+{
+    start_effect_opt(eng, 18, -1, 0, opt3);
+}
+static void close_title_transition(ogs2_engine *eng)
+{
+    eng->waiting_title = 0;
+    eng->title_save_mode = 0;
+    eng->title_hover = -1;
+    eng->slider_drag = -1;
+    eng->frame_dirty = 1;
+    system_transition(eng, 2);
 }
 
 /* 脚本 EFFECT 类 flag 冷门归一化：原版只有 flag==1 恢复窗口
@@ -2917,6 +2942,7 @@ static int open_title_a(ogs2_engine *eng, int save_mode)
     eng->title_hover = -1;
     eng->win_btn_hover = 0;
     eng->waiting_title = 1; eng->frame_dirty = 1;
+    system_transition(eng, 2); /* 入场 effect18 idx2 */
     { int codes[32]; /* chip 光标初值0=首槽位（读档首已有档） */
       eng->title_cursor = title_cursor_codes(eng, codes) ? codes[0] : 100; }
     return 1;
@@ -2949,6 +2975,7 @@ static int open_title_b(ogs2_engine *eng)
     eng->title_staged = eng->settings;
     eng->title_staged_valid = 1;
     eng->waiting_title = 2; eng->frame_dirty = 1;
+    system_transition(eng, 2); /* 入场 effect18 idx2 */
     return 1;
 }
 static void apply_title_b(ogs2_engine *eng)
@@ -3034,6 +3061,11 @@ static int open_confirm(ogs2_engine *eng, int kind)
     eng->confirm_cursor = 0;
     eng->win_btn_hover = 0;
     eng->frame_dirty = 1;
+    if (!eng->confirm_switch_bright) {
+        /* 入场 effect83 idx3 步长32 约125ms 压暗后才出面板 */
+        start_effect_opt(eng, 83, -1, 0, 3);
+        eng->confirm_entering = eng->effect_type == 83;
+    }
     return 1;
 }
 /* 确认否：重新进入上一画面并重置其瞬时态（TITLE_A 清确认槽/
@@ -3042,7 +3074,10 @@ static void confirm_no(ogs2_engine *eng)
 {
     int prev_title = eng->waiting_title;
     int save_mode = eng->title_save_mode;
+    if (!prev_title)
+        (void)ogs2_engine_frame(eng); /* 快照压暗+面板整帧供淡回 */
     eng->confirm_kind = 0;
+    eng->confirm_entering = 0;
     eng->confirm_switch_bright = 0;
     eng->confirm_hover = -1;
     if (prev_title == 1) {
@@ -3057,6 +3092,8 @@ static void confirm_no(ogs2_engine *eng)
         }
     } else {
         clear_title_transient(eng);
+        eng->effect_snapshot_fb = 1;
+        system_transition(eng, 3); /* 否回游戏 effect18 idx3 */
     }
     eng->frame_dirty = 1;
 }
@@ -3099,8 +3136,9 @@ static void confirm_tap(ogs2_engine *eng, int x, int y)
 }
 static void draw_confirm(ogs2_engine *eng)
 {
-    if (!eng->confirm_kind || !eng->has_confirm_img)
-        return;
+    if (!eng->confirm_kind || !eng->has_confirm_img ||
+        eng->confirm_entering)
+        return; /* 压暗渐变完才出面板（原版） */
     /* 压暗在 ogs2_engine_frame 场景层后、窗口层前完成：
        原版对比图 SYSG001 金框/按钮/等待光标保持亮色，只有
        背景与正文灰显；整帧压暗会把金框峰值压到约 90（原版
@@ -4467,9 +4505,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
     if (eng->title_save_stay_until &&
         eng->elapsed_ms >= eng->title_save_stay_until) {
         eng->title_save_stay_until = 0;
-        eng->waiting_title = 0;
-        eng->title_save_mode = 0;
-        eng->frame_dirty = 1;
+        close_title_transition(eng);
     }
     if (eng->book_fade_until && eng->elapsed_ms >= eng->book_fade_until) {
         eng->book_fade_until = 0;
@@ -4561,8 +4597,28 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
         eng->msg_auto_ms += (int32_t)dt_ms;
     if (eng->backlog_active)
         backlog_hold_step(eng, dt_ms);
-    if (eng->waiting_title == 2 && !eng->confirm_kind)
+    if (eng->waiting_title == 2 && !eng->confirm_kind &&
+        eng->effect_type < 0)
         slider_hold_step(eng, dt_ms);
+    if ((eng->waiting_title || eng->confirm_kind) &&
+        eng->effect_type >= 0) {
+        /* 系统画面进出转场步进（40fps/25ms，线性）：此前
+           waiting_title 直接 return 把 effect 冻结，硬切 */
+        eng->effect_accum_ms =
+            accum_add_cap(eng->effect_accum_ms, dt_ms, 275);
+        if (eng->effect_accum_ms >= 25) {
+            eng->effect_accum_ms -= 25;
+            eng->effect_progress += eng->effect_step;
+            eng->frame_dirty = 1;
+        }
+        if (eng->effect_progress >= eng->effect_end) {
+            eng->effect_type = -1;
+            eng->effect_progress = 0;
+            eng->confirm_entering = 0;
+            eng->frame_dirty = 1;
+        }
+        return;
+    }
     if (eng->waiting_title || eng->confirm_kind || eng->backlog_active)
         return;
     if (eng->movie_active) {
@@ -5432,10 +5488,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
     int i;
     if (eng->title_save_stay_until) { /* 存后停留：点按立即退出 */
         eng->title_save_stay_until = 0;
-        eng->waiting_title = 0;
-        eng->title_save_mode = 0;
-        eng->title_hover = -1;
-        eng->slider_drag = -1;
+        close_title_transition(eng);
         return;
     }
     if (eng->title_confirm_slot >= 0) {
@@ -5461,9 +5514,11 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
                 play_ui_se(eng, "SSE001");
                 eng->waiting_title = 0;
                 ogs2_engine_apply_volume(eng);
+                system_transition(eng, 2);
             } else {
                 set_status(eng, "[save] load failed");
                 eng->waiting_title = 0; /* 读失败退出画面 */
+                system_transition(eng, 2);
             }
         } else if (in_rect(x, y, 418, 290, 70, 27)) {
             eng->title_hover = -1;
@@ -5486,10 +5541,7 @@ static void title_a_tap(ogs2_engine *eng, int x, int y)
     if (in_rect(x, y, 626, 504, 68, 22)) { /* 返回 */
         eng->title_cursor = 100;
         play_ui_se(eng, "SSE002");
-        eng->waiting_title = 0;
-        eng->title_save_mode = 0;
-        eng->title_hover = -1;
-        eng->slider_drag = -1;
+        close_title_transition(eng);
         return;
     }
     for (i = 0; i < 20; i++) {
@@ -5806,9 +5858,7 @@ static void title_b_tap(ogs2_engine *eng, int x, int y)
         eng->title_cursor = 60;
         apply_title_b(eng);
         play_ui_se(eng, "SSE001");
-        eng->waiting_title = 0;
-        eng->title_hover = -1;
-        eng->slider_drag = -1;
+        close_title_transition(eng);
     }
 }
 
@@ -6046,7 +6096,7 @@ static int sysg400_open(ogs2_engine *eng)
     (void)ogs2_engine_frame(eng); /* 快照当前画面供转场 */
     eng->sysg400_active = 1;
     eng->win_btn_state[4] = 2;
-    start_effect(eng, 18, -1);
+    system_transition(eng, 2); /* 鉴赏 idx2 步长16 */
     play_ui_se(eng, "SSE003");
     eng->frame_dirty = 1;
     return 1;
@@ -6061,7 +6111,7 @@ static void sysg400_close(ogs2_engine *eng)
     eng->sysg_desc_alpha = 0;
     eng->win_btn_hover = 0;
     eng->win_btn_state[4] = 0;
-    start_effect(eng, 18, -1);
+    system_transition(eng, 2); /* 鉴赏 idx2 步长16 */
     play_ui_se(eng, "SSE002");
     eng->frame_dirty = 1;
 }
@@ -6157,6 +6207,9 @@ eng->force_unread = 0; /* 确认键清小键盘0锁存（原版 0x201） */
 eng->frame_dirty = 1;
 if (!eng->waiting_title && !eng->confirm_kind)
     eng->onkey_idle_ms = eng->elapsed_ms;
+if (eng->effect_type >= 0 &&
+    (eng->waiting_title || eng->confirm_kind))
+    return; /* 系统画面转场期不输入（原版） */
 if (eng->confirm_kind) { confirm_tap(eng, x, y); return; }
 if (eng->window_fade_dir && !eng->waiting_title &&
     !eng->sysg400_active && !eng->backlog_active) {
@@ -6379,6 +6432,9 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
     eng->frame_dirty = 1;
     if (!eng->waiting_title && !eng->confirm_kind)
         eng->onkey_idle_ms = eng->elapsed_ms; /* 游戏模式 idle 重置 */
+    if (eng->effect_type >= 0 &&
+        (eng->waiting_title || eng->confirm_kind))
+        return; /* 转场期取消无效 */
     if (eng->confirm_kind) { /* 右键=否（原版 bit1） */
         play_ui_se(eng, "SSE002");
         confirm_no(eng);
@@ -6403,10 +6459,8 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
         if (eng->title_save_stay_until)
             return; /* 存后停留 state10 只认 confirm/超时，右键无效 */
         play_ui_se(eng, "SSE002");
-        eng->waiting_title = 0; eng->title_save_mode = 0;
         eng->title_staged_valid = 0;
-        eng->title_hover = -1;
-        eng->slider_drag = -1; /* 拖动中取消不留 drag/预览 */
+        close_title_transition(eng); /* 拖动中取消不留 drag/预览 */
         return;
     }
     if (eng->waiting_book) return;
@@ -7581,7 +7635,7 @@ effect_rect_restore_outside(eng);
    effect_snapshot_display。 */
 memcpy(eng->scene_fb.px, eng->fb.px,
 (size_t)OGS2_LOGICAL_W * OGS2_LOGICAL_H * sizeof(uint16_t));
-if (eng->confirm_kind && eng->has_confirm_img)
+if (eng->confirm_kind && eng->has_confirm_img && !eng->confirm_entering)
 /* EFFECT 83：黑色 alpha=160，场景保留 96/256。窗口框/按钮/
    脸图/等待光标随后重绘不压暗；正文由下方颜色乘 96/256。 */
 ogs2_fb_blend_color(&eng->fb, &eng->fb, 0, 160);
@@ -8637,6 +8691,9 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
         eng->last_hover_y = y;
         eng->onkey_idle_ms = eng->elapsed_ms;
     }
+    if (eng->effect_type >= 0 &&
+        (eng->waiting_title || eng->confirm_kind))
+        return; /* 转场期悬停冻结 */
     if (eng->confirm_kind) {
         int hov = in_rect(x, y, 316, 290, 60, 27) ? 0
                 : in_rect(x, y, 418, 290, 70, 27) ? 1 : -1;
@@ -8993,6 +9050,9 @@ int ogs2_engine_cursor_move(ogs2_engine *eng, int dir)
     if (!eng || eng->done || !dir)
         return 0;
     dir = dir > 0 ? 1 : -1;
+    if (eng->effect_type >= 0 &&
+        (eng->waiting_title || eng->confirm_kind))
+        return 1; /* 系统画面转场期光标冻结 */
     /* 方向光标原版语义（FUN_004163c0/16400）：chip 对象 cursor
        初值0、hover 移出保留，prev/next 相对 cursor 环绕并 warp。
        故无 hover 时下=1、上=末项，不是下=首项。 */

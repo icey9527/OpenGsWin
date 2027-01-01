@@ -10,6 +10,8 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { \
     printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+/* 系统画面进出转场 settle：effect18 16帧/83 5帧，25ms步进 */
+static void settle_sys(ogs2_engine *e) { int k; for (k = 0; k < 24; k++) ogs2_engine_update(e, 25); }
 
 /* 原版 System.sav G 段读写（测试用）：解 LZSS+XOR 段取 G[idx]，
    或改值后重编码整文件（返回新缓冲，调用方 free 并更新 size）。 */
@@ -674,6 +676,7 @@ static void test_layers(void)
         CHECK(ogs2_engine_start_script(e, "T8") == OGS2_OK);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_title_active(e) == 2);
+        settle_sys(e); /* 入场转场 */
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 540, 125) == ogs2_rgb565(255, 0, 255)); /* 滑块 */
         ogs2_engine_tap(e, 346, 125); /* 轨道 tap 只步进1不跳值 */
@@ -730,6 +733,7 @@ static void test_layers(void)
         CHECK(ogs2_engine_start_script(e, "T10") == OGS2_OK);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_title_active(e) == 1);
+        settle_sys(e);
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 200, 200) == ogs2_rgb565(255, 0, 255)); /* 面板 */
         /* 章节条色键：纯青条=色键色，透出面板品红（旧不透明误画青） */
@@ -1018,6 +1022,12 @@ static void test_ghidra(void)
             CHECK(ogs2_engine_start_script(e, "GTB") == OGS2_OK);
             ogs2_engine_update(e, 16);
             CHECK(ogs2_engine_title_active(e) == 2);
+            { const ogs2_fb *fb = ogs2_engine_frame(e);
+              /* 入场 effect18 中途：滑块品红与底图蓝混合，非纯色硬切 */
+              CHECK(px_at(fb, 540, 125) != ogs2_rgb565(255, 0, 255)); }
+            settle_sys(e);
+            { const ogs2_fb *fb = ogs2_engine_frame(e);
+              CHECK(px_at(fb, 540, 125) == ogs2_rgb565(255, 0, 255)); }
             st = ogs2_engine_settings(e);
             CHECK(st->bgm_enabled == 1 && st->auto_speed_level == 2);
             ogs2_engine_tap(e, 679, 168); /* BGM 开关入暂存 */
@@ -1029,7 +1039,10 @@ static void test_ghidra(void)
             ogs2_engine_cancel(e, 400, 300);      /* 右键取消丢弃 */
             CHECK(ogs2_engine_title_active(e) == 0);
             CHECK(st->bgm_enabled == 1 && st->auto_speed_level == 2);
-            ogs2_engine_command(e, 3);            /* 重开设置 */
+            settle_sys(e);                        /* 退出转场（脚本随之结束） */
+            CHECK(ogs2_engine_start_script(e, "GTB") == OGS2_OK);
+            ogs2_engine_update(e, 16);            /* 重开设置 */
+            settle_sys(e);
             CHECK(ogs2_engine_title_active(e) == 2);
             ogs2_engine_tap(e, 679, 168);
             ogs2_engine_tap(e, 400, 304);
@@ -1050,38 +1063,56 @@ static void test_ghidra(void)
             CHECK(ogs2_engine_start_script(e, "GMSG") == OGS2_OK);
             ogs2_engine_update(e, 16);
             CHECK(ogs2_engine_command(e, 1) == 0); /* BTN_EN 未置 */
+            settle_sys(e);
             ogs2_engine_free(e);
             e = ogs2_engine_new();
             CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
             CHECK(ogs2_engine_start_script(e, "GHELLO") == OGS2_OK);
             ogs2_engine_update(e, 16);
             CHECK(ogs2_engine_command(e, 4) == 1);
+            { const ogs2_fb *fb = ogs2_engine_frame(e);
+              /* effect83 压暗中面板未出现 */
+              CHECK(px_at(fb, 220, 170) != ogs2_rgb565(255, 0, 255)); }
+            settle_sys(e);
             CHECK(ogs2_engine_confirm_active(e) == 1);
             CHECK(ogs2_engine_command(e, 4) == 0);
+            settle_sys(e);
             fb = ogs2_engine_frame(e);
             CHECK(px_at(fb, 220, 170) == ogs2_rgb565(255, 0, 255));
             ogs2_engine_tap(e, 100, 100);
             CHECK(ogs2_engine_confirm_active(e) == 1);
             ogs2_engine_cancel(e, 400, 300);
             CHECK(ogs2_engine_confirm_active(e) == 0);
+            settle_sys(e); /* 否淡回 */
             CHECK(ogs2_engine_command(e, 3) == 1);
+            settle_sys(e);
             CHECK(ogs2_engine_title_active(e) == 2);
             CHECK(ogs2_engine_command(e, 3) == 0);
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 4) == 1);
+            settle_sys(e);
             ogs2_engine_tap(e, 453, 303); /* 否：底层设置保留 */
             CHECK(ogs2_engine_confirm_active(e) == 0);
             CHECK(ogs2_engine_title_active(e) == 2);
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 2) == 1);
+            settle_sys(e);
             CHECK(ogs2_engine_title_active(e) == 1);
             CHECK(ogs2_engine_command(e, 2) == 0);
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 1) == 1);
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 1) == 0);
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 11) == 1);
+            settle_sys(e);
             CHECK(ogs2_engine_confirm_active(e) == 2);
             ogs2_engine_tap(e, 453, 303);
             CHECK(ogs2_engine_confirm_active(e) == 0);
             CHECK(!ogs2_engine_exit_requested(e));
+            settle_sys(e);
             CHECK(ogs2_engine_command(e, 11) == 1);
+            settle_sys(e);
             ogs2_engine_tap(e, 346, 303); /* 是 */
             CHECK(ogs2_engine_exit_requested(e));
             CHECK(ogs2_engine_done(e));
@@ -1097,13 +1128,16 @@ static void test_ghidra(void)
             ogs2_engine_update(e, 16);
             test_write_count = 0; test_write_slot = -1;
             ogs2_engine_command(e, 1);            /* 存档画面 SYSG100 */
+            settle_sys(e);
             CHECK(ogs2_engine_title_active(e) == 1);
             ogs2_engine_tap(e, 200, 199);         /* 槽1 空：直存停留32帧 */
             CHECK(test_write_count == 1 && test_write_slot == 1);
             CHECK(ogs2_engine_title_active(e) == 1);
             ogs2_engine_tap(e, 400, 300);         /* 点按再退出 */
             CHECK(ogs2_engine_title_active(e) == 0);
+            settle_sys(e);
             ogs2_engine_command(e, 1);
+            settle_sys(e);
             ogs2_engine_tap(e, 200, 165);         /* 槽0 有档：确认框 */
             CHECK(test_write_count == 1);
             CHECK(ogs2_engine_title_active(e) == 1);
@@ -1427,6 +1461,7 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_choice_count(e) == 2);
             CHECK(ogs2_engine_choice_factor(e, 0) < 256); /* 入场缩放 */
             CHECK(ogs2_engine_command(e, 1) == 0);        /* 选择中挡命令 */
+            settle_sys(e);
             for (k = 0; k < 50; k++) ogs2_engine_update(e, 20);
             CHECK(ogs2_engine_choice_factor(e, 0) == 256);
             CHECK(ogs2_engine_choice_confirm(e) == 0);    /* 无 hover 不选 */
@@ -1507,6 +1542,7 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_start_script(e, "BTB") == OGS2_OK);
             ogs2_engine_update(e, 16);
             CHECK(ogs2_engine_title_active(e) == 2);
+            settle_sys(e);
             ogs2_engine_tap(e, 410, 260); /* 全屏侧 */
             CHECK(ogs2_engine_settings(e)->fullscreen == 1); /* 即时 */
             ogs2_engine_cancel(e, 400, 300);
@@ -3657,19 +3693,24 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_start_script(e, "UIMSG") == OGS2_OK);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_command(e, 1) == 1);       /* 进存档 */
+        settle_sys(e);
         CHECK(ogs2_engine_title_active(e) == 1);
         CHECK(ogs2_engine_command(e, 1) == 0);       /* 同画面挡 */
+        settle_sys(e);
         ogs2_engine_hover(e, 732, 210);              /* 页签1 hover（当前页0不在chip集） */
         ogs2_engine_hover(e, 400, 60);               /* 移出保留 cursor */
         CHECK(ogs2_engine_cursor_move(e, 1) == 1);   /* 下->页签2 */
         CHECK(ogs2_engine_cursor_confirm(e) == 1);   /* 切页2 */
         CHECK(ogs2_engine_command(e, 3) == 1);       /* 互切设置 */
+        settle_sys(e);
         CHECK(ogs2_engine_title_active(e) == 2);
         CHECK(ogs2_engine_command(e, 3) == 0);
+        settle_sys(e);
         /* 滑杆拖动中开确认框：press 不重开、hover 不改值 */
         ogs2_engine_press(e, 465, 125);
         vol0 = ogs2_engine_settings(e)->volume;
         CHECK(ogs2_engine_command(e, 4) == 1);       /* 回标题确认 */
+        settle_sys(e);
         CHECK(ogs2_engine_confirm_active(e) == 1);
         ogs2_engine_press(e, 586, 125);              /* 确认框下 press */
         ogs2_engine_hover(e, 586, 125);
@@ -3682,10 +3723,14 @@ static void test_ui_state_machine(void)
         ogs2_engine_cancel(e, 400, 300);
         CHECK(ogs2_engine_confirm_active(e) == 0);
         CHECK(ogs2_engine_title_active(e) == 2);     /* 返回上一画面 */
+        settle_sys(e);
         CHECK(ogs2_engine_command(e, 11) == 1);      /* 退出确认互切 */
+        settle_sys(e);
         CHECK(ogs2_engine_confirm_active(e) == 2);
         CHECK(ogs2_engine_command(e, 11) == 0);      /* 同框挡 */
+        settle_sys(e);
         CHECK(ogs2_engine_command(e, 1) == 1);       /* 确认框切存档 */
+        settle_sys(e);
         CHECK(ogs2_engine_confirm_active(e) == 0);
         CHECK(ogs2_engine_title_active(e) == 1);
         /* 空槽存 -> 停留：右键/方向/hover 无效，点按退出 */
@@ -3698,14 +3743,18 @@ static void test_ui_state_machine(void)
         ogs2_engine_hover(e, 660, 515);
         ogs2_engine_tap(e, 400, 300);                /* 点按退出停留 */
         CHECK(ogs2_engine_title_active(e) == 0);
+        settle_sys(e);
         CHECK(ogs2_engine_msg_active(e));
         CHECK(ogs2_engine_command(e, 1) == 1);
+        settle_sys(e);
         ogs2_engine_tap(e, 200, 165);
         CHECK(test_write_count == 2);
         CHECK(ogs2_engine_cursor_confirm(e) == 1);
         CHECK(ogs2_engine_title_active(e) == 0);
+        settle_sys(e);
         /* 再进读档：确认槽方向/取消只关框/返回退出 */
         CHECK(ogs2_engine_command(e, 2) == 1);
+        settle_sys(e);
         ogs2_engine_tap(e, 730, 140);                /* 页码保留2,切回页0 */
         ogs2_engine_tap(e, 200, 165);                /* 槽0 有档->确认框 */
         CHECK(ogs2_engine_cursor_move(e, -1) == 1);  /* cursor是上->否 */
@@ -3768,6 +3817,7 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_start_script(e, "UIMSG") == OGS2_OK);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_command(e, 3) == 1);      /* 设置 */
+        settle_sys(e);
         /* 主音量+ 按住：步长1x4帧后2（v204->205 press,208,210） */
         ogs2_engine_press(e, 619, 125);
         for (k = 0; k < 3; k++) ogs2_engine_update(e, 20);
@@ -3790,6 +3840,7 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_cursor_confirm(e) == 1);  /* 单选A 值3 */
         ogs2_engine_cancel(e, 400, 300);            /* 丢弃暂存退出 */
         CHECK(ogs2_engine_title_active(e) == 0);
+        settle_sys(e);
         /* 窗口淡出/淡入：隐藏态立即置位，淡变中点按反向恢复 */
         CHECK(ogs2_engine_msg_visible(e));
         CHECK(ogs2_engine_command(e, 6) == 1);      /* 隐藏淡出 */
@@ -3928,6 +3979,7 @@ static void test_ui_state_machine(void)
         txt = ogs2_engine_msg_text(e, &txt_len);
         CHECK(txt != NULL && txt_len == 2 && txt[1] == '1'); /* M1 */
         CHECK(ogs2_engine_command(e, 3) == 1);       /* 进设置冻结 */
+        settle_sys(e);
         ogs2_engine_update(e, 500);                  /* 超时不触发 */
         CHECK(ogs2_engine_title_active(e) == 2);
         ogs2_engine_tap(e, 400, 300);                /* 系统画面点按不触发 */
@@ -4141,6 +4193,7 @@ static void test_input_audit(void)
         CHECK(ogs2_engine_command(e, 13) == 0); /* Ctrl 挡 flags 谓词 */
         ogs2_engine_set_ctrl_skip(e, 0);
         CHECK(ogs2_engine_command(e, 4) == 1);  /* 回标题确认 */
+        settle_sys(e);
         CHECK(ogs2_engine_cursor_confirm(e) == 0); /* 无 hover 不选 */
         ogs2_engine_wheel(e, 1, 400, 300);      /* 光标下->否 */
         CHECK(ogs2_engine_cursor_confirm(e) == 1);
@@ -4199,6 +4252,7 @@ static void test_input_audit(void)
         CHECK(ogs2_engine_start_script(e, "ITB") == OGS2_OK);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_title_active(e) == 2);
+        settle_sys(e);
         CHECK(ogs2_engine_cursor_move(e, 1) == 1);
         CHECK(ogs2_engine_cursor_confirm(e) == 1); /* cursor初值首控件,下->次控件暂存 */
         ogs2_engine_cancel(e, 400, 300);           /* 丢弃暂存退出 */
@@ -4435,10 +4489,12 @@ static void test_secondary_paths(void)
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_backlog_count(e) == 1);
         CHECK(ogs2_engine_command(e, 4) == 1);
+        settle_sys(e);
         ogs2_engine_tap(e, 346, 303); /* 是：回标题 */
         CHECK(strcmp(ogs2_engine_script_name(e), "TITLE") == 0);
         CHECK(ogs2_engine_backlog_count(e) == 0);
         CHECK(ogs2_engine_command(e, 1) == 0); /* btn_enabled 已清 */
+        settle_sys(e);
         ogs2_engine_update(e, 16);
         CHECK(ogs2_engine_msg_active(e)); /* 再进 TITLE 正常推进 */
         ogs2_engine_free(e);
@@ -4460,6 +4516,7 @@ static void test_secondary_paths(void)
         CHECK(ogs2_engine_load(e, save, written) == OGS2_OK);
         CHECK(ogs2_engine_skip_mode(e) == 0);
         CHECK(ogs2_engine_command(e, 1) == 0); /* btn 读档清 */
+        settle_sys(e);
         CHECK(ogs2_engine_system_save(e, NULL, 0, &sz) == OGS2_OK);
         sys = (uint8_t *)malloc(sz);
         CHECK(ogs2_engine_system_save(e, sys, sz, &sz) == OGS2_OK);
@@ -4492,19 +4549,26 @@ static void test_secondary_paths(void)
         ogs2_engine_update(e, 16);
         st = ogs2_engine_settings(e);
         CHECK(ogs2_engine_command(e, 3) == 1);
+        settle_sys(e);
         CHECK(ogs2_engine_title_active(e) == 2);
         ogs2_engine_tap(e, 679, 168); /* BGM 入暂存关 */
         CHECK(ogs2_engine_command(e, 4) == 1);
+        settle_sys(e);
         CHECK(ogs2_engine_confirm_active(e) == 1);
         ogs2_engine_tap(e, 453, 303); /* 否：重进设置 */
         CHECK(ogs2_engine_confirm_active(e) == 0);
         CHECK(ogs2_engine_title_active(e) == 2);
+        settle_sys(e);
         ogs2_engine_tap(e, 682, 556); /* 确认应用（暂存已重置） */
         CHECK(st->bgm_enabled == 1);
+        settle_sys(e);
         CHECK(ogs2_engine_command(e, 3) == 1);
+        settle_sys(e);
         CHECK(ogs2_engine_command(e, 2) == 1); /* 互切读档 */
+        settle_sys(e);
         CHECK(ogs2_engine_title_active(e) == 1);
         CHECK(ogs2_engine_command(e, 3) == 1); /* 互切设置 */
+        settle_sys(e);
         CHECK(ogs2_engine_title_active(e) == 2);
         ogs2_engine_free(e);
     }
@@ -4765,6 +4829,7 @@ static void test_lifecycle2(void)
         ogs2_engine_update(e, 16);
         test_write_count = 0; test_sys_write_count = 0;
         CHECK(ogs2_engine_command(e, 1) == 1); /* 存档画面 */
+        settle_sys(e);
         ogs2_engine_tap(e, 200, 165);          /* 空槽存 */
         CHECK(test_write_count == 1);
         CHECK(test_sys_write_count == 1);
@@ -5609,6 +5674,7 @@ static void test_dialog_audit(void)
         CHECK(px_at(fb, 700, 550) != ogs2_rgb565(255, 0, 0));
         CHECK(ogs2_engine_toggle_auto(e) == 1);
         CHECK(ogs2_engine_command(e, 3) == 1); /* TITLE_B */
+        settle_sys(e);
         fb = ogs2_engine_frame(e);
         CHECK(px_at(fb, 700, 550) != ogs2_rgb565(255, 0, 0));
         ogs2_engine_free(e);
@@ -6292,7 +6358,9 @@ static void test_cold_opcode(void)
     ogs2_engine_update(e, 0);
     CHECK(ogs2_engine_title_active(e) == 1);
     CHECK(!ogs2_engine_msg_active(e));
+    settle_sys(e);
     ogs2_engine_cancel(e, 400, 300);
+    settle_sys(e);
     ogs2_engine_update(e, 0);
     CHECK(ogs2_engine_title_active(e) == 0);
     CHECK(cold_msg_is(e, "ok"));
@@ -6319,7 +6387,9 @@ static void test_cold_opcode(void)
     ogs2_engine_update(e, 0);
     CHECK(ogs2_engine_confirm_active(e) == 2);
     CHECK(!ogs2_engine_msg_active(e));
+    settle_sys(e);
     ogs2_engine_tap(e, 418 + 35, 290 + 13); /* 否按钮 */
+    settle_sys(e);
     ogs2_engine_update(e, 0);
     CHECK(ogs2_engine_confirm_active(e) == 0);
     CHECK(cold_msg_is(e, "ok"));
@@ -6798,8 +6868,10 @@ int main(int argc, char **argv)
             CHECK(ogs2_engine_menu_chip_count(e1) == 4); /* 锁定态恰好4 */
             /* 无 GRP 包：载图失败不进入，命令返回 0 */
             CHECK(ogs2_engine_command(e1, 3) == 0);
+            settle_sys(e1);
             CHECK(ogs2_engine_title_active(e1) == 0);
             CHECK(ogs2_engine_command(e1, 2) == 0);
+            settle_sys(e1);
             CHECK(ogs2_engine_title_active(e1) == 0);
             {
                 int x, y, w, h, k;
@@ -6838,6 +6910,7 @@ int main(int argc, char **argv)
                     /* deep-audit: F1存档画面取消后F2读档不得残留save_mode；
                        回标题清瞬时状态 */
                     CHECK(ogs2_engine_command(e1, 1) == 0); /* 无GRP不进入 */
+                    settle_sys(e1);
                     CHECK(ogs2_engine_title_active(e1) == 0);
                     ogs2_engine_command(e1, 4);
                     CHECK(!ogs2_engine_done(e1));

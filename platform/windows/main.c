@@ -61,6 +61,9 @@ typedef struct {
     char status[256];
     int menu_open;
     int menu_sel;
+    float menu_plate_from; /* 选中板滑动起始行（浮点行号） */
+    int menu_plate_ms;     /* 选中板过渡已用 ms，>=140 完成 */
+    int menu_plate_fade;   /* 1=跳行淡入，0=相邻滑动不淡 */
     int choice_sel;
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
@@ -88,6 +91,33 @@ typedef struct {
 
 /* waveOut 双缓冲（见文件后部）：launch 换引擎时暂停并持锁，
    防音频回调读到已释放的引擎/pak。 */
+/* 系统菜单选中板过渡：相邻行 140ms ease-out 滑动，跳行
+   （环绕/鼠标跳选）原地淡入，避免瞬移直愣。 */
+#define MENU_PLATE_MS 140
+static float menu_plate_pos(shell *sh)
+{
+    float t, e;
+    if (sh->menu_plate_ms >= MENU_PLATE_MS)
+        return (float)sh->menu_sel;
+    t = (float)sh->menu_plate_ms / (float)MENU_PLATE_MS;
+    e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    return sh->menu_plate_from +
+           ((float)sh->menu_sel - sh->menu_plate_from) * e;
+}
+static void menu_set_sel(shell *sh, int row)
+{
+    float cur;
+    if (row == sh->menu_sel)
+        return;
+    cur = menu_plate_pos(sh);
+    sh->menu_sel = row;
+    /* 距离过大不长距离滑过整表，落点淡入 */
+    sh->menu_plate_fade =
+        (cur - (float)row > 2.0f || (float)row - cur > 2.0f);
+    sh->menu_plate_from = sh->menu_plate_fade ? (float)row : cur;
+    sh->menu_plate_ms = 0;
+    sh->force_draw = 1;
+}
 static void audio_pause(shell *sh);
 static void audio_resume(shell *sh);
 static void shell_toggle_fullscreen(shell *sh);
@@ -885,7 +915,7 @@ static void action_move(shell *sh, int dir, int vertical)
 {
     if (sh->menu_open) {
         if (vertical)
-            sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+            menu_set_sel(sh, (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS);
     } else if (ogs2_engine_cursor_move(sh->eng, dir)) {
         /* 光标态已处理 */
     } else if (ogs2_engine_backlog_active(sh->eng)) {
@@ -1549,6 +1579,40 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     snprintf(values[13], 64, "F3");
     snprintf(values[14], 64, "%s", ogs_menu_lang_name[lang]);
     snprintf(values[15], 64, "");
+    {
+        /* 只画一块选中板（暖底+细金边），未选行露面板深色底：
+           16 行各画带边框的板太花。板在行间 140ms ease-out
+           滑动、跳行淡入（颜色从面板底渐到暖底），不瞬移。 */
+        float pos = menu_plate_pos(sh);
+        float t = sh->menu_plate_ms >= MENU_PLATE_MS ? 1.0f
+                  : (float)sh->menu_plate_ms / (float)MENU_PLATE_MS;
+        float e = sh->menu_plate_fade
+                  ? 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t)
+                  : 1.0f;
+        int py = PANEL_Y + PANEL_TITLE_H +
+                 (int)(pos * (float)PANEL_ROW_H + 0.5f);
+        RECT rr;
+        HBRUSH hb;
+        HPEN hp;
+        rr.left = dst->left + (int)((PANEL_X + 10) * scale);
+        rr.right = dst->left + (int)((PANEL_X + PANEL_W - 10) * scale);
+        rr.top = dst->top + (int)(py * scale);
+        rr.bottom = dst->top + (int)((py + PANEL_ROW_H) * scale);
+        hb = CreateSolidBrush(RGB(18 + (int)(34 * e),
+                                  18 + (int)(30 * e),
+                                  28 + (int)(12 * e)));
+        hp = CreatePen(PS_SOLID, 1, RGB(18 + (int)(132 * e),
+                                        18 + (int)(110 * e),
+                                        28 + (int)(56 * e)));
+        SelectObject(hdc, hb);
+        SelectObject(hdc, hp);
+        RoundRect(hdc, rr.left, rr.top + 2, rr.right, rr.bottom - 2,
+                  (int)(6 * scale) + 2, (int)(6 * scale) + 2);
+        SelectObject(hdc, GetStockObject(BLACK_BRUSH));
+        SelectObject(hdc, GetStockObject(BLACK_PEN));
+        DeleteObject(hb);
+        DeleteObject(hp);
+    }
     for (i = 0; i < MENU_ITEMS; i++) {
         int ry = PANEL_Y + PANEL_TITLE_H + i * PANEL_ROW_H;
         RECT rr;
@@ -1556,24 +1620,6 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
         rr.right = dst->left + (int)((PANEL_X + PANEL_W - 10) * scale);
         rr.top = dst->top + (int)(ry * scale);
         rr.bottom = dst->top + (int)((ry + PANEL_ROW_H) * scale);
-        {
-            /* 按钮实体原生绘制（背景板+细边，文字文本叠加；
-               不引入 web 重壳，GDI 双缓冲内一次合成） */
-            HBRUSH hb = CreateSolidBrush(i == sh->menu_sel
-                                             ? RGB(52, 48, 40)
-                                             : RGB(28, 28, 38));
-            HPEN hp = CreatePen(PS_SOLID, 1, i == sh->menu_sel
-                                                 ? RGB(150, 128, 84)
-                                                 : RGB(64, 60, 52));
-            SelectObject(hdc, hb);
-            SelectObject(hdc, hp);
-            RoundRect(hdc, rr.left, rr.top + 2, rr.right, rr.bottom - 2,
-                      (int)(6 * scale) + 2, (int)(6 * scale) + 2);
-            SelectObject(hdc, GetStockObject(BLACK_BRUSH));
-            SelectObject(hdc, GetStockObject(BLACK_PEN));
-            DeleteObject(hb);
-            DeleteObject(hp);
-        }
         SelectObject(hdc, get_font(hdc, (int)(18 * scale + 0.5)));
         SetTextColor(hdc, i == sh->menu_sel ? RGB(250, 244, 224)
                                             : RGB(216, 212, 202));
@@ -1794,11 +1840,11 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
             sh->force_draw = 1;
             break;
         case VK_UP:
-            sh->menu_sel = (sh->menu_sel + MENU_ITEMS - 1) % MENU_ITEMS;
+            menu_set_sel(sh, (sh->menu_sel + MENU_ITEMS - 1) % MENU_ITEMS);
             sh->force_draw = 1;
             break;
         case VK_DOWN:
-            sh->menu_sel = (sh->menu_sel + 1) % MENU_ITEMS;
+            menu_set_sel(sh, (sh->menu_sel + 1) % MENU_ITEMS);
             sh->force_draw = 1;
             break;
         case VK_LEFT: return menu_adjust(sh, -1);
@@ -1962,7 +2008,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                        &lx, &ly);
             row = panel_row_at(lx, ly);
             if (row >= 0 && row != sh->menu_sel) {
-                sh->menu_sel = row;
+                menu_set_sel(sh, row);
                 sh->force_draw = 1;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -1989,7 +2035,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 sh->menu_open = 0; /* 右键/点面板外关闭，不进引擎 */
                 sh->force_draw = 1;
             } else if (row != sh->menu_sel) {
-                sh->menu_sel = row;
+                menu_set_sel(sh, row);
                 sh->force_draw = 1;
             } else if (menu_adjust(sh,
                                    lx < PANEL_X + PANEL_W / 2 ? -1 : 1)) {
@@ -2294,6 +2340,10 @@ int main(int argc, char **argv)
         last = now;
         if (dt > 100)
             dt = 100;
+        if (sh.menu_open && sh.menu_plate_ms < MENU_PLATE_MS) {
+            sh.menu_plate_ms += (int)dt;
+            InvalidateRect(g_hwnd, NULL, FALSE);
+        }
 
         if (sh.launcher_active) {
             draw_launcher(&sh);
