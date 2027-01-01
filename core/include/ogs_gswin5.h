@@ -66,6 +66,15 @@ ogs2_err ogs5_backend_msgflag_bytes(void *impl, uint8_t **out,
                                     size_t *out_size);
 ogs2_err ogs5_backend_msgflag_load(void *impl, const uint8_t *data,
                                    size_t size);
+/* 回想条目文本（index 0=最新页第一条，与后端渲染同几何：
+   每页 5 条，y=56+k*102）。无图集壳层（PSV TTF 叠字）用。
+   成功返回 1 并填 text/voice（可为 NULL 缓冲跳过）。 */
+int ogs5_backend_backlog_entry(void *impl, int index,
+                               char *text, size_t text_cap,
+                               char *voice, size_t voice_cap);
+/* 选择肢文本（SEL 等待中 index 项）；成功返回 1。 */
+int ogs5_backend_sel_text(void *impl, int index, char *text,
+                          size_t text_cap);
 /* 按住快进（Ctrl）：与 command 9 的 skip 开关叠加，松开即停。 */
 void ogs5_backend_set_ctrl_skip(void *impl, int on);
 

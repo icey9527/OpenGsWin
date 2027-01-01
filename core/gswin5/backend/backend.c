@@ -2510,3 +2510,41 @@ ogs2_err ogs5_backend_msgflag_load(void *impl, const uint8_t *data,
     }
     return OGS2_OK;
 }
+
+int ogs5_backend_backlog_entry(void *impl, int index,
+                               char *text, size_t text_cap,
+                               char *voice, size_t voice_cap)
+{
+    impl5 *im = (impl5 *)impl;
+    int per = 5, pages, page, start, logical, idx;
+    if (!im || index < 0 || index >= per || im->backlog_count <= 0)
+        return 0;
+    pages = (im->backlog_count + per - 1) / per;
+    page = im->backlog_page < pages ? im->backlog_page : pages - 1;
+    start = im->backlog_count - (page + 1) * per;
+    logical = start + index;
+    if (logical < 0 || logical >= im->backlog_count)
+        return 0;
+    idx = (im->backlog_head + logical) % BACKLOG_MAX;
+    if (text && text_cap) {
+        strncpy(text, im->backlog[idx].text, text_cap - 1);
+        text[text_cap - 1] = 0;
+    }
+    if (voice && voice_cap) {
+        strncpy(voice, im->backlog[idx].voice, voice_cap - 1);
+        voice[voice_cap - 1] = 0;
+    }
+    return 1;
+}
+
+int ogs5_backend_sel_text(void *impl, int index, char *text,
+                          size_t text_cap)
+{
+    impl5 *im = (impl5 *)impl;
+    if (!im || !im->vm_ready || index < 0 ||
+        index >= im->vm.sel_count || !text || !text_cap)
+        return 0;
+    strncpy(text, im->vm.sel_text[index], text_cap - 1);
+    text[text_cap - 1] = 0;
+    return 1;
+}
