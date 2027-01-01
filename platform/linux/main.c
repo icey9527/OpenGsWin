@@ -1889,6 +1889,8 @@ int main(int argc, char **argv)
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
     SDL_GameController *pad = NULL;
+    int pad_skip_btn = 0;      /* R 肩键按住快进 */
+    int pad_skip_trig[2] = {0, 0}; /* LT/RT 扳机按住快进 */
     char dir[PATH_MAX - 64];
     char roots_buf[3][PATH_MAX];
     const char *roots[3];
@@ -2404,8 +2406,11 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_WINDOWEVENT:
-                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    pad_skip_btn = 0;
+                    pad_skip_trig[0] = pad_skip_trig[1] = 0;
                     ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                }
                 break;
             case SDL_KEYUP:
                 if (ev.key.keysym.sym == SDLK_LCTRL ||
@@ -2465,12 +2470,37 @@ int main(int argc, char **argv)
                         ogs2_engine_wheel(sh.eng, -1, 400, 300);
                     sh.force_draw = 1;
                     break;
-                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* 滚轮下 */
-                    if (!sh.menu_open)
-                        ogs2_engine_wheel(sh.eng, 1, 400, 300);
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+                    /* R 按住快进（同 PC Ctrl/PS2 R2）：PSV 无 L2/R2，
+                       此前只绑滚轮下，快进键无从触发。滚轮下=推进
+                       由 ×/方向下代替，L 滚轮上（回想）保留。 */
+                    if (!sh.menu_open) {
+                        pad_skip_btn = 1;
+                        ogs2_engine_set_ctrl_skip(sh.eng, 1);
+                    }
                     sh.force_draw = 1;
                     break;
                 default: break;
+                }
+                break;
+            case SDL_CONTROLLERBUTTONUP:
+                if (ev.cbutton.button ==
+                    SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+                    pad_skip_btn = 0;
+                    if (!pad_skip_trig[0] && !pad_skip_trig[1])
+                        ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                }
+                break;
+            case SDL_CONTROLLERAXISMOTION:
+                /* 有 LT/RT 的手柄（PortMaster/桌面）扳机按住快进 */
+                if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
+                    ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+                    int idx = ev.caxis.axis ==
+                              SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+                    pad_skip_trig[idx] = ev.caxis.value > 16000;
+                    ogs2_engine_set_ctrl_skip(sh.eng,
+                        !sh.menu_open && (pad_skip_btn ||
+                        pad_skip_trig[0] || pad_skip_trig[1]));
                 }
                 break;
 #ifdef __PS2__
