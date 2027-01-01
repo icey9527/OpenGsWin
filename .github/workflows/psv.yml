@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install SDL2 (vdpm) + atlas tools
         run: |
-          vdpm install sdl2 sdl2_ttf freetype
+          vdpm install sdl2 sdl2_ttf freetype libpng bzip2 zlib
           apt-get update -qq
           apt-get install -y -qq python3-pil fonts-noto-cjk curl >/dev/null
       - name: Bundle full Source Han Sans (Noto Sans CJK, OFL) + atlas fallback

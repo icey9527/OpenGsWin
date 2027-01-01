@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.10)
 
 # OpenGsWin PSV（PS Vita）版：VitaSDK + SDL2，复用 Linux/PortMaster 壳
 # （platform/linux/main.c，__vita__ 分支）。构建：
-#   vdpm install sdl2 sdl2_ttf freetype
+#   vdpm install sdl2 sdl2_ttf freetype libpng bzip2 zlib
 #   cmake -B build/psv -S platform/psv \
 #     -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
 #   cmake --build build/psv   # 产出 OpenGsWin.vpk
@@ -60,6 +60,9 @@ target_compile_options(${PROJECT_NAME} PRIVATE -O2 -std=c99 -Wall -Wextra)
 target_link_libraries(${PROJECT_NAME}
   SDL2_ttf
   freetype
+  png
+  bz2
+  z
   SDL2
   SceDisplay_stub
   SceGxm_stub

@@ -39,7 +39,7 @@ vpk 内置全量思源黑体（Noto Sans CJK Regular，SIL OFL 1.1，
 ## 本地构建
 
 ```sh
-vdpm install sdl2 sdl2_ttf freetype
+vdpm install sdl2 sdl2_ttf freetype libpng bzip2 zlib
 mkdir -p build/psv
 cp <NotoSansCJK-Regular.ttc> build/psv/font.ttc
 cp <OFL.txt> build/psv/OFL.txt
