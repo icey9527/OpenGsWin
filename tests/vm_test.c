@@ -510,6 +510,141 @@ static ogs2_err cache_load(void *user, const uint8_t *name, size_t name_len,
     return OGS2_ERR_RANGE;
 }
 
+
+/* ---------- 冷门 opcode A 组（70 未用中新接的 VM 侧） ---------- */
+static int cold_events[8];
+static int cold_event_count;
+static int32_t cold79_ms;
+static char cold79_label[64];
+static int cold_cb(void *user, ogs2_vm_status status,
+                   const ogs2_vm_event *ev)
+{
+    (void)user;
+    if (status == OGS2_VM_EVENT && cold_event_count < 8) {
+        cold_events[cold_event_count++] = (int)ev->opcode;
+        if (ev->opcode == 79) {
+            cold79_ms = ev->arg;
+            memcpy(cold79_label, ev->text, ev->text_len);
+            cold79_label[ev->text_len] = '\0';
+        }
+    }
+    return 1;
+}
+
+static void cold_opcode_test(void)
+{
+    /* 脚本1：no-op 群 + 80/79 事件 + 11 停机（其后 SET 不执行） */
+    {
+        static synth s;
+        ogs2_scw scw;
+        ogs2_vm *vm;
+        ogs2_vm_status status;
+        uint32_t steps = 0;
+        int32_t v = 0;
+        buf *body;
+        static const uint32_t noops[] = {
+            5, 24, 142, 183, 194, 206, 223, 224, 226, 227
+        };
+        size_t i;
+        memset(&s, 0, sizeof(s));
+        for (i = 0; i < sizeof(noops) / sizeof(noops[0]); i++)
+            synth_add(&s, noops[i]);
+        synth_add(&s, 80);
+        body = synth_add(&s, 79);
+        put32(body, 1); put_node(body, 1, 1, 123, 0x1D);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "LB"), 0x1D);
+        synth_set(&s, 1, 7, 0, 0);
+        synth_add(&s, 11);
+        synth_set(&s, 1, 99, 0, 0);
+        CHECK(synth_build(&s, &scw) == OGS2_OK);
+        vm = ogs2_vm_new(NULL);
+        CHECK(vm != NULL);
+        CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+        cold_event_count = 0;
+        status = ogs2_vm_run(vm, 1000, cold_cb, NULL, &steps);
+        CHECK(status == OGS2_VM_DONE);
+        CHECK(ogs2_vm_get_var(vm, 4, 1, &v) == OGS2_OK && v == 7);
+        CHECK(cold_event_count == 2);
+        CHECK(cold_events[0] == 80 && cold_events[1] == 79);
+        CHECK(cold79_ms == 123);
+        CHECK(strcmp(cold79_label, "LB") == 0);
+        CHECK(ogs2_vm_unknown_count(vm) == 0);
+        for (i = 0; i < sizeof(noops) / sizeof(noops[0]); i++)
+            CHECK(ogs2_vm_stub_count(vm, noops[i]) == 0);
+        ogs2_vm_free(vm);
+        ogs2_scw_free(&scw);
+    }
+    /* 脚本2：145 type0 默认色 + 149 跳回 SEL_START 重收集两轮 */
+    {
+        static synth s;
+        ogs2_scw scw;
+        ogs2_vm *vm;
+        ogs2_vm_status status;
+        uint32_t steps = 0;
+        int32_t v = 0;
+        buf *body;
+        int round;
+        memset(&s, 0, sizeof(s));
+        synth_add(&s, 145);
+        body = synth_add(&s, 148);
+        put32(body, 1); put_node(body, 2, 2, synth_str(&s, "A"), 0x1D);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "LA"), 0x1D);
+        put32(body, 0xFFFFFFFFu); /* 颜色省略 -> type0 默认 */
+        body = synth_add(&s, 148);
+        put32(body, 1); put_node(body, 2, 2, synth_str(&s, "B"), 0x1D);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "LB"), 0x1D);
+        put32(body, 1); put_node(body, 1, 1, 0x112233, 0x1D);
+        synth_add(&s, 147);
+        s.labels[s.label_count].name = "LA";
+        s.labels[s.label_count++].instr = s.count;
+        /* SET V[2] = V[2] + 1 */
+        body = synth_add(&s, 96);
+        put32(body, 1); put_node(body, 4, 1, 2, 0x1D);
+        put32(body, 0x2F);
+        put32(body, 2);
+        put_node(body, 4, 1, 2, 0x1D);
+        put_node(body, 1, 1, 1, 0x1D);
+        /* GOTO_IF V[2] < 2 -> BACK(149) */
+        body = synth_add(&s, 141);
+        put32(body, 1); put_node(body, 4, 1, 2, 0x1D);
+        put32(body, 1); put_node(body, 1, 1, 2, 0x36);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "BACK"), 0x1D);
+        body = synth_add(&s, 140);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "FIN"), 0x1D);
+        s.labels[s.label_count].name = "BACK";
+        s.labels[s.label_count++].instr = s.count;
+        synth_add(&s, 149);
+        s.labels[s.label_count].name = "LB";
+        s.labels[s.label_count++].instr = s.count;
+        synth_set(&s, 2, 99, 0, 0);
+        s.labels[s.label_count].name = "FIN";
+        s.labels[s.label_count++].instr = s.count;
+        synth_add(&s, 2);
+        CHECK(synth_build(&s, &scw) == OGS2_OK);
+        vm = ogs2_vm_new(NULL);
+        CHECK(vm != NULL);
+        CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+        cold_event_count = 0;
+        for (round = 0; round < 2; round++) {
+            status = ogs2_vm_run(vm, 1000, cold_cb, NULL, &steps);
+            CHECK(status == OGS2_VM_CHOICE);
+            CHECK(ogs2_vm_choice_count(vm) == 2);
+            CHECK(ogs2_vm_choice_color(vm, 0) == 0xFAFAFAu);
+            CHECK(ogs2_vm_choice_color(vm, 1) == 0x112233u);
+            CHECK(ogs2_vm_choose(vm, 0) == OGS2_OK);
+        }
+        status = ogs2_vm_run(vm, 1000, cold_cb, NULL, &steps);
+        CHECK(status == OGS2_VM_DONE);
+        CHECK(ogs2_vm_get_var(vm, 4, 2, &v) == OGS2_OK && v == 2);
+        CHECK(cold_event_count == 2); /* 两轮各一次 145 事件 */
+        CHECK(cold_events[0] == 145 && cold_events[1] == 145);
+        CHECK(ogs2_vm_unknown_count(vm) == 0);
+        ogs2_vm_free(vm);
+        ogs2_scw_free(&scw);
+    }
+    printf("cold opcode: ok\n");
+}
+
 static uint8_t *read_all(const char *path, size_t *out_size)
 {
     FILE *fp = fopen(path, "rb");
@@ -546,6 +681,7 @@ int main(int argc, char **argv)
 
     synthetic_test();
     expr_flow_test();
+    cold_opcode_test();
     if (argc != 2) {
         fprintf(stderr, "usage: %s <SCR.pak>\n", argv[0]);
         return fails ? 1 : 2;
