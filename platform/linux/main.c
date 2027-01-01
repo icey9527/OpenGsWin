@@ -2002,15 +2002,38 @@ int main(int argc, char **argv)
 #ifndef _WIN32
         sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
 #endif
+#ifdef __vita__
+        /* PSV 必须用硬件渲染：VitaSDK 自带 SDL2 的 SDL_Renderer
+           后端就是 SceGxm（GPU），不需要 vitaGL/libvita2d；
+           强制 SOFTWARE 会走 CPU 最近邻缩放，800x600 非整数倍
+           缩到 725x544 丢行丢列，就是糊+小锯齿。双线性滤波
+           hint 须在建纹理前设。 */
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED |
+                                              SDL_RENDERER_PRESENTVSYNC);
+        if (!ren)
+            ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+        if (!ren)
+            ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+#else
         ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
         if (!ren)
             ren = SDL_CreateRenderer(win, -1, 0);
+#endif
         if (!ren) {
             fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
             SDL_DestroyWindow(win);
             SDL_Quit();
             return 1;
         }
+#ifdef __vita__
+        {
+            SDL_RendererInfo info;
+            if (SDL_GetRendererInfo(ren, &info) == 0)
+                fprintf(stderr, "renderer: %s flags=0x%x\n",
+                        info.name, (unsigned)info.flags);
+        }
+#endif
         tex = SDL_CreateTexture(ren,
 #ifdef __PS2__
                                 SDL_PIXELFORMAT_ABGR1555,
