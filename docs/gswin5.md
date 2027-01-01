@@ -188,15 +188,8 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 
 ## 未做
 
-iOS 壳已调用 attach_paks/audio_render 并接输入/帧缓冲/折叠
-菜单（隐藏/快存/快读可用，存读画面/设置/回标题/自动/快进等
-未接项如实提示不推进）；Linux 壳仍未接（stub 提示留在列表）。
-原版存档段内容与 VM 状态互转未实现（快照为进程内格式，非
-data%03d.sav 段布局，SysFlag/SysEnv/SysMsgFlag 亦未落盘）；
-140 个未用 opcode；
-CG/BGM 鉴赏的
-缩略图/列表文字绘制（按钮与跳转已接，MENU_BTN_IMG 只记录参数）；
-已读标志/自动/快进模式。
+（2027-01-01 更新见文末「可玩接通」节：各壳已接通启动、
+backlog/auto/skip、系统画面与存档落盘。）
 
 ## VM 对账（2026-12-31，伪 C 逐函数）
 
@@ -264,3 +257,55 @@ CG/BGM 鉴赏的
   FUN_00418c67 的 var4 五下标已确证，其余为近似）；进程内
   快照与原版 data 段差距（layers/btns/audio/msg/menu 不
   入快照）仍为已知未做，不冒充原版读档。
+
+## 可玩接通（2027-01-01，feat/gswin5-playable）
+
+启动：各壳按资源根低->高、本层名字序收 DataPack5（只读头判
+magic）+ font.atlas，attach_paks 选含入口脚本（ini entry，
+缺省 SysEntry）的包；失败回列表说明原因，不再是
+"engine not yet available"。
+
+后端补齐（core/gswin5/backend/backend.c）：
+- backlog：200 条环，滚轮上/command 5 打开，每页 5 条整帧
+  压暗+面板，语音钮重播，单指点任意处/取消/最新页下滑退出。
+  呈现几何为移植自创，未与原版实测对照。
+- auto（command 8）：间隔 900ms+每字 35ms、上限 4s，移植
+  缺省值；skip（command 9 + 按住 Ctrl），选择肢/菜单停；
+  auto/skip 互斥。skip 未做已读限定。
+- 系统画面：command 1/2/3/4/10/11 压栈执行游戏自带脚本
+  SysSaveMode/SysLoadMode/SysConfigMode/SysQueryTitle/
+  SysCGMode/SysQueryExit，返回时回退 ip 重演被打断的 MSG
+  （backlog/语音去重）。脚本缺失返回 0，壳层如实提示。
+- 已读标记：脚本名->msg_id bitset，随 SysMsgFlag 落盘。
+- 手柄：tap(-1,-1) 确认 hover 菜单/选择肢，hover(-2/-3)
+  移光标；无图集壳（PSV TTF 叠字）用
+  ogs5_backend_backlog_entry/sel_text 取文本。
+
+存档互转（ogs5_backend_save_bytes/load_bytes 等）：
+- 容器同原版 data%03d.sav：8 段、段大小
+  17412/10080/808120/40000/256000/150532/12..48/2176，
+  LZSS+加密同原版；段3=var4、段4=str40 同原版布局，段0
+  首 128B 当前脚本名（同原版），其后移植标记 OGS5SNAP+
+  快照元数据，段5 回想环，段1/2/7 写零（原版缩略图/图层
+  内容未确证）。
+- 读带标记档完整恢复；读原版 PC 档部分恢复（var4/str40+
+  段0 脚本名从头执行，state.last_load_partial=1）。
+  原版 PC 读本移植档的行为未实测，不冒充完全互通。
+- 系统文件：SysFlag 明文 296000=var2(40000)+str20(256000)；
+  SysEnv config 47 项、字体表写零；SysMsgFlag 已读 bitset。
+  各壳落盘 SAVE/data%03d.sav（快存槽 127=data127.sav）+
+  SysFlag/SysEnv/SysMsgFlag，启动后读回。
+
+壳接线：iOS/Linux/PSV/PS2/Windows/Mac/安卓均分发
+update/tap/cancel/wheel/hover/press/command/frame/audio，
+菜单编号同 GsWin2（1存2读3设置4回标题5回想6隐藏8自动
+9快进10鉴赏11退出13快存14快读）。PSV 正文 TTF 叠字
+（后端不设图集防双写）；PSV/PS2 的 DataPack5 暂整读进
+内存（文件后端未接 GsWin5，PS2 32MB 大包可能装不下，
+未真机验）。
+
+未做/未验：140 未用 opcode；渲染推断确证（BG 591 层、
+立绘层、动画 type、消息窗/选择肢几何）；CG/BGM 鉴赏
+缩略图；存档段1/2/7 原版内容；PSV/PS2 文件后端 pak5；
+skip 已读限定；各端真机未验（本地无 GsWin5 图/音包，
+截图为占位图层+文字）。
