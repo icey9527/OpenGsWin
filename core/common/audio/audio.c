@@ -391,9 +391,13 @@ ogs2_err ogs2_audio_play_preview(ogs2_audio *a, ogs2_audio_kind cfg_kind,
     audio_lock(a);
     v = chan_voice(a, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN);
     if (!v) { audio_unlock(a); return OGS2_ERR_RANGE; }
-    /* voice.kind 决定 cfg 音量组，数组位置仍为 UI 独立通道 */
+    /* voice.kind 决定 cfg 音量组，数组位置仍为 UI 独立通道。
+       UI 音额外衰减 100（ds 公式 -10dB）：原版 vol=0 但走
+       Windows 混音器主音量，移植主音量默认 80% 直出，按钮/
+       悬停/确认音明显太吵；衰减后仍受 cfg25 开关与 SE
+       滑杆控制，滑杆预览同路一并变轻。 */
     err = voice_start(v, cfg_kind, data, size, 0, 0, ++a->seq_counter,
-                      0, 0, 0);
+                      100, 0, 0);
     audio_unlock(a);
     return err;
 }

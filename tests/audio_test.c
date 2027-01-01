@@ -216,7 +216,9 @@ int main(void)
         CHECK(ogs2_audio_play_preview(a, OGS2_AUDIO_SE, w2,
                                       wav_size) == OGS2_OK);
         ogs2_audio_render(a, pcm, 4410);
-        CHECK(peak(pcm, 4410) > 4000);
+        /* UI 音额外 -10dB：有声但明显轻于满幅（按钮太吵修复） */
+        CHECK(peak(pcm, 4410) > 2000);
+        CHECK(peak(pcm, 4410) < 9000);
         ogs2_audio_stop_all(a);
         free(w2);
     }

@@ -1556,9 +1556,15 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
         rr.right = dst->left + (int)((PANEL_X + PANEL_W - 10) * scale);
         rr.top = dst->top + (int)(ry * scale);
         rr.bottom = dst->top + (int)((ry + PANEL_ROW_H) * scale);
-        if (i == sh->menu_sel) {
-            HBRUSH hb = CreateSolidBrush(RGB(52, 48, 40));
-            HPEN hp = CreatePen(PS_SOLID, 1, RGB(120, 104, 70));
+        {
+            /* 按钮实体原生绘制（背景板+细边，文字文本叠加；
+               不引入 web 重壳，GDI 双缓冲内一次合成） */
+            HBRUSH hb = CreateSolidBrush(i == sh->menu_sel
+                                             ? RGB(52, 48, 40)
+                                             : RGB(28, 28, 38));
+            HPEN hp = CreatePen(PS_SOLID, 1, i == sh->menu_sel
+                                                 ? RGB(150, 128, 84)
+                                                 : RGB(64, 60, 52));
             SelectObject(hdc, hb);
             SelectObject(hdc, hp);
             RoundRect(hdc, rr.left, rr.top + 2, rr.right, rr.bottom - 2,
@@ -1849,10 +1855,52 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
         sh->force_draw = 1;
         break;
     case 'Q':
-        return 1;
+        /* 与关窗口/Alt+F4 统一：先弹原版退出确认框，已在框内
+           再按才直退（原版无 Q 键，移植键不绕确认） */
+        if (!sh->started ||
+            ogs2_engine_confirm_active(sh->eng) == 2 ||
+            !ogs2_engine_command(sh->eng, 11))
+            return 1;
+        break;
     default: break;
     }
     return 0;
+}
+
+
+/* 自绘图标（深色底+金边+金菱形，与系统菜单同风格；不分发
+   原版图标资源，也不用系统默认 IDI_APPLICATION） */
+static HICON make_app_icon(void)
+{
+    enum { S = 32 };
+    static uint32_t px[S * S];
+    static uint8_t mask[S * S / 8];
+    ICONINFO ii;
+    HBITMAP color, mono;
+    int x, y;
+    for (y = 0; y < S; y++)
+        for (x = 0; x < S; x++) {
+            int edge = x < 2 || y < 2 || x >= S - 2 || y >= S - 2;
+            int d = abs(x - 15) + abs(y - 15);
+            px[y * S + x] = edge ? 0xFF968054u
+                          : d < 7 ? 0xFFD8B878u
+                          : d < 9 ? 0xFF968054u : 0xFF12121Cu;
+        }
+    memset(mask, 0, sizeof(mask));
+    color = CreateBitmap(S, S, 1, 32, px);
+    mono = CreateBitmap(S, S, 1, 1, mask);
+    if (!color || !mono)
+        return NULL;
+    memset(&ii, 0, sizeof(ii));
+    ii.fIcon = TRUE;
+    ii.hbmColor = color;
+    ii.hbmMask = mono;
+    {
+        HICON h = CreateIconIndirect(&ii);
+        DeleteObject(color);
+        DeleteObject(mono);
+        return h;
+    }
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -2131,15 +2179,29 @@ int main(int argc, char **argv)
         sh.launcher_active = 1;
     }
     if (!sh.started && !sh.launcher_active) {
-        snprintf(sh.status, sizeof(sh.status),
-                 "No game data found.\n\n"
-                 "Copy each game into its own folder:\n\n"
-                 "  OpenGsWin/game/<game-name>/\n"
-                 "    game.ini + pak files\n\n"
-                 "or copy pak files directly next to\n"
-                 "the executable, or into OpenGsWin/game/\n\n"
-                 "then restart.\n\n"
-                 "Tab: settings    Q: quit");
+        /* 无游戏提示随菜单语言（默认中文，与系统菜单一致） */
+        {
+            static const char *const nogame[3] = {
+                "\xE6\x9C\xAA\xE6\x89\xBE\xE5\x88\xB0\xE6\xB8\xB8\xE6\x88\x8F\xE6\x95\xB0\xE6\x8D\xAE\xE3\x80\x82\n\n"
+                "OpenGsWin/game/<\xE6\xB8\xB8\xE6\x88\x8F\xE5\x90\x8D>/\n"
+                "  game.ini + pak \xE6\x96\x87\xE4\xBB\xB6\n\n"
+                "\xE6\x88\x96\xE6\x8A\x8A pak \xE6\x94\xBE\xE5\x9C\xA8 exe \xE5\x90\x8C\xE7\x9B\xAE\xE5\xBD\x95\xE3\x80\x81\xE6\x88\x96 OpenGsWin/game/\xEF\xBC\x8C\n"
+                "\xE7\x84\xB6\xE5\x90\x8E\xE9\x87\x8D\xE5\x90\xAF\xE3\x80\x82\n\n"
+                "Tab: \xE8\xAE\xBE\xE7\xBD\xAE    Q: \xE9\x80\x80\xE5\x87\xBA",
+                "\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0\xE3\x83\x87\xE3\x83\xBC\xE3\x82\xBF\xE3\x81\x8C\xE8\xA6\x8B\xE3\x81\xA4\xE3\x81\x8B\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x9B\xE3\x82\x93\xE3\x80\x82\n\n"
+                "OpenGsWin/game/<\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0\xE5\x90\x8D>/\n"
+                "  game.ini + pak\n\n"
+                "Tab: \xE8\xA8\xAD\xE5\xAE\x9A    Q: \xE7\xB5\x82\xE4\xBA\x86",
+                "No game data found.\n\n"
+                "Copy each game into OpenGsWin/game/<game-name>/\n"
+                "  game.ini + pak files\n\n"
+                "or pak files next to the executable,\n"
+                "or into OpenGsWin/game/, then restart.\n\n"
+                "Tab: settings    Q: quit"
+            };
+            snprintf(sh.status, sizeof(sh.status), "%s",
+                     nogame[ogs_menu_lang_clamp(sh.menu_language)]);
+        }
         if (sh.launcher_status[0])
             snprintf(sh.status, sizeof(sh.status), "%s",
                      sh.launcher_status);
@@ -2150,7 +2212,9 @@ int main(int argc, char **argv)
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleA(NULL);
-    wc.hIcon = LoadIconA(NULL, IDI_APPLICATION);
+    wc.hIcon = make_app_icon();
+    if (!wc.hIcon)
+        wc.hIcon = LoadIconA(NULL, IDI_APPLICATION);
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = "OpenGsWin";
@@ -2178,7 +2242,7 @@ int main(int argc, char **argv)
                                  get_dpi ? get_dpi() : 96))
             AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
     }
-    g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin - Tab \xE8\xAE\xBE\xE7\xBD\xAE",
+    g_hwnd = CreateWindowExA(0, "OpenGsWin", "OpenGsWin",
                              WS_OVERLAPPEDWINDOW,
                              (GetSystemMetrics(SM_CXSCREEN) -
                               (wr.right - wr.left)) / 2,
