@@ -1562,6 +1562,18 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (CGRect)gameRect
 {
     CGRect bounds = [[self view] bounds];
+    /* 刘海/灵动岛/Home 条安全区：画面与命中同源避开（iOS 11+，
+       旧系统无 safeAreaInsets 退回全屏）。横屏刘海在侧边，
+       不避会把窗口按钮/对话框边压在刘海下点不到。 */
+    if ([[self view] respondsToSelector:@selector(safeAreaInsets)]) {
+        UIEdgeInsets insets = [[self view] safeAreaInsets];
+        bounds.origin.x += insets.left;
+        bounds.origin.y += insets.top;
+        bounds.size.width -= insets.left + insets.right;
+        bounds.size.height -= insets.top + insets.bottom;
+        if (bounds.size.width < 1 || bounds.size.height < 1)
+            bounds = [[self view] bounds];
+    }
     CGFloat scale;
     if (ogs2_engine_settings(_engine)->scale == OGS2_SCALE_INTEGER) {
         scale = (CGFloat)(int)MIN(bounds.size.width / OGS2_LOGICAL_W,
@@ -1573,8 +1585,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         scale = MIN(bounds.size.width / OGS2_LOGICAL_W,
                     bounds.size.height / OGS2_LOGICAL_H);
     }
-    return CGRectMake((bounds.size.width - OGS2_LOGICAL_W * scale) / 2,
-                      (bounds.size.height - OGS2_LOGICAL_H * scale) / 2,
+    return CGRectMake(bounds.origin.x +
+                          (bounds.size.width - OGS2_LOGICAL_W * scale) / 2,
+                      bounds.origin.y +
+                          (bounds.size.height - OGS2_LOGICAL_H * scale) / 2,
                       OGS2_LOGICAL_W * scale, OGS2_LOGICAL_H * scale);
 }
 
@@ -2182,11 +2196,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (!_gswin5Active)
         ogs2_engine_release(_engine); /* 抬手只结束拖动，保留 hover
                                          （清 hover 会误触发 BOOK 淡出） */
-    if (!_longPressed && _maxTouches < 2 &&
-        CACurrentMediaTime() - _touchStartTime < 0.45) {
+    if (!_longPressed && _maxTouches < 2) {
+        /* 慢滑也算滚轮（长按取消只在手指基本不动时触发，
+           移动后 recognizer 自行失败）；点按才限时+小位移，
+           拖滑杆/滚动条松手不补点按误触。 */
         if (dy < -40) [self onSwipe:-1];
         else if (dy > 40) [self onSwipe:1];
-        else if (fabs(p.x - _touchStart.x) < 40) {
+        else if (CACurrentMediaTime() - _touchStartTime < 0.45 &&
+                 fabs(p.x - _touchStart.x) < 24 && fabs(dy) < 24) {
             int x, y;
             if (_menuPanel && ![_menuPanel isHidden]) {
                 if (!CGRectContainsPoint([_menuPanel frame], p) &&
@@ -2642,9 +2659,16 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     }
     if (_menuPanel) {
         CGFloat panelH = [[self view] bounds].size.height - 50;
+        CGFloat px = 10, py = 40;
+        if ([[self view] respondsToSelector:@selector(safeAreaInsets)]) {
+            UIEdgeInsets insets = [[self view] safeAreaInsets];
+            px += insets.left;
+            py += insets.top;
+            panelH -= insets.top + insets.bottom;
+        }
         if (panelH > 520) panelH = 520;
         if (panelH < 200) panelH = 200;
-        [_menuPanel setFrame:CGRectMake(10, 40, 240, panelH)];
+        [_menuPanel setFrame:CGRectMake(px, py, 240, panelH)];
     }
     if (_launcherView && _launcherActive) {
         [_launcherView setFrame:[[self view] bounds]];
