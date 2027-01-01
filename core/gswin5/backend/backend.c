@@ -1775,7 +1775,9 @@ static int command(void *p, int cmd)
     case 2: return sys_push(im, "SysLoadMode");
     case 3: return sys_push(im, "SysConfigMode");
     case 4: return sys_push(im, "SysQueryTitle");
-    case 10: return sys_push(im, "SysCGMode");
+    case 10: case 16: return sys_push(im, "SysCGMode"); /* CG鉴赏，长按强制同入口 */
+    case 18: /* 回跳：系统画面中返回（深度恢复由 update 处理） */
+        return im->sys_depth ? 1 : 0;
     case 11: return sys_push(im, "SysQueryExit");
     case 5:
         if (im->backlog_active) {

@@ -518,6 +518,15 @@ struct ogs2_engine {
         uint8_t *msg_name; size_t msg_name_len;
         int backlog_count; int backlog_next;
     } prev_choice, pending_choice;
+    /* CG鉴赏作弊全解锁（长按后门）：G2566 通关标志 + G3000..3164
+       CG/H 解锁标志（CGMODE1-9/KAISOU 脚本 IF 实测范围）临时置1，
+       原值快照在此，回 TITLE 时恢复；存档序列化时换回原值，
+       不写存档。cg_replay=从 KAISOU 进入的 H 回想场景中。 */
+    int cg_cheat_active;
+    int32_t cg_saved[166];
+    int cg_replay;
+    /* backlog 回跳快照：每条 MSG 一份（VM 稀疏存档，体积小） */
+    struct prev_choice_snap backlog_snap[200];
     uint32_t image_fail_count; /* 图片加载失败计数（不再静默） */
     char image_fail_name[64];  /* 最近失败图名 */
     char status[128];
@@ -539,6 +548,9 @@ static int title_code_rect(const ogs2_engine *eng, int code,
 static void window_fade_step(ogs2_engine *eng, uint32_t dt_ms);
 static int open_confirm(ogs2_engine *eng, int kind);
 static int sysg400_open_ex(ogs2_engine *eng, int force);
+static void cg_cheat_restore(ogs2_engine *eng);
+static int cg_jump(ogs2_engine *eng, const char *script, int force_unlock);
+static int backlog_rollback(ogs2_engine *eng, int bi);
 static void confirm_tap(ogs2_engine *eng, int x, int y);
 static void draw_confirm(ogs2_engine *eng);
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh);
@@ -1597,7 +1609,8 @@ static void snap_take(ogs2_engine *eng, struct prev_choice_snap *sn)
         }
     }
 }
-static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
+static int snap_restore_ex(ogs2_engine *eng, struct prev_choice_snap *sn,
+                           int to_choice)
 {
     if (!sn->vm_buf ||
         ogs2_vm_load(eng->vm, sn->vm_buf, sn->vm_len) != OGS2_OK)
@@ -1663,8 +1676,8 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
         ogs2_textbox_clear(&eng->box);
         eng->box.visible = 0;
     }
-    eng->waiting_msg = 0;
-    eng->waiting_choice = 1;
+    eng->waiting_msg = to_choice ? 0 : 1;
+    eng->waiting_choice = to_choice ? 1 : 0;
     eng->choice_hover = -1; eng->choice_cursor = 0;
     eng->choice_progress = 256; eng->choice_exiting = 0;
     eng->waiting_menu = 0; eng->menu_visible = 0;
@@ -1684,8 +1697,10 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
     eng->msg_text_index = -1;
     {
         int keep_waiting_choice = eng->waiting_choice;
+        int keep_waiting_msg = eng->waiting_msg;
         clear_load_transient(eng);
         eng->waiting_choice = keep_waiting_choice;
+        eng->waiting_msg = keep_waiting_msg;
         eng->choice_hover = -1; eng->choice_cursor = 0;
         eng->choice_progress = 256; eng->choice_exiting = 0;
     }
@@ -1695,6 +1710,67 @@ static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
     return 1;
 }
 
+static int snap_restore(ogs2_engine *eng, struct prev_choice_snap *sn)
+{
+    return snap_restore_ex(eng, sn, 1);
+}
+/* backlog 回跳：恢复该条 MSG 时刻的 VM/图层，停在该句等待推进。
+   快照 backlog_count/next 为该条加入前的值，恢复后截断其后条目。 */
+static int backlog_rollback(ogs2_engine *eng, int bi)
+{
+    if (bi < 0 || bi >= 200 || !eng->backlog_snap[bi].vm_buf)
+        return 0;
+    if (!snap_restore_ex(eng, &eng->backlog_snap[bi], 0))
+        return 0;
+    eng->backlog_active = 0;
+    eng->backlog_hover = -1;
+    play_ui_se(eng, "SSE003");
+    eng->frame_dirty = 1;
+    return 1;
+}
+/* CG鉴赏（原版 OMAKE：TITLE 菜单通关 G2566 后出现，进 CGMODE1，
+   内含 CG 页与 KAISOU 回想 H；SYSG400 是道具 ITEM 界面，不是鉴赏）。
+   force_unlock=长按后门：临时全解锁 G2566+G3000..3164，不写存档，
+   回 TITLE 恢复原值。 */
+static void cg_cheat_restore(ogs2_engine *eng)
+{
+    int i;
+    if (!eng->cg_cheat_active)
+        return;
+    ogs2_vm_set_var(eng->vm, 8, 2566, eng->cg_saved[0]);
+    for (i = 0; i < 165; i++)
+        ogs2_vm_set_var(eng->vm, 8, 3000 + i, eng->cg_saved[1 + i]);
+    eng->cg_cheat_active = 0;
+}
+static int cg_jump(ogs2_engine *eng, const char *script, int force_unlock)
+{
+    int i;
+    if (eng->done || !script_preload_ok(eng, script))
+        return 0;
+    if (force_unlock && !eng->cg_cheat_active) {
+        ogs2_vm_get_var(eng->vm, 8, 2566, &eng->cg_saved[0]);
+        for (i = 0; i < 165; i++)
+            ogs2_vm_get_var(eng->vm, 8, 3000 + i, &eng->cg_saved[1 + i]);
+        eng->cg_cheat_active = 1;
+    }
+    if (force_unlock) {
+        ogs2_vm_set_var(eng->vm, 8, 2566, 1);
+        for (i = 0; i < 165; i++)
+            ogs2_vm_set_var(eng->vm, 8, 3000 + i, 1);
+    }
+    eng->backlog_active = 0;
+    eng->sysg400_active = 0;
+    eng->cg_replay = 0;
+    engine_reset_run(eng, 1);
+    if (ogs2_vm_start(eng->vm, script) != OGS2_OK) {
+        cg_cheat_restore(eng);
+        return 0;
+    }
+    sync_prev_script(eng);
+    read_switch(eng);
+    eng->frame_dirty = 1;
+    return 1;
+}
 /* 回标题/重启：清全部瞬时状态与图层（保留 G 变量/settings/pak/脚本缓存）。
    title_flags bit0=回标题（cfg13/15=0）、bit1=确认路径（btn_enabled=0）；
    冷启动传 0，不误清 cfg 与 G50。 */
@@ -1717,6 +1793,8 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     /* 原版回 TITLE 清 backlog（FUN_00414760）；已读分表保留 */
     memset(eng->backlog, 0, sizeof(eng->backlog));
     eng->backlog_count = 0; eng->backlog_next = 0;
+    for (i = 0; i < 200; i++)
+        snap_clear(&eng->backlog_snap[i]);
     free(eng->data_struct); eng->data_struct = NULL;
     eng->backlog_page = 0; eng->backlog_hover = -1;
     eng->backlog_dedup_next = 0; eng->msg_text_index = -1;
@@ -1738,7 +1816,7 @@ static void engine_reset_run(ogs2_engine *eng, int title_flags)
     eng->bg_name[0] = eng->chara_name[0] = eng->overlay_name[0] = 0;
     eng->slot2_name[0] = eng->slot4_name[0] = 0;
     eng->mask_name[0] = 0;
-    eng->sysg400_active = 0; eng->skip_mode = 0;
+    eng->sysg400_active = 0; eng->skip_mode = 0; eng->cg_replay = 0;
     set_auto_mode(eng, 0); /* cfg13/15 镜像随 auto 关清（原版
                               reset 调 FUN_00402920(0)）；冷启动
                               sys_config 未读入时不写保留区，
@@ -4378,7 +4456,7 @@ static void backlog_preprocess(ogs2_engine *eng, const uint8_t *text,
         out[o] = '\0';
     }
 }
-static void backlog_add(ogs2_engine *eng, const uint8_t *text, size_t len,
+static int backlog_add(ogs2_engine *eng, const uint8_t *text, size_t len,
                         const uint8_t *voice, size_t voice_len,
                         int32_t text_idx, int32_t voice_idx)
 {
@@ -4391,7 +4469,7 @@ static void backlog_add(ogs2_engine *eng, const uint8_t *text, size_t len,
         eng->backlog_dedup_next = 0;
         if (last >= 0 && eng->backlog[last].text_idx == text_idx &&
             strncmp(eng->backlog[last].text, processed, 384) == 0)
-            return;
+            return -1;
     }
     slot = eng->backlog_next;
     memset(&eng->backlog[slot], 0, sizeof(eng->backlog[slot]));
@@ -4406,6 +4484,7 @@ static void backlog_add(ogs2_engine *eng, const uint8_t *text, size_t len,
     eng->backlog_next = (slot + 1) % 200;
     if (eng->backlog_count < 200)
         eng->backlog_count++;
+    return slot;
 }
 /* 进入 backlog（原版 FUN_0040d1d0：条数>=2 才进，页偏移清零，
    EV 标志决定条目 x）。成功返回 1。 */
@@ -4964,8 +5043,19 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             const char *sn = ogs2_vm_script_name(eng->vm);
             uint32_t gen = ogs2_vm_script_gen(eng->vm);
             if (sn && gen != eng->prev_script_gen) {
-                if (strcmp(sn, "TITLE") == 0 && eng->prev_script[0])
+                if (strcmp(sn, "TITLE") == 0 && eng->prev_script[0]) {
+                    cg_cheat_restore(eng); /* 作弊全解锁不带回标题 */
                     engine_reset_run(eng, 1);
+                }
+                if (strcmp(eng->prev_script, "KAISOU") == 0 &&
+                    strcmp(sn, "KAISOU") != 0 &&
+                    strcmp(sn, "TITLE") != 0 &&
+                    strncmp(sn, "CGMODE", 6) != 0)
+                    eng->cg_replay = 1; /* H 回想场景中，可回跳列表 */
+                else if (strcmp(sn, "KAISOU") == 0 ||
+                         strcmp(sn, "TITLE") == 0 ||
+                         strncmp(sn, "CGMODE", 6) == 0)
+                    eng->cg_replay = 0;
                 sync_prev_script(eng);
             } else if (sn && strcmp(sn, eng->prev_script) != 0) {
                 snprintf(eng->prev_script, sizeof(eng->prev_script),
@@ -5012,9 +5102,13 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                     }
                 }
                 eng->last_shown = 0;
-                if (ev.text)
-                    backlog_add(eng, ev.text, ev.text_len, ev.aux,
-                                ev.aux_len, ev.text_index, ev.arg);
+                if (ev.text) {
+                    int bslot = backlog_add(eng, ev.text, ev.text_len,
+                                            ev.aux, ev.aux_len,
+                                            ev.text_index, ev.arg);
+                    if (bslot >= 0) /* 回跳快照：该句时刻状态 */
+                        snap_take(eng, &eng->backlog_snap[bslot]);
+                }
                 eng->msg_has_voice = ev.aux != NULL;
                 eng->msg_auto_ms = 0; eng->msg_auto_armed = 0;
                 eng->msg_text_index = ev.text_index;
@@ -6521,6 +6615,11 @@ return;
 }
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
+if (bi >= 0 && x >= 695 && x < 759 &&
+    y >= 64 + shown * 104 + 68 && y < 64 + shown * 104 + 98) {
+backlog_rollback(eng, bi); /* 回跳按钮：跳回该句 */
+return;
+}
 if (bi >= 0 && x > x0 && x < x0 + 528 &&
     y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104 &&
     eng->backlog[bi].voice[0]) {
@@ -6705,7 +6804,20 @@ void ogs2_engine_cancel(ogs2_engine *eng, int x, int y)
         return;
     }
     if (eng->backlog_active && !eng->waiting_title && !eng->waiting_book) {
-        backlog_close(eng); /* 右键取消退出（原版 bit1） */
+        /* 长按/右键点条目=回跳该句；点空白=退出（原版 bit1） */
+        int shown, x0 = eng->backlog_ev ? TEXT_X_EV : TEXT_X;
+        for (shown = 0; shown < 3; shown++) {
+            int bi = backlog_shown(eng, shown);
+            if (bi >= 0 && x > x0 && x < x0 + 528 &&
+                y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104 &&
+                backlog_rollback(eng, bi))
+                return;
+        }
+        backlog_close(eng);
+        return;
+    }
+    if (eng->cg_replay && !eng->waiting_menu) {
+        cg_jump(eng, "KAISOU", eng->cg_cheat_active); /* 回跳回想列表 */
         return;
     }
     if (eng->waiting_title) {
@@ -6911,14 +7023,24 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
         eng->frame_dirty = 1;
         return 1;
     }
-    if (cmd == 16) { /* 壳菜单长按后门：强制进鉴赏+全解锁，
-                        不受主菜单/系统画面/BTN_EN 谓词挡 */
-        if (eng->sysg400_active || eng->done)
+    if (cmd == 16) { /* 壳菜单长按后门：强制进 CG鉴赏+全解锁
+                        （CGMODE1，含 KAISOU 回想 H），不受通关
+                        G2566/谓词挡；临时解锁不写存档，回标题恢复。
+                        SYSG400 是道具 ITEM，不是鉴赏。 */
+        if (eng->done)
             return 0;
-        eng->backlog_active = 0;
         eng->effect_type = -1;
-        eng->frame_dirty = 1;
-        return sysg400_open_ex(eng, 1);
+        return cg_jump(eng, "CGMODE1", 1);
+    }
+    if (cmd == 18) { /* 回跳：H 回想场景回列表；backlog 中回跳
+                        最新条；其余同上一选择肢 */
+        if (eng->cg_replay)
+            return cg_jump(eng, "KAISOU", eng->cg_cheat_active);
+        if (eng->backlog_active) {
+            int bi = backlog_shown(eng, 2);
+            return bi >= 0 && backlog_rollback(eng, bi);
+        }
+        cmd = 12;
     }
     if (cmd == 10 && eng->sysg400_active)
         return 0; /* 原版 F7 谓词 FUN_0040ff40 排除鉴赏态，不 toggle */
@@ -7041,9 +7163,18 @@ int ogs2_engine_command(ogs2_engine *eng, int cmd)
             eng->frame_dirty = 1;
             return sysg400_open_ex(eng, 0);
         }
-        if (eng->waiting_menu) { /* 主菜单壳菜单进鉴赏：保留 chip，
-                                    退出恢复主菜单（原版主菜单本有
-                                    鉴赏项，窗口按钮谓词不该挡死） */
+        if (eng->waiting_menu &&
+            strcmp(ogs2_vm_script_name(eng->vm), "TITLE") == 0) {
+            /* 主菜单 CG鉴赏=原版 OMAKE：通关 G2566 后才有；
+               未通关短按不进（长按 cmd16 强制全解锁） */
+            int32_t cleared = 0;
+            ogs2_vm_get_var(eng->vm, 8, 2566, &cleared);
+            if (!cleared || eng->done || eng->effect_type >= 0 ||
+                eng->backlog_active || eng->confirm_kind)
+                return 0;
+            return cg_jump(eng, "CGMODE1", 0);
+        }
+        if (eng->waiting_menu) { /* CG/KAISOU 菜单中：道具 ITEM 保留 chip */
             if (eng->done || eng->effect_type >= 0 ||
                 eng->backlog_active || eng->confirm_kind)
                 return 0;
@@ -8358,6 +8489,16 @@ col = shown == eng->backlog_hover ? ogs2_rgb565(255, 98, 98)
 draw_text_run_alpha_ex(eng, (const uint8_t *)eng->backlog[bi].text,
 strlen(eng->backlog[bi].text), 0, (size_t)-1,
 x0, 64 + shown * 104, col, 255, 1, 1, 0); /* 原版无阴影无行数上限 */
+if (eng->backlog_snap[bi].vm_buf) { /* 回跳按钮（移植附加） */
+int by = 64 + shown * 104 + 68;
+ogs2_fb_fill_rect(&eng->fb, 695, by, 64, 30,
+                  ogs2_rgb565(58, 50, 38));
+ogs2_fb_fill_rect(&eng->fb, 695, by, 64, 1,
+                  ogs2_rgb565(201, 162, 39));
+draw_text_run_alpha_ex(eng, (const uint8_t *)"JUMP",
+                       4, 0, (size_t)-1, 703, by + 3,
+                       ogs2_rgb565(255, 255, 255), 255, 1, 1, 0);
+}
 }
 if (eng->backlog_img_state == 1) {
 int up_state = eng->backlog_arrow_state[0];
@@ -10254,9 +10395,22 @@ static ogs2_err orig_system_load(ogs2_engine *eng, const uint8_t *buf,
 ogs2_err ogs2_engine_system_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
                                  size_t *out_size)
 {
+    ogs2_err err;
+    int cheat;
     if (!eng || !out_size)
         return OGS2_ERR_INVAL;
-    return orig_system_save(eng, buf, cap, out_size);
+    cheat = eng->cg_cheat_active;
+    if (cheat)
+        cg_cheat_restore(eng); /* 作弊全解锁不写存档 */
+    err = orig_system_save(eng, buf, cap, out_size);
+    if (cheat) { /* 写完恢复临时全解锁状态 */
+        int i;
+        eng->cg_cheat_active = 1;
+        ogs2_vm_set_var(eng->vm, 8, 2566, 1);
+        for (i = 0; i < 165; i++)
+            ogs2_vm_set_var(eng->vm, 8, 3000 + i, 1);
+    }
+    return err;
 }
 
 ogs2_err ogs2_engine_system_load(ogs2_engine *eng, const uint8_t *buf,
@@ -11025,6 +11179,17 @@ ogs2_err ogs2_engine_save(ogs2_engine *eng, uint8_t *buf, size_t cap,
 {
     if (!eng || !out_size)
         return OGS2_ERR_INVAL;
+    if (eng->cg_cheat_active) {
+        ogs2_err err;
+        int i;
+        cg_cheat_restore(eng);
+        err = orig_data_save(eng, buf, cap, out_size);
+        eng->cg_cheat_active = 1;
+        ogs2_vm_set_var(eng->vm, 8, 2566, 1);
+        for (i = 0; i < 165; i++)
+            ogs2_vm_set_var(eng->vm, 8, 3000 + i, 1);
+        return err;
+    }
     return orig_data_save(eng, buf, cap, out_size);
 }
 

@@ -1774,14 +1774,9 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_sysg400_hover(e) == 7); /* warp 到块7 */
             ogs2_engine_tap(e, 700, 573); /* 左键退出 chip */
             CHECK(!ogs2_engine_sysg400_active(e));
-            /* 长按后门 command16：强制进+全解锁（作弊状态，
-               不改变量）；块7 仍贴出，退出后普通进入照常 */
-            CHECK(ogs2_engine_command(e, 16) == 1);
-            CHECK(ogs2_engine_sysg400_active(e));
-            for (k = 0; k < 60; k++) ogs2_engine_update(e, 20);
-            fb = ogs2_engine_frame(e);
-            CHECK(px_at(fb, 150, 150) == ogs2_rgb565(255, 0, 0));
-            ogs2_engine_tap(e, 700, 573);
+            /* 长按后门 command16=强制 CG鉴赏全解锁（CGMODE1）；
+               合成包无此脚本应失败且不进道具 ITEM 界面 */
+            CHECK(ogs2_engine_command(e, 16) == 0);
             CHECK(!ogs2_engine_sysg400_active(e));
             ogs2_engine_free(e);
             free(scw_sysg); free(g400); free(g401); free(g402);
@@ -5831,7 +5826,7 @@ static void test_auto_backlog(void)
         ogs2_engine_update(e, 2000); /* backlog 內待 2s > need1500 */
         t = ogs2_engine_msg_text(e, &tl);
         CHECK(tl == 2 && t[0] == 'Y'); /* 凍結畫面未推進 */
-        ogs2_engine_cancel(e, 400, 300); /* 右鍵退出 */
+        ogs2_engine_cancel(e, 100, 500); /* 點空白退出（點條目=回跳） */
         CHECK(!ogs2_engine_backlog_active(e));
         ogs2_engine_update(e, 16); /* 牆鐘到期即推進到 End */
         ogs2_engine_update(e, 16);

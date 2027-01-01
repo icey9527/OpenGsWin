@@ -2780,7 +2780,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 @"存档画面", @"读档画面",
                 @"设置", @"回想",
                 @"隐藏窗口", @"回标题",
-                @"快存", @"快读", @"鉴赏", nil];
+                @"快存", @"快读", @"CG鉴赏", nil];
             SEL acts[11] = { @selector(cmdAuto), @selector(cmdSkip),
                 @selector(cmdSave), @selector(cmdLoad),
                 @selector(cmdConfig), @selector(cmdBacklog),
@@ -2854,7 +2854,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     case 5:  return @"回想";
     case 6:  return @"隐藏窗口";
     case 7:  return @"重播logo";
-    case 10: return @"鉴赏";
+    case 10: return @"CG鉴赏";
     case 11: return @"退出游戏";
     case 12: return @"上一选择肢";
     case 13: return @"快存";

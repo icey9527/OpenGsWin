@@ -31,21 +31,21 @@ static const char *const ogs_menu_strings[3][OGS_MI_COUNT] = {
     { /* zh */
         "文字编码", "文字速度", "画面缩放", "全屏", "主音量",
         "自动阅读（A）", "跳过（K）", "存档画面", "读档画面", "回想",
-        "隐藏窗口", "回标题", "鉴赏", "原版游戏设置", "菜单语言",
+        "隐藏窗口", "回标题", "CG鉴赏", "原版游戏设置", "菜单语言",
         "退出游戏", "按住快进", "快存", "快读", "返回游戏列表"
     },
     { /* ja */
         "文字コード", "文字速度", "画面スケール", "フルスクリーン",
         "主音量", "オート（A）", "スキップ（K）", "セーブ画面",
         "ロード画面", "バックログ", "ウィンドウ非表示", "タイトルへ",
-        "鑑賞", "原版ゲーム設定", "メニュー言語", "ゲーム終了",
+        "CG鑑賞", "原版ゲーム設定", "メニュー言語", "ゲーム終了",
         "長押し早送り", "クイックセーブ", "クイックロード",
         "ゲーム一覧へ"
     },
     { /* en */
         "Encoding", "Text speed", "Scale", "Fullscreen", "Volume",
         "Auto (A)", "Skip (K)", "Save", "Load", "Backlog",
-        "Hide window", "Title", "Gallery", "Game settings",
+        "Hide window", "Title", "CG Gallery", "Game settings",
         "Menu language", "Quit", "Hold fast-forward", "Quick save",
         "Quick load", "Game list"
     }
