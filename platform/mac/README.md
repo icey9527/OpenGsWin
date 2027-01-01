@@ -23,6 +23,14 @@ Apple Silicon 最低 macOS 11。游戏资源外置，不含游戏数据。
 .app 所在目录不可写（如装在 /Applications）时自动改放
 `~/Library/Application Support/OpenGsWin/saves/`。
 
+GsWin5 游戏（DataPack5 包，如外传）同样支持：放法同上，
+`game.ini` 可指定入口脚本（缺省 `SysEntry`）与编码（缺省
+CP936，Tab 面板手动改过后以手动为准）。存档在
+`saves/<游戏>/SAVE/` 下：`dataNNN.sav`（快存为 `data127.sav`）
+与 `SysFlag.dat`/`SysEnv.dat`/`SysMsgFlag.dat`，原版格式。
+文字靠游戏文件夹里的 `font.atlas` 图集绘制（无图集时为占位
+方块，请把图集与 pak 放一起）。
+
 文字用系统自带黑体（PingFang SC，缺失回退 Heiti SC）绘制，
 不用自备字体。有 `chs.pak` 时编码自动切 CP936，无则 CP932；
 手动改过后记住你的选择。
