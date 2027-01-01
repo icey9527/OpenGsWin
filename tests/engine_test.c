@@ -2371,10 +2371,9 @@ static void test_effect_grad(void)
                     eb = 31; break;
             case 4: eg = (int)(63 * f + 0.5);
                     eb = (int)(31 * (1 - f) + 0.5); break;
-            default: /* 69 */
-                if (q < 4) { er = (int)(31 * f + 0.5);
-                             eg = (int)(63 * f + 0.5); eb = 31; }
-                else eg = 63;
+            default: /* 69: 旧蓝面 mode2 加算快照 alpha=cur/4,
+                        蓝已饱和 r/g 不升, 终态保留旧面不跳新绿 */
+                er = 0; eg = 0; eb = 31;
                 break;
             }
             if (abs(r - er) > 2 || abs(g - eg) > 2 || abs(b - eb) > 2)
@@ -2511,7 +2510,8 @@ static void test_selfcheck_fx(void)
     tb_arg_int(&bodies[n], 1); tb_arg_omit(&bodies[n]); \
     tb_arg_omit(&bodies[n]); n++; } while (0)
 
-    /* F1 EFFECT44 256->0 步长-4 共64帧 / F2 EFFECT45 0->256 */
+    /* F1/F2 EFFECT44/45: 无 case(0x44/0x45=68/69 误读纠正),
+       default return4 即时保留旧蓝面不阻塞 */
     n = 0; FX_BG(0); ops[n] = 89; n++; FX_BG(1); FX_EFFECT(44);
     ops[n] = 89; n++; FX_BG(0); ops[n] = 2; n++;
     scw[0] = make_scw(ops, bodies, n, strs, 9, &ls[0]); FX_RESET();
@@ -2664,19 +2664,21 @@ static void test_selfcheck_fx(void)
     entries[23] = (pak_entry_in){"F17", scw[16], ls[16]};
     pak = make_pak(entries, 24, &lpak);
 
-    for (k = 0; k < 2; k++) { /* F1/F2: 44/45 共64帧，50帧未完70帧已完 */
+    for (k = 0; k < 2; k++) { /* F1/F2: 44/45 即时保留旧蓝面到 PAUSE */
         ogs2_engine *e = ogs2_engine_new();
         const ogs2_fb *fb;
         CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
         CHECK(ogs2_engine_start_script(e, k ? "F2" : "F1") == OGS2_OK);
         ogs2_engine_update(e, 25);
-        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿+EFFECT */
-        for (i = 0; i < 50; i++) ogs2_engine_update(e, 25);
-        ogs2_engine_tap(e, 400, 100); /* 未完：只跳特效 */
+        fb = ogs2_engine_frame(e);
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG绿+EFFECT44/45 */
         ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
-        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 255, 0));
-        CHECK(px_at(fb, 400, 100) != ogs2_rgb565(0, 0, 255));
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> BG蓝 */
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_free(e);
         e = ogs2_engine_new();
         CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
@@ -5581,6 +5583,220 @@ static void test_auto_backlog(void)
     free(scw); free(pak);
 }
 
+/* ---------- 冷门审计C组: EFFECT冷门量程/终态、ANIM未知、MASK121、
+   SPRITE别名、BG_FADE mode!=0 (fix/cold-fx-20270101) ---------- */
+static void test_cold_fx(void)
+{
+    const char *strs[] = {"BGIMG", "BG2", "MASKIMG", "OVER", "RED"};
+    static const struct { int ty, frames; } cases[] = {
+        {38,128},{39,128},{40,128},{41,128},{42,128},{43,64},
+        {44,0},{45,0},
+        {48,64},{49,32},{50,64},{51,32},{52,64},{53,32},{54,64},{55,32},
+        {60,64},{61,64},{62,64},{63,64},{64,64},{65,64},{66,64},{67,64},
+        {68,64},{69,64},
+        {82,20},{83,20},{84,16},{85,20},{86,20},{87,16},{88,64},{89,32},
+        {90,90},{91,90},{92,0},{93,0},{106,128}
+    };
+    const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
+    uint32_t ops[24];
+    tbuf bodies[24];
+    int n, i, k;
+    uint8_t *scw[48];
+    size_t ls[48];
+    uint8_t *bg, *bg2, *mask, *over, *red, *pak;
+    size_t lbg, lbg2, lmask, lover, lred, lpak;
+    pak_entry_in entries[56];
+    static char names[48][8];
+    memset(bodies, 0, sizeof(bodies));
+#define CF_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
+    bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
+#define CF_BG(si) do { ops[n] = 118; tb_arg_str(&bodies[n], si); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++; } while (0)
+#define CF_PAUSE() do { ops[n] = 89; n++; } while (0)
+#define CF_END() do { ops[n] = 2; n++; } while (0)
+#define CF_EFFECT(ty) do { ops[n] = 126; tb_arg_int(&bodies[n], ty); \
+    tb_arg_int(&bodies[n], 1); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); n++; } while (0)
+
+    for (k = 0; k < ncases; k++) {
+        n = 0; CF_BG(0);
+        ops[n] = 120; tb_arg_str(&bodies[n], 2); n++; /* MASK */
+        CF_PAUSE(); CF_BG(1); CF_EFFECT(cases[k].ty);
+        CF_PAUSE(); CF_END();
+        scw[k] = make_scw(ops, bodies, n, strs, 5, &ls[k]); CF_RESET();
+        snprintf(names[k], sizeof(names[k]), "C%d", cases[k].ty);
+    }
+    /* X0 MASK121 字节流 / X1 ANIM6 no-op / X2 SPRITE0 别名 /
+       X3 BG_FADE mode1 场景减半 */
+    n = 0; CF_BG(0);
+    ops[n] = 121; tb_arg_str(&bodies[n], 4); n++; /* MASK121 RED */
+    CF_PAUSE(); CF_BG(1); CF_EFFECT(21); CF_PAUSE(); CF_END();
+    scw[ncases] = make_scw(ops, bodies, n, strs, 5, &ls[ncases]);
+    CF_RESET(); snprintf(names[ncases], 8, "X0");
+    n = 0; CF_BG(0); CF_EFFECT(11); CF_PAUSE();
+    ops[n] = 244; tb_arg_int(&bodies[n], 6); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    CF_PAUSE(); CF_END();
+    scw[ncases+1] = make_scw(ops, bodies, n, strs, 5, &ls[ncases+1]);
+    CF_RESET(); snprintf(names[ncases+1], 8, "X1");
+    n = 0; CF_BG(0);
+    ops[n] = 119; tb_arg_int(&bodies[n], 0); tb_arg_str(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    CF_PAUSE();
+    ops[n] = 244; tb_arg_int(&bodies[n], 4); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    CF_PAUSE(); CF_END();
+    scw[ncases+2] = make_scw(ops, bodies, n, strs, 5, &ls[ncases+2]);
+    CF_RESET(); snprintf(names[ncases+2], 8, "X2");
+    n = 0; CF_BG(0);
+    ops[n] = 119; tb_arg_int(&bodies[n], 4); tb_arg_str(&bodies[n], 4);
+    tb_arg_int(&bodies[n], 400); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 2); tb_arg_int(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 1); n++;
+    CF_PAUSE();
+    ops[n] = 128; tb_arg_str(&bodies[n], 3); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 25);
+    tb_arg_int(&bodies[n], 20); tb_arg_int(&bodies[n], 1); n++;
+    CF_PAUSE(); CF_END();
+    scw[ncases+3] = make_scw(ops, bodies, n, strs, 5, &ls[ncases+3]);
+    CF_RESET(); snprintf(names[ncases+3], 8, "X3");
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    bg2 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &lbg2);
+    mask = make_grp_solid(800, 600, 24, 255, 255, 255, 255, &lmask);
+    { int x, y; for (y = 0; y < 600; y++) for (x = 0; x < 400; x++) {
+        uint8_t *px = mask + 40 + (y * 800 + x) * 3;
+        px[0] = px[1] = px[2] = 0; } } /* 左半黑右半白 */
+    over = make_grp_solid(200, 200, 32, 255, 255, 0, 255, &lover);
+    red = make_grp_solid(800, 600, 32, 255, 0, 0, 255, &lred);
+    for (k = 0; k < ncases + 4; k++)
+        entries[k] = (pak_entry_in){names[k], scw[k], ls[k]};
+    entries[ncases+4] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[ncases+5] = (pak_entry_in){"BG2", bg2, lbg2};
+    entries[ncases+6] = (pak_entry_in){"MASKIMG", mask, lmask};
+    entries[ncases+7] = (pak_entry_in){"OVER", over, lover};
+    entries[ncases+8] = (pak_entry_in){"RED", red, lred};
+    pak = make_pak(entries, ncases + 9, &lpak);
+
+    for (k = 0; k < ncases; k++) {
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int steps;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, names[k]) == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e); /* 旧蓝面呈现 */
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25); /* BG绿+EFFECT 首帧/即时 */
+        steps = 1;
+        while (steps < cases[k].frames) {
+            ogs2_engine_update(e, 25); steps++;
+        }
+        fb = ogs2_engine_frame(e);
+        if (cases[k].ty >= 60 && cases[k].ty <= 67) {
+            /* 终态: 旧蓝面+掩膜加算(左黑不变/右白饱和), 不跳新绿 */
+            CHECK(px_at(fb, 100, 100) == ogs2_rgb565(0, 0, 255));
+            if (cases[k].ty % 2 == 1)
+                CHECK(px_at(fb, 700, 100) == ogs2_rgb565(255, 255, 255));
+        }
+        if (cases[k].ty == 44 || cases[k].ty == 45 ||
+            cases[k].ty == 92 || cases[k].ty == 93)
+            CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        if (cases[k].ty == 82 || cases[k].ty == 83) {
+            int g = (px_at(fb, 400, 100) >> 5) & 63;
+            CHECK(g >= 20 && g <= 26); /* 绿BG压暗160 终态保留 */
+        }
+        if (cases[k].ty == 84) {
+            int g = (px_at(fb, 400, 100) >> 5) & 63;
+            CHECK(g >= 28 && g <= 34); /* 压暗128 */
+        }
+        ogs2_engine_tap(e, 400, 100); /* PAUSE -> END */
+        ogs2_engine_update(e, 25);
+        if (!ogs2_engine_done(e))
+            printf("cold type%d frames%d not done\n",
+                   cases[k].ty, cases[k].frames);
+        CHECK(ogs2_engine_done(e)); /* 恰 frames 步播完 */
+        ogs2_engine_free(e);
+    }
+    {   /* X0 MASK121: RED 32bpp 字节流 B=0,G=0,R=255,A=255 循环,
+           x=0 m=0 已全绿, x=2 m=255 仍旧蓝 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "X0") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        ogs2_engine_tap(e, 400, 100);
+        for (i = 0; i < 16; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(((px_at(fb, 0, 100) >> 5) & 63) >= 61);
+        CHECK((px_at(fb, 2, 100) & 31) >= 30 &&
+              ((px_at(fb, 2, 100) >> 5) & 63) <= 1);
+        ogs2_engine_free(e);
+    }
+    {   /* X1 ANIM6 no-op: EFFECT11 停黑不被清 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "X1") == OGS2_OK);
+        for (i = 0; i < 80; i++) ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == 0);
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == 0); /* ANIM6 后仍停黑 */
+        ogs2_engine_free(e);
+    }
+    {   /* X2 SPRITE0 别名: 只换 surface 不可见, ANIM4 后才显绿 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "X2") == OGS2_OK);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 400, 100) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_tap(e, 400, 100);
+        for (i = 0; i < 10; i++) ogs2_engine_update(e, 20);
+        fb = ogs2_engine_frame(e);
+        CHECK(((px_at(fb, 400, 100) >> 5) & 63) >= 40);
+        ogs2_engine_free(e);
+    }
+    {   /* X3 BG_FADE mode1: 红 sprite 区被 alpha128 蓝 BG 减半
+           (r~15,b~15), overlay 区黄, 其余蓝 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        int r, b;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "X3") == OGS2_OK);
+        for (i = 0; i < 80; i++) ogs2_engine_update(e, 20);
+        fb = ogs2_engine_frame(e);
+        CHECK(((px_at(fb, 500, 200) >> 11) & 31) >= 28); /* 红 sprite */
+        ogs2_engine_tap(e, 400, 100);
+        ogs2_engine_update(e, 25);
+        fb = ogs2_engine_frame(e);
+        r = (px_at(fb, 500, 200) >> 11) & 31;
+        b = px_at(fb, 500, 200) & 31;
+        if (!(r >= 12 && r <= 18 && b >= 12 && b <= 18))
+            printf("X3 mode1 red area r%d b%d\n", r, b);
+        CHECK(r >= 12 && r <= 18 && b >= 12 && b <= 18);
+        CHECK(px_at(fb, 100, 100) == ogs2_rgb565(255, 255, 0));
+        CHECK(px_at(fb, 100, 300) == ogs2_rgb565(0, 0, 255));
+        ogs2_engine_free(e);
+    }
+    for (k = 0; k < ncases + 4; k++) free(scw[k]);
+    free(bg); free(bg2); free(mask); free(over); free(red); free(pak);
+#undef CF_RESET
+#undef CF_BG
+#undef CF_PAUSE
+#undef CF_END
+#undef CF_EFFECT
+}
+
 int main(int argc, char **argv)
 {
     test_auto_backlog();
@@ -5602,6 +5818,7 @@ int main(int argc, char **argv)
     test_effect3a();
     test_effect3c();
     test_effect3d();
+    test_cold_fx();
     test_backlog_read();
     test_ui_state_machine();
     test_input_audit();
