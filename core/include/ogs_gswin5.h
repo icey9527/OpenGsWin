@@ -31,9 +31,43 @@ void ogs5_backend_set_encoding(void *impl, int encoding);
 /* 音频拉取：44100Hz 16-bit 立体声，frames 帧写入 out（2*frames 个）。 */
 void ogs5_backend_audio_render(void *impl, int16_t *out, size_t frames);
 /* 存读回调（壳层落盘用）：is_load=0 存档、1 读档，slot 为槽号。
-   后端另有进程内快照保证无回调时也能存/读（不落盘）。 */
+   SAVE_SLOT 时后端先做进程内快照再回调，壳层在回调里调
+   ogs5_backend_save_bytes 取 data%03d.sav 字节落盘；
+   LOAD_SLOT 时先回调，壳层读文件调 ogs5_backend_load_bytes
+   填回快照槽，后端随后恢复。无回调时快照仍可进程内存/读。 */
 typedef int (*ogs5_save_cb)(void *user, int slot, int is_load);
 void ogs5_backend_set_save_cb(void *impl, ogs5_save_cb cb, void *user);
+/* 快照槽 -> 原版 data%03d.sav 容器字节（8 段/段大小/LZSS+加密
+   与原版一致；段3=var4、段4=str40 与原版同布局，段0 首 128B
+   为当前脚本名同原版，其后为移植状态标记段，见 docs/gswin5.md。
+   out 由调用方 free。槽无快照返回 OGS2_ERR_RANGE。 */
+ogs2_err ogs5_backend_save_bytes(void *impl, int slot,
+                                 uint8_t **out, size_t *out_size);
+/* data%03d.sav 字节 -> 快照槽（不立即恢复，LOAD_SLOT 随后恢复；
+   快存快读壳层可直接调 ogs5_backend_snapshot_load）。
+   带移植标记的档完整恢复；原版 PC 档无标记时部分恢复
+   （var4/str40 + 段0 脚本名从头执行），state.last_load_partial=1。 */
+ogs2_err ogs5_backend_load_bytes(void *impl, int slot,
+                                 const uint8_t *data, size_t size);
+int ogs5_backend_snapshot_load(void *impl, int slot);
+/* 系统文件落盘/读回（壳层 SAVE/ 目录）：SysFlag.dat
+   （var2+str20，296000B 明文同原版）、SysEnv.dat（config）、
+   SysMsgFlag.dat（已读 bitset）。bytes 的 out 由调用方 free；
+   load 失败不改当前状态。 */
+ogs2_err ogs5_backend_sysflag_bytes(void *impl, uint8_t **out,
+                                    size_t *out_size);
+ogs2_err ogs5_backend_sysflag_load(void *impl, const uint8_t *data,
+                                   size_t size);
+ogs2_err ogs5_backend_sysenv_bytes(void *impl, uint8_t **out,
+                                   size_t *out_size);
+ogs2_err ogs5_backend_sysenv_load(void *impl, const uint8_t *data,
+                                  size_t size);
+ogs2_err ogs5_backend_msgflag_bytes(void *impl, uint8_t **out,
+                                    size_t *out_size);
+ogs2_err ogs5_backend_msgflag_load(void *impl, const uint8_t *data,
+                                   size_t size);
+/* 按住快进（Ctrl）：与 command 9 的 skip 开关叠加，松开即停。 */
+void ogs5_backend_set_ctrl_skip(void *impl, int on);
 
 typedef enum ogs5_wait_kind {
     OGS5_WAIT_NONE = 0, OGS5_WAIT_MSG, OGS5_WAIT_TIMER, OGS5_WAIT_KEY,
@@ -52,6 +86,11 @@ typedef struct ogs5_backend_state {
     uint64_t missing_res;   /* 资源包中找不到的图/音次数 */
     uint64_t unknown_ops;   /* 未命名 opcode 次数 */
     int last_save_slot;     /* 最近 SAVE_SLOT/LOAD_SLOT 槽号，无为 -1 */
+    int backlog_active;     /* 回想界面打开中 */
+    int backlog_count;      /* 回想条目数 */
+    int auto_mode;          /* 自动播放开 */
+    int skip_mode;          /* 快进开（含 Ctrl 按住） */
+    int last_load_partial;  /* 最近读档为原版 PC 档部分恢复 */
 } ogs5_backend_state;
 void ogs5_backend_get_state(void *impl, ogs5_backend_state *out);
 /* opcode 元信息（99 个已命名）：category 见 ogs5_op_category。 */

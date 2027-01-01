@@ -627,6 +627,153 @@ static void wait5_test(void)
     ogs_backend_free(backend);
 }
 
+/* 多条目 DataPack5（entry + SysSaveMode 等系统脚本） */
+static size_t build_pak_multi(uint8_t *out, const char *const *names,
+                              const uint8_t *const *datas,
+                              const size_t *lens, int count)
+{
+    static uint8_t index[0x68 * 8], comp[1024];
+    size_t comp_len, data_off, off = 0;
+    int i;
+    memset(index, 0, sizeof(index));
+    for (i = 0; i < count; i++) {
+        memcpy(index + i * 0x68, names[i], strlen(names[i]) + 1);
+        put32(index + i * 0x68 + 0x40, (uint32_t)off);
+        put32(index + i * 0x68 + 0x44, (uint32_t)lens[i]);
+        off += lens[i];
+    }
+    comp_len = lzss_literal(index, (size_t)count * 0x68, comp);
+    memset(out, 0, 0x48);
+    memcpy(out, "DataPack5", 9);
+    memcpy(out + 0x10, "TEST", 5);
+    put32(out + 0x30, 0x50001);
+    put32(out + 0x34, (uint32_t)comp_len);
+    put32(out + 0x3C, (uint32_t)count);
+    data_off = 0x48 + comp_len;
+    put32(out + 0x40, (uint32_t)data_off);
+    put32(out + 0x44, 0x48);
+    memcpy(out + 0x48, comp, comp_len);
+    off = data_off;
+    for (i = 0; i < count; i++) {
+        memcpy(out + off, datas[i], lens[i]);
+        off += lens[i];
+    }
+    return off;
+}
+
+static void msg5(scw_builder *b, int id, const char *text)
+{
+    sb_begin(b, 0x01A8, 0); sb_int(b, id); sb_strarg(b, text); sb_end(b);
+}
+
+/* 可玩接线：backlog/auto/skip/系统画面/存档容器往返/系统文件 */
+static void playable5_test(void)
+{
+    static uint8_t scw1[4096], scw2[2048], data[8192];
+    scw_builder main_script = {0}, sys_script = {0};
+    const char *names[2] = { "entry", "SysSaveMode" };
+    const uint8_t *datas[2];
+    size_t lens[2], pak_len;
+    ogs_backend *be;
+    ogs5_backend_state st;
+    uint8_t *save = NULL, *sys = NULL;
+    size_t save_len = 0, sys_len = 0;
+    int i;
+
+    msg5(&main_script, 1, "first line");
+    msg5(&main_script, 2, "second line");
+    msg5(&main_script, 3, "third line");
+    sb_begin(&main_script, 0x00E1, 0); sb_end(&main_script);
+    sb_begin(&main_script, 9, 0); sb_end(&main_script);
+    sb_begin(&sys_script, 0x00E1, 0); sb_end(&sys_script);
+    sb_begin(&sys_script, 0x01C6, 0); sb_end(&sys_script);
+    datas[0] = scw1; lens[0] = sb_build(&main_script, scw1);
+    datas[1] = scw2; lens[1] = sb_build(&sys_script, scw2);
+    pak_len = build_pak_multi(data, names, datas, lens, 2);
+
+    /* backlog + 系统画面 + 快存容器 */
+    be = ogs_backend_new(&ogs_gswin5_ops);
+    CHECK(be != NULL);
+    CHECK(ogs5_backend_attach(be->impl, data, pak_len, "entry") == OGS2_OK);
+    be->ops->update(be->impl, 16);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 1);
+    CHECK(st.backlog_count == 1 && !st.backlog_active);
+    be->ops->wheel(be->impl, -1, 400, 300);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.backlog_active == 1);
+    be->ops->tap(be->impl, 400, 300); /* 单指点任意处退出 */
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.backlog_active == 0 && st.wait_kind == OGS5_WAIT_MSG);
+    CHECK(be->ops->command(be->impl, 1) == 1); /* SysSaveMode */
+    be->ops->update(be->impl, 16);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.wait_kind == OGS5_WAIT_KEY);
+    be->ops->tap(be->impl, 400, 300);
+    be->ops->update(be->impl, 16);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 1);
+    CHECK(strcmp(st.msg_text, "first line") == 0);
+    be->ops->tap(be->impl, 400, 300);
+    be->ops->tap(be->impl, 400, 300);
+    be->ops->update(be->impl, 16);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.msg_id == 2 && st.backlog_count == 2);
+    CHECK(be->ops->command(be->impl, 13) == 1); /* 快存 */
+    CHECK(ogs5_backend_save_bytes(be->impl, 127, &save, &save_len) ==
+          OGS2_OK);
+    CHECK(save_len > 544 && memcmp(save, "LILITH LocalData", 16) == 0);
+    {
+        ogs5_save parsed;
+        CHECK(ogs5_save_parse(save, save_len, &parsed) == OGS2_OK);
+        CHECK(parsed.seg_count == 8);
+        CHECK(parsed.seg_sizes[3] == 40000 &&
+              parsed.seg_sizes[4] == 256000);
+        ogs5_save_free(&parsed);
+    }
+    CHECK(ogs5_backend_sysflag_bytes(be->impl, &sys, &sys_len) == OGS2_OK);
+    CHECK(sys_len > 64 && memcmp(sys, "LILITH SysData", 14) == 0);
+    free(sys); sys = NULL;
+    CHECK(ogs5_backend_msgflag_bytes(be->impl, &sys, &sys_len) == OGS2_OK);
+    CHECK(sys_len > 0x18 && memcmp(sys, "MsgReadFlag", 11) == 0);
+    ogs_backend_free(be);
+
+    /* 新后端读回存档 + 系统文件 */
+    be = ogs_backend_new(&ogs_gswin5_ops);
+    CHECK(ogs5_backend_attach(be->impl, data, pak_len, "entry") == OGS2_OK);
+    CHECK(ogs5_backend_msgflag_load(be->impl, sys, sys_len) == OGS2_OK);
+    free(sys); sys = NULL;
+    CHECK(ogs5_backend_load_bytes(be->impl, 127, save, save_len) == OGS2_OK);
+    free(save); save = NULL;
+    CHECK(ogs5_backend_snapshot_load(be->impl, 127) == 1);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.wait_kind == OGS5_WAIT_MSG && st.msg_id == 2);
+    CHECK(strcmp(st.msg_text, "second line") == 0);
+    CHECK(st.backlog_count == 2 && !st.last_load_partial);
+    ogs_backend_free(be);
+
+    /* skip 连推到结束 */
+    be = ogs_backend_new(&ogs_gswin5_ops);
+    CHECK(ogs5_backend_attach(be->impl, data, pak_len, "entry") == OGS2_OK);
+    be->ops->update(be->impl, 16);
+    CHECK(be->ops->command(be->impl, 9) == 1);
+    be->ops->update(be->impl, 16);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.done == 1 && st.backlog_count == 3);
+    ogs_backend_free(be);
+
+    /* auto 推进 */
+    be = ogs_backend_new(&ogs_gswin5_ops);
+    CHECK(ogs5_backend_attach(be->impl, data, pak_len, "entry") == OGS2_OK);
+    be->ops->update(be->impl, 16);
+    CHECK(be->ops->command(be->impl, 8) == 1);
+    for (i = 0; i < 200; i++)
+        be->ops->update(be->impl, 100);
+    ogs5_backend_get_state(be->impl, &st);
+    CHECK(st.msg_id >= 2);
+    ogs_backend_free(be);
+}
+
 int main(int argc, char **argv)
 {
     uint8_t scw[512], pakbuf[1024];
@@ -648,6 +795,7 @@ int main(int argc, char **argv)
     control_loop5_test();
     call5_test();
     wait5_test();
+    playable5_test();
     CHECK(ogs5_opcode_name(0x0009) != NULL);
     CHECK(ogs5_opcode_name(0x01A8) != NULL);
     CHECK(ogs5_pak_open(pakbuf, pak_len, &pak) == OGS2_OK);

@@ -1,6 +1,8 @@
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ogs_backend.h"
+#include "ogs2_endian.h"
 #include "ogs_gswin5.h"
 #include "ogs2_audio.h"
 #include "ogs2_text.h"
@@ -20,6 +22,21 @@
 #define LOOP_SLOTS 4
 #define SE_SLOTS 32
 #define UI_SE_CHAN (LOOP_SLOTS + SE_SLOTS - 1)
+#define BACKLOG_MAX 200
+#define READ_SCRIPTS_MAX 64
+#define READ_BITS_MAX 8192 /* 每脚本已读 bitset 上限字节（msg_id<65536） */
+
+typedef struct {
+    char text[512];
+    char voice[65];
+    int msg_id;
+} backlog5;
+
+typedef struct {
+    char name[33];
+    uint8_t *bits;
+    uint32_t bits_len;
+} read5;
 
 typedef struct {
     int used;
@@ -118,6 +135,24 @@ typedef struct {
     void *save_user;
     char bg_name[65];
     int in_sys_title;       /* 回标题 reset_all 边沿检测 */
+    /* 回想/自动/快进（壳层 command 5/8/9 与滚轮上） */
+    backlog5 backlog[BACKLOG_MAX];
+    int backlog_count;      /* 有效条目数（环形，head 为最旧） */
+    int backlog_head;
+    int backlog_active;
+    int backlog_page;       /* 0=最新页，越大越旧 */
+    int auto_mode, skip_mode, ctrl_skip;
+    int auto_timer_ms;
+    /* 系统画面（存/读/设置/鉴赏脚本压栈）：返回原深度时恢复
+       被打断的 MSG 等待，避免丢当前句。 */
+    int sys_depth;          /* 压栈前 VM 深度，0=不在系统画面 */
+    char sys_msg_buf[512];
+    int sys_msg_id, sys_msg_waiting, sys_win_visible;
+    uint32_t last_msg_inst; /* 当前 MSG 指令序号（系统画面返回重演） */
+    int last_msg_depth;
+    int last_load_partial;
+    read5 reads[READ_SCRIPTS_MAX];
+    int read_count;
 } impl5;
 
 
@@ -279,7 +314,8 @@ static void reset_var4_418c67(impl5 *im)
     for (i = 0; i < sizeof(idx) / sizeof(idx[0]); i++)
         im->vm.var4[idx[i]] = 0;
 }
-static void reset_backend_state(impl5 *im, int clear_snaps)
+static void reset_backend_state(impl5 *im, int clear_snaps,
+                                int clear_history)
 {
     int i;
     for (i = 0; i < LAYER_MAX; i++) {
@@ -316,7 +352,112 @@ static void reset_backend_state(impl5 *im, int clear_snaps)
     im->staff_label[0] = 0;
     im->bg_name[0] = 0;
     im->in_sys_title = 0;
+    im->backlog_active = 0;
+    im->backlog_page = 0;
+    if (clear_history) {
+        im->backlog_count = 0;
+        im->backlog_head = 0;
+    }
+    im->auto_mode = 0;
+    im->skip_mode = 0;
+    im->ctrl_skip = 0;
+    im->auto_timer_ms = 0;
+    im->sys_depth = 0;
+    im->sys_msg_waiting = 0;
     im->dirty = 1;
+}
+
+static void backlog_push(impl5 *im, const char *text, const char *voice,
+                         int msg_id)
+{
+    int idx;
+    if (!text || !text[0])
+        return;
+    if (im->backlog_count < BACKLOG_MAX) {
+        idx = (im->backlog_head + im->backlog_count) % BACKLOG_MAX;
+        im->backlog_count++;
+    } else {
+        idx = im->backlog_head;
+        im->backlog_head = (im->backlog_head + 1) % BACKLOG_MAX;
+    }
+    strncpy(im->backlog[idx].text, text,
+            sizeof(im->backlog[idx].text) - 1);
+    im->backlog[idx].text[sizeof(im->backlog[idx].text) - 1] = 0;
+    strncpy(im->backlog[idx].voice, voice ? voice : "",
+            sizeof(im->backlog[idx].voice) - 1);
+    im->backlog[idx].voice[sizeof(im->backlog[idx].voice) - 1] = 0;
+    im->backlog[idx].msg_id = msg_id;
+}
+
+/* 已读标记（SysMsgFlag）：脚本名 -> bitset，bit=msg_id。 */
+static read5 *read_get(impl5 *im, const char *name, int create)
+{
+    int i;
+    for (i = 0; i < im->read_count; i++)
+        if (strcmp(im->reads[i].name, name) == 0)
+            return &im->reads[i];
+    if (!create || im->read_count >= READ_SCRIPTS_MAX)
+        return NULL;
+    memset(&im->reads[im->read_count], 0, sizeof(read5));
+    strncpy(im->reads[im->read_count].name, name, 32);
+    return &im->reads[im->read_count++];
+}
+static void read_mark(impl5 *im, const char *script, int msg_id)
+{
+    read5 *r;
+    uint32_t need;
+    if (!script || !script[0] || msg_id < 0 || msg_id >= READ_BITS_MAX * 8)
+        return;
+    r = read_get(im, script, 1);
+    if (!r)
+        return;
+    need = (uint32_t)msg_id / 8 + 1;
+    if (need > r->bits_len) {
+        uint8_t *nb = (uint8_t *)realloc(r->bits, need);
+        if (!nb)
+            return;
+        memset(nb + r->bits_len, 0, need - r->bits_len);
+        r->bits = nb;
+        r->bits_len = need;
+    }
+    r->bits[msg_id / 8] |= (uint8_t)(1u << (msg_id % 8));
+}
+
+/* 系统画面脚本压栈（存/读/设置/鉴赏/回标题/退出确认）：
+   只在 MSG/KEY 等待且不在系统画面时允许；保存被打断的 MSG，
+   脚本返回原深度后由 update 恢复等待。脚本缺失返回 0。 */
+static int sys_push(impl5 *im, const char *script)
+{
+    if (im->sys_depth || im->backlog_active)
+        return 0;
+    if (im->wait_kind != OGS5_WAIT_MSG &&
+        im->wait_kind != OGS5_WAIT_KEY &&
+        im->wait_kind != OGS5_WAIT_MENU)
+        return 0;
+    im->sys_msg_waiting = im->wait_kind == OGS5_WAIT_MSG;
+    memcpy(im->sys_msg_buf, im->msg_buf, sizeof(im->sys_msg_buf));
+    im->sys_msg_id = im->msg_id;
+    im->sys_win_visible = im->win_visible;
+    {
+        int depth_before = im->vm.depth;
+        if (ogs5_vm_push_script(&im->vm, script) != OGS2_OK) {
+            im->sys_msg_waiting = 0;
+            return 0;
+        }
+        /* 当前句 ip 已越过 MSG：回退到 MSG 指令，系统脚本返回后
+           重演当前句（backlog/语音去重见 MSG 处理），不丢句不跳句 */
+        if (im->sys_msg_waiting && im->last_msg_depth == depth_before)
+            im->vm.frames[depth_before - 1].ip = im->last_msg_inst;
+    }
+    im->sys_depth = im->vm.depth - 1;
+    if (im->sys_depth <= 0)
+        im->sys_depth = 1;
+    im->wait_kind = OGS5_WAIT_NONE;
+    im->menu_visible = 0;
+    im->auto_mode = 0;
+    im->skip_mode = 0;
+    im->dirty = 1;
+    return 1;
 }
 
 static void snapshot_save(impl5 *im, int slot)
@@ -400,7 +541,7 @@ static int snapshot_load(impl5 *im, int slot)
        cfg_opt 是脚本守卫变量，读档不清（reset_all 才清）。 */
     {
         int keep_cfg_opt[2] = {im->cfg_opt[0], im->cfg_opt[1]};
-        reset_backend_state(im, 0);
+        reset_backend_state(im, 0, 0);
         im->cfg_opt[0] = keep_cfg_opt[0];
         im->cfg_opt[1] = keep_cfg_opt[1];
     }
@@ -757,9 +898,29 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                          strlen(im->msg_buf),
                          (ogs2_text_encoding)im->encoding);
         im->win_visible = 1;
-    im->dirty = 1;
-        if (ev->opcode == 0x01A9)
-            play_sound(im, OGS2_AUDIO_VOICE, 0, arg_s(ev, 2), 0, 0, 0);
+        im->dirty = 1;
+        {
+            int replay = im->sys_depth && im->sys_msg_waiting &&
+                         a0 == im->sys_msg_id;
+            int dup = 0;
+            if (im->backlog_count > 0) {
+                int last = (im->backlog_head + im->backlog_count - 1) %
+                           BACKLOG_MAX;
+                dup = im->backlog[last].msg_id == a0 &&
+                      strcmp(im->backlog[last].text, im->msg_buf) == 0;
+            }
+            if (!dup)
+                backlog_push(im, im->msg_buf,
+                             ev->opcode == 0x01A9 ? arg_s(ev, 2) : NULL,
+                             a0);
+            read_mark(im, ev->script, a0);
+            im->auto_timer_ms = 0;
+            im->last_msg_inst = ev->inst_index;
+            im->last_msg_depth = im->vm.depth;
+            if (ev->opcode == 0x01A9 && !replay)
+                play_sound(im, OGS2_AUDIO_VOICE, 0, arg_s(ev, 2),
+                           0, 0, 0);
+        }
         im->wait_kind = OGS5_WAIT_MSG;
         return 1;
     case 0x01AF: /* WIN_CLR：清消息 + 对话框层 */
@@ -1111,6 +1272,35 @@ static void render(impl5 *im)
         }
         ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 40, 440, 720, 140);
     }
+    /* 回想覆盖层：整帧压暗 + 面板 + 每页 5 条（最新在下）。
+       原版 GsWin5 回想界面未实测，此为移植呈现（不冒充原版）。 */
+    if (im->backlog_active) {
+        int per = 5, pages, page, start, k;
+        size_t px;
+        for (px = 0; px < 800u * 600u; px++) {
+            uint16_t c = im->pixels[px];
+            im->pixels[px] = (uint16_t)(((c >> 1) & 0x7BEF));
+        }
+        ogs2_fb_fill_rect(&im->fb, 40, 30, 720, 540, 0x1082);
+        ogs2_fb_fill_rect(&im->fb, 40, 30, 720, 2, 0xFFFF);
+        pages = (im->backlog_count + per - 1) / per;
+        if (pages < 1)
+            pages = 1;
+        page = im->backlog_page;
+        if (page >= pages)
+            page = pages - 1;
+        start = im->backlog_count - (page + 1) * per;
+        for (k = 0; k < per; k++) {
+            int logical = start + k, idx, y;
+            if (logical < 0 || logical >= im->backlog_count)
+                continue;
+            idx = (im->backlog_head + logical) % BACKLOG_MAX;
+            y = 56 + k * 102;
+            draw_text(im, im->backlog[idx].text, 64, y, 20);
+            if (im->backlog[idx].voice[0])
+                ogs2_fb_fill_rect(&im->fb, 712, y, 28, 20, 0x4A69);
+        }
+    }
     im->gen++;
     im->dirty = 0;
 }
@@ -1177,6 +1367,8 @@ static void destroy(void *p)
         free(im->snaps[i].var4);
         free(im->snaps[i].str40);
     }
+    for (i = 0; i < im->read_count; i++)
+        free(im->reads[i].bits);
     ogs2_audio_free(im->audio);
     free(im->layers);
     free(im->pixels);
@@ -1210,36 +1402,69 @@ static void advance_anims(impl5 *im, uint32_t dt_ms)
 static void update(void *p, uint32_t dt_ms)
 {
     impl5 *im = (impl5 *)p;
-    int i;
+    int i, round;
     if (!im->vm_ready) {
         if (im->dirty)
             render(im);
         return;
     }
-    advance_anims(im, dt_ms);
-    if (im->wait_kind == OGS5_WAIT_TIMER) {
-        if (dt_ms >= (uint32_t)im->wait_ms)
-            im->wait_kind = OGS5_WAIT_NONE;
-        else
-            im->wait_ms -= (int)dt_ms;
-    } else if (im->wait_kind == OGS5_WAIT_MSG) {
-        int speed = 30;
-        int cfg = im->vm.var4[54];
-        if (cfg == 0) speed = 50;
-        else if (cfg == 1) speed = 30;
-        else if (cfg == 2) speed = 15;
-        else if (cfg >= 3) speed = 0;
-        {
-            size_t before = im->box.shown_chars;
-            ogs2_textbox_update(&im->box, dt_ms, speed);
-            if (im->box.shown_chars != before)
-                im->dirty = 1;
-        }
-    } else if (im->wait_kind == OGS5_WAIT_SE && im->audio) {
-        if (!ogs2_audio_playing_chan(im->audio, OGS2_AUDIO_SE, im->wait_chan))
-            im->wait_kind = OGS5_WAIT_NONE;
+    if (im->backlog_active) { /* 回想中暂停推进（auto 计时亦停） */
+        if (im->dirty)
+            render(im);
+        return;
     }
-    if (im->wait_kind == OGS5_WAIT_NONE && !im->vm.done) {
+    advance_anims(im, dt_ms);
+    /* skip/auto 连推多轮：每轮处理一个等待点，512 轮上限防死循环；
+       skip 在选择肢/菜单停，auto 只推 MSG。 */
+    for (round = 0; round < 512; round++) {
+        int skipping = im->skip_mode || im->ctrl_skip;
+        if (im->wait_kind == OGS5_WAIT_TIMER) {
+            if (skipping) {
+                advance_anims(im, UINT32_MAX);
+                im->wait_kind = OGS5_WAIT_NONE;
+            } else if (dt_ms >= (uint32_t)im->wait_ms)
+                im->wait_kind = OGS5_WAIT_NONE;
+            else
+                im->wait_ms -= (int)dt_ms;
+        } else if (im->wait_kind == OGS5_WAIT_MSG) {
+            int speed = 30;
+            int cfg = im->vm.var4[54];
+            if (cfg == 0) speed = 50;
+            else if (cfg == 1) speed = 30;
+            else if (cfg == 2) speed = 15;
+            else if (cfg >= 3) speed = 0;
+            if (skipping) {
+                ogs2_textbox_tap(&im->box);
+                if (ogs2_textbox_tap(&im->box))
+                    im->wait_kind = OGS5_WAIT_NONE;
+            } else {
+                size_t before = im->box.shown_chars;
+                ogs2_textbox_update(&im->box, dt_ms, speed);
+                if (im->box.shown_chars != before)
+                    im->dirty = 1;
+                if (im->auto_mode && ogs2_textbox_done(&im->box)) {
+                    /* 自动间隔：基础 900ms + 每字 35ms，上限 4s；
+                       原版配置项未确证，此为移植缺省。 */
+                    int delay = 900 + (int)im->box.shown_chars * 35;
+                    if (delay > 4000)
+                        delay = 4000;
+                    im->auto_timer_ms += (int)dt_ms;
+                    if (im->auto_timer_ms >= delay &&
+                        ogs2_textbox_tap(&im->box)) {
+                        im->wait_kind = OGS5_WAIT_NONE;
+                        im->auto_timer_ms = 0;
+                    }
+                }
+            }
+        } else if (im->wait_kind == OGS5_WAIT_KEY && skipping) {
+            im->wait_kind = OGS5_WAIT_NONE;
+        } else if (im->wait_kind == OGS5_WAIT_SE && im->audio) {
+            if (!ogs2_audio_playing_chan(im->audio, OGS2_AUDIO_SE,
+                                         im->wait_chan))
+                im->wait_kind = OGS5_WAIT_NONE;
+        }
+        if (im->wait_kind != OGS5_WAIT_NONE || im->vm.done)
+            break;
         for (i = 0; i < 512 && !im->vm.done; i++) {
             ogs5_event ev;
             int to_title;
@@ -1251,13 +1476,29 @@ static void update(void *p, uint32_t dt_ms)
                        !im->in_sys_title;
             if (im->vm.reset_pending || to_title) {
                 im->vm.reset_pending = 0;
-                reset_backend_state(im, 0);
+                reset_backend_state(im, 0, 1);
                 reset_var4_418c67(im);
             }
             im->in_sys_title = strcmp(ev.script, "SysTitle") == 0;
             if (handle_event(im, &ev))
                 break;
         }
+        /* 系统画面返回原深度：清标记（当前句已由 ip 回退重演） */
+        if (im->sys_depth && im->vm.depth <= im->sys_depth) {
+            im->sys_depth = 0;
+            im->sys_msg_waiting = 0;
+        }
+        if (!skipping && !im->auto_mode)
+            break;
+        if (im->wait_kind == OGS5_WAIT_SEL ||
+            im->wait_kind == OGS5_WAIT_MENU ||
+            im->wait_kind == OGS5_WAIT_SE ||
+            im->wait_kind == OGS5_WAIT_STAFF)
+            break;
+        if (im->auto_mode && !skipping &&
+            im->wait_kind != OGS5_WAIT_NONE)
+            break; /* auto 每帧最多推一句 */
+        dt_ms = 0;
     }
     if (im->dirty)
         render(im);
@@ -1283,6 +1524,34 @@ static void tap(void *p, int x, int y)
     impl5 *im = (impl5 *)p;
     if (!im->vm_ready)
         return;
+    if (im->backlog_active) {
+        /* 点语音钮重播，点其余任意处退出（单指可退） */
+        int per = 5, pages, page, start, k, hit = 0;
+        pages = (im->backlog_count + per - 1) / per;
+        if (pages < 1)
+            pages = 1;
+        page = im->backlog_page < pages ? im->backlog_page : pages - 1;
+        start = im->backlog_count - (page + 1) * per;
+        for (k = 0; k < per; k++) {
+            int logical = start + k, idx, ey;
+            if (logical < 0 || logical >= im->backlog_count)
+                continue;
+            idx = (im->backlog_head + logical) % BACKLOG_MAX;
+            ey = 56 + k * 102;
+            if (im->backlog[idx].voice[0] && x >= 700 && x < 756 &&
+                y >= ey && y < ey + 28) {
+                play_sound(im, OGS2_AUDIO_VOICE, 0,
+                           im->backlog[idx].voice, 0, 0, 0);
+                hit = 1;
+            }
+        }
+        (void)hit;
+        if (!hit)
+            im->backlog_active = 0;
+        im->dirty = 1;
+        render(im);
+        return;
+    }
     switch (im->wait_kind) {
     case OGS5_WAIT_MSG:
         if (ogs2_textbox_tap(&im->box))
@@ -1340,6 +1609,12 @@ static void cancel(void *p, int x, int y)
     (void)x; (void)y;
     if (!im->vm_ready)
         return;
+    if (im->backlog_active) {
+        im->backlog_active = 0;
+        im->dirty = 1;
+        render(im);
+        return;
+    }
     if (im->wait_kind == OGS5_WAIT_MENU && im->menu_cancel[0]) {
         if (ogs5_vm_jump_label(&im->vm, im->menu_cancel) == OGS2_OK) {
             im->wait_kind = OGS5_WAIT_NONE;
@@ -1366,10 +1641,28 @@ static void wheel(void *p, int dir, int x, int y)
        （FUN_00416cd8/16d2d：-1 时任一方向先到 0）；MENU
        上下移按钮光标（可滚动菜单的 PgUp/PgDn 滚动另见文档，
        此处不改 menu_scroll，脚本 MENU_SCROLL 设定值保留）。 */
+    if (im->backlog_active) {
+        int pages = (im->backlog_count + 4) / 5;
+        if (dir < 0) { /* 上滚看更旧 */
+            if (im->backlog_page < pages - 1)
+                im->backlog_page++;
+        } else if (im->backlog_page > 0)
+            im->backlog_page--;
+        else
+            im->backlog_active = 0; /* 最新页再下滑退出 */
+        im->dirty = 1;
+        render(im);
+        return;
+    }
     switch (im->wait_kind) {
     case OGS5_WAIT_MSG:
         if (dir > 0 && ogs2_textbox_tap(&im->box))
             im->wait_kind = OGS5_WAIT_NONE;
+        else if (dir < 0 && im->backlog_count > 0 &&
+                 !im->sys_depth) {
+            im->backlog_active = 1;
+            im->backlog_page = 0;
+        }
         break;
     case OGS5_WAIT_SEL: {
         int count = im->vm.sel_count;
@@ -1441,31 +1734,67 @@ static void hover(void *p, int x, int y)
 static int command(void *p, int cmd)
 {
     impl5 *im = (impl5 *)p;
-    /* 与 GsWin2 折叠菜单同编号；GsWin5 系统画面由脚本菜单驱动，
-       存/读画面/设置/回标题等未接壳层时返回 0（不冒充 tap/
-       cancel 推进）。6=隐藏窗口；13/14=快存/快读进程内快照
-       （专用槽 SNAP_MAX-1，与脚本 SAVE_SLOT 槽隔离；不落盘，
-       原版 data%03d.sav 段互转未实现，壳层须如实提示）。 */
+    /* 与 GsWin2 折叠菜单同编号。GsWin5 系统画面由游戏脚本驱动：
+       1存档 SysSaveMode / 2读档 SysLoadMode / 3设置 SysConfigMode /
+       4回标题 SysQueryTitle / 10鉴赏 SysCGMode / 11退出 SysQueryExit，
+       压栈执行、返回恢复 MSG。5回想 6隐藏 8自动 9快进（互斥）
+       13/14快存快读（专用槽，不落盘文件由壳层回调另存）。
+       脚本缺失/时机不对返回 0，壳层如实提示不推进。 */
     if (!im->vm_ready || im->vm.done)
         return 0;
-    if (cmd == 6) {
+    switch (cmd) {
+    case 1: return sys_push(im, "SysSaveMode");
+    case 2: return sys_push(im, "SysLoadMode");
+    case 3: return sys_push(im, "SysConfigMode");
+    case 4: return sys_push(im, "SysQueryTitle");
+    case 10: return sys_push(im, "SysCGMode");
+    case 11: return sys_push(im, "SysQueryExit");
+    case 5:
+        if (im->backlog_active) {
+            im->backlog_active = 0;
+        } else if (im->backlog_count > 0 && !im->sys_depth &&
+                   im->wait_kind == OGS5_WAIT_MSG) {
+            im->backlog_active = 1;
+            im->backlog_page = 0;
+        } else
+            return 0;
+        im->dirty = 1;
+        render(im);
+        return 1;
+    case 6:
         im->ui_hidden = !im->ui_hidden;
         im->dirty = 1;
         render(im);
         return 1;
-    }
-    if (cmd == 13) {
+    case 8:
+        im->auto_mode = !im->auto_mode;
+        if (im->auto_mode)
+            im->skip_mode = 0;
+        im->auto_timer_ms = 0;
+        return 1;
+    case 9:
+        im->skip_mode = !im->skip_mode;
+        if (im->skip_mode)
+            im->auto_mode = 0;
+        return 1;
+    case 13:
         snapshot_save(im, SNAP_MAX - 1);
-        return im->snaps[SNAP_MAX - 1].used ? 1 : 0;
-    }
-    if (cmd == 14) {
+        if (!im->snaps[SNAP_MAX - 1].used)
+            return 0;
+        if (im->save_cb)
+            im->save_cb(im->save_user, SNAP_MAX - 1, 0);
+        return 1;
+    case 14:
+        if (im->save_cb)
+            im->save_cb(im->save_user, SNAP_MAX - 1, 1);
         if (!snapshot_load(im, SNAP_MAX - 1))
             return 0;
         im->dirty = 1;
         render(im);
         return 1;
+    default:
+        return 0;
     }
-    return 0;
 }
 static int done(void *p)
 {
@@ -1539,7 +1868,7 @@ ogs2_err ogs5_backend_attach(void *impl, const uint8_t *pak_data,
                (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
     free(keep_var2);
     free(keep_str20);
-    reset_backend_state(im, 1);
+    reset_backend_state(im, 1, 1);
     im->events = 0; im->missing_res = 0; im->unknown_ops = 0;
     im->last_save_slot = -1;
     err = ogs5_vm_start(&im->vm, entry_script);
@@ -1690,4 +2019,494 @@ void ogs5_backend_get_state(void *impl, ogs5_backend_state *out)
     out->missing_res = im->missing_res;
     out->unknown_ops = im->unknown_ops;
     out->last_save_slot = im->last_save_slot;
+    out->backlog_active = im->backlog_active;
+    out->backlog_count = im->backlog_count;
+    out->auto_mode = im->auto_mode;
+    out->skip_mode = im->skip_mode || im->ctrl_skip;
+    out->last_load_partial = im->last_load_partial;
+}
+
+void ogs5_backend_set_ctrl_skip(void *impl, int on)
+{
+    impl5 *im = (impl5 *)impl;
+    if (im)
+        im->ctrl_skip = on != 0;
+}
+
+int ogs5_backend_snapshot_load(void *impl, int slot)
+{
+    impl5 *im = (impl5 *)impl;
+    if (!im || !im->vm_ready)
+        return 0;
+    if (!snapshot_load(im, slot))
+        return 0;
+    im->dirty = 1;
+    render(im);
+    return 1;
+}
+
+/* ---- 存档落盘（data%03d.sav 原版容器）----
+   段大小与原版样本一致：17412/10080/808120/40000/256000/
+   150532/12..48/2176。段3=var4、段4=str40 与原版同布局；
+   段0 首 128B 当前脚本名（原版同），其后移植标记+快照元数据；
+   段5 回想环；段6 每帧 12B（ip 等）；段1/2/7 原版内容
+   （缩略图/图层状态等）未确证，写零。原版 PC 读本档时
+   var4/str40/脚本名可读，图层等段为零，行为未实测，不冒充
+   完全互通；本移植读原版档为部分恢复（见 load_bytes）。 */
+#define SAVE5_SEG0 17412u
+#define SAVE5_SEG1 10080u
+#define SAVE5_SEG2 808120u
+#define SAVE5_SEG5 150532u
+#define SAVE5_SEG7 2176u
+#define SNAP_MARKER "OGS5SNAP"
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t get32(const uint8_t *p) { return ogs2_rd32(p); }
+
+static int snap_alloc(snap5 *sn)
+{
+    if (!sn->var4)
+        sn->var4 = (int32_t *)malloc(sizeof(int32_t) * OGS5_VAR_COUNT);
+    if (!sn->str40)
+        sn->str40 = (char *)malloc((size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    return sn->var4 && sn->str40;
+}
+
+ogs2_err ogs5_backend_save_bytes(void *impl, int slot,
+                                 uint8_t **out, size_t *out_size)
+{
+    impl5 *im = (impl5 *)impl;
+    snap5 *sn;
+    ogs5_save save;
+    uint8_t *plain = NULL, *header = NULL;
+    size_t off = 0;
+    uint32_t seg6;
+    int i;
+    ogs2_err err;
+    if (!im || !out || !out_size || slot < 0 || slot >= SNAP_MAX)
+        return OGS2_ERR_INVAL;
+    sn = &im->snaps[slot];
+    if (!sn->used || !sn->var4 || !sn->str40)
+        return OGS2_ERR_RANGE;
+    seg6 = (uint32_t)(sn->depth > 1 ? sn->depth * 12 : 12);
+    memset(&save, 0, sizeof(save));
+    save.seg_count = 8;
+    save.seg_sizes[0] = SAVE5_SEG0;
+    save.seg_sizes[1] = SAVE5_SEG1;
+    save.seg_sizes[2] = SAVE5_SEG2;
+    save.seg_sizes[3] = OGS5_VAR_COUNT * 4;
+    save.seg_sizes[4] = OGS5_STR_COUNT * OGS5_STR_SIZE;
+    save.seg_sizes[5] = SAVE5_SEG5;
+    save.seg_sizes[6] = seg6;
+    save.seg_sizes[7] = SAVE5_SEG7;
+    for (i = 0; i < 8; i++)
+        save.plain_len += save.seg_sizes[i];
+    plain = (uint8_t *)calloc(1, save.plain_len);
+    header = (uint8_t *)calloc(1, 0x40 + 8 * 4 + 0x1C0);
+    if (!plain || !header) {
+        free(plain); free(header);
+        return OGS2_ERR_NOMEM;
+    }
+    /* 段0 */
+    {
+        uint8_t *s0 = plain;
+        uint8_t *p = s0 + 128;
+        const char *cur = sn->depth > 0 ? sn->script[sn->depth - 1] : "";
+        memcpy(s0, cur, strlen(cur) < 127 ? strlen(cur) : 127);
+        memcpy(p, SNAP_MARKER, 8); p += 8;
+        put32(p, 1); p += 4;                 /* 版本 */
+        put32(p, (uint32_t)sn->depth); p += 4;
+        put32(p, (uint32_t)sn->if_depth); p += 4;
+        put32(p, (uint32_t)sn->sel_active); p += 4;
+        put32(p, (uint32_t)sn->sel_count); p += 4;
+        put32(p, (uint32_t)sn->sel_waiting); p += 4;
+        put32(p, (uint32_t)sn->msg_id); p += 4;
+        put32(p, (uint32_t)sn->msg_waiting); p += 4;
+        put32(p, (uint32_t)sn->win_visible); p += 4;
+        put32(p, (uint32_t)sn->ui_hidden); p += 4;
+        put32(p, (uint32_t)im->root_flag); p += 4;
+        put32(p, (uint32_t)im->cfg_opt[0]); p += 4;
+        put32(p, (uint32_t)im->cfg_opt[1]); p += 4;
+        for (i = 0; i < OGS5_SYSENV_CONFIG; i++) {
+            put32(p, (uint32_t)im->config[i]); p += 4;
+        }
+        memcpy(p, sn->scene, 128); p += 128;
+        memcpy(p, sn->entry, 65); p += 128;
+        memcpy(p, sn->bg_name, 65); p += 128;
+        memcpy(p, sn->msg_buf, 512); p += 512;
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            memcpy(p, sn->script[i], 65); p += 65;
+        }
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            put32(p, sn->ip[i]); p += 4;
+        }
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            *p++ = sn->caller_if[i].depth;
+            memcpy(p, sn->caller_if[i].taken, 31); p += 31;
+        }
+        for (i = 0; i < 32; i++) {
+            put32(p, (uint32_t)sn->if_stack[i]); p += 4;
+        }
+        memcpy(p, sn->sel_text, sizeof(sn->sel_text));
+        p += sizeof(sn->sel_text);
+        memcpy(p, sn->sel_label, sizeof(sn->sel_label));
+        p += sizeof(sn->sel_label);
+        /* p 必须落在段0内（编译期尺寸固定，防御性检查） */
+        if ((size_t)(p - s0) > SAVE5_SEG0) {
+            free(plain); free(header);
+            return OGS2_ERR_RANGE;
+        }
+    }
+    off = SAVE5_SEG0 + SAVE5_SEG1 + SAVE5_SEG2;
+    memcpy(plain + off, sn->var4, OGS5_VAR_COUNT * 4);
+    off += OGS5_VAR_COUNT * 4;
+    memcpy(plain + off, sn->str40,
+           (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    off += (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE;
+    /* 段5 回想环：count/head + 定长记录 text512+voice65+id4+pad3 */
+    {
+        uint8_t *s5 = plain + off;
+        put32(s5, (uint32_t)im->backlog_count);
+        put32(s5 + 4, (uint32_t)im->backlog_head);
+        for (i = 0; i < BACKLOG_MAX; i++) {
+            uint8_t *rec = s5 + 8 + (size_t)i * 584;
+            memcpy(rec, im->backlog[i].text, 512);
+            memcpy(rec + 512, im->backlog[i].voice, 65);
+            put32(rec + 580, (uint32_t)im->backlog[i].msg_id);
+        }
+    }
+    off += SAVE5_SEG5;
+    for (i = 0; i < sn->depth && i < OGS5_CALL_MAX; i++)
+        put32(plain + off + (size_t)i * 12, sn->ip[i]);
+    /* 头 */
+    memcpy(header, "LILITH LocalData", 16);
+    put32(header + 0x20, 8);
+    for (i = 0; i < 8; i++)
+        put32(header + 0x40 + i * 4, save.seg_sizes[i]);
+    put32(header + 0x60, 255);
+    {
+        time_t t = time(NULL);
+        struct tm *tmv = t != (time_t)-1 ? localtime(&t) : NULL;
+        if (tmv) {
+            put32(header + 0xA0, (uint32_t)(tmv->tm_year + 1900));
+            put32(header + 0xA4, (uint32_t)(tmv->tm_mon + 1));
+            put32(header + 0xA8, (uint32_t)tmv->tm_mday);
+            put32(header + 0xAC, (uint32_t)tmv->tm_wday);
+            put32(header + 0xB0, (uint32_t)tmv->tm_hour);
+            put32(header + 0xB4, (uint32_t)tmv->tm_min);
+        }
+    }
+    memcpy(header + 0x120, sn->scene,
+           strlen(sn->scene) < 255 ? strlen(sn->scene) : 255);
+    save.header = header;
+    save.header_len = 0x40 + 8 * 4 + 0x1C0;
+    save.plain = plain;
+    err = ogs5_save_build(&save,
+                          (uint8_t)((time(NULL) ^ (slot * 37)) & 0xFF),
+                          out, out_size);
+    free(plain);
+    free(header);
+    return err;
+}
+
+ogs2_err ogs5_backend_load_bytes(void *impl, int slot,
+                                 const uint8_t *data, size_t size)
+{
+    impl5 *im = (impl5 *)impl;
+    ogs5_save save;
+    snap5 *sn;
+    const uint8_t *seg0, *seg3, *seg4, *seg5;
+    size_t len0 = 0, len3 = 0, len4 = 0, len5 = 0;
+    ogs2_err err;
+    int i;
+    if (!im || !data || slot < 0 || slot >= SNAP_MAX)
+        return OGS2_ERR_INVAL;
+    err = ogs5_save_parse(data, size, &save);
+    if (err != OGS2_OK)
+        return err;
+    seg0 = ogs5_save_segment(&save, 0, &len0);
+    seg3 = ogs5_save_segment(&save, 3, &len3);
+    seg4 = ogs5_save_segment(&save, 4, &len4);
+    seg5 = ogs5_save_segment(&save, 5, &len5);
+    if (!seg0 || len0 < 128 || !seg3 || len3 < OGS5_VAR_COUNT * 4 ||
+        !seg4 || len4 < (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE) {
+        ogs5_save_free(&save);
+        return OGS2_ERR_FORMAT;
+    }
+    sn = &im->snaps[slot];
+    if (!snap_alloc(sn)) {
+        ogs5_save_free(&save);
+        return OGS2_ERR_NOMEM;
+    }
+    memset(sn->script, 0, sizeof(sn->script));
+    memset(sn->ip, 0, sizeof(sn->ip));
+    memcpy(sn->var4, seg3, OGS5_VAR_COUNT * 4);
+    memcpy(sn->str40, seg4, (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    sn->sel_active = sn->sel_count = sn->sel_waiting = 0;
+    sn->msg_waiting = 0;
+    sn->msg_buf[0] = 0;
+    sn->bg_name[0] = 0;
+    sn->scene[0] = 0;
+    sn->entry[0] = 0;
+    sn->win_visible = 1;
+    sn->ui_hidden = 0;
+    im->last_load_partial = 0;
+    if (len0 >= 128 + 8 && memcmp(seg0 + 128, SNAP_MARKER, 8) == 0) {
+        const uint8_t *p = seg0 + 128 + 8;
+        uint32_t version = get32(p); p += 4;
+        if (version != 1) {
+            ogs5_save_free(&save);
+            return OGS2_ERR_FORMAT;
+        }
+        sn->depth = (int)get32(p); p += 4;
+        sn->if_depth = (int)get32(p); p += 4;
+        sn->sel_active = (int)get32(p); p += 4;
+        sn->sel_count = (int)get32(p); p += 4;
+        sn->sel_waiting = (int)get32(p); p += 4;
+        sn->msg_id = (int)get32(p); p += 4;
+        sn->msg_waiting = (int)get32(p); p += 4;
+        sn->win_visible = (int)get32(p); p += 4;
+        sn->ui_hidden = (int)get32(p); p += 4;
+        im->root_flag = (int)get32(p); p += 4;
+        im->cfg_opt[0] = (int)get32(p); p += 4;
+        im->cfg_opt[1] = (int)get32(p); p += 4;
+        for (i = 0; i < OGS5_SYSENV_CONFIG; i++) {
+            im->config[i] = (int)get32(p); p += 4;
+        }
+        memcpy(sn->scene, p, 128); sn->scene[127] = 0; p += 128;
+        memcpy(sn->entry, p, 65); sn->entry[64] = 0; p += 128;
+        memcpy(sn->bg_name, p, 65); sn->bg_name[64] = 0; p += 128;
+        memcpy(sn->msg_buf, p, 512); sn->msg_buf[511] = 0; p += 512;
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            memcpy(sn->script[i], p, 65);
+            sn->script[i][64] = 0;
+            p += 65;
+        }
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            sn->ip[i] = get32(p); p += 4;
+        }
+        for (i = 0; i < OGS5_CALL_MAX; i++) {
+            sn->caller_if[i].depth = *p++;
+            memcpy(sn->caller_if[i].taken, p, 31); p += 31;
+        }
+        for (i = 0; i < 32; i++) {
+            sn->if_stack[i] = (int)get32(p); p += 4;
+        }
+        memcpy(sn->sel_text, p, sizeof(sn->sel_text));
+        p += sizeof(sn->sel_text);
+        memcpy(sn->sel_label, p, sizeof(sn->sel_label));
+        if (sn->depth < 1 || sn->depth > OGS5_CALL_MAX) {
+            ogs5_save_free(&save);
+            return OGS2_ERR_FORMAT;
+        }
+        if (seg5 && len5 >= 8 + (size_t)BACKLOG_MAX * 584) {
+            im->backlog_count = (int)get32(seg5);
+            im->backlog_head = (int)get32(seg5 + 4);
+            if (im->backlog_count < 0 ||
+                im->backlog_count > BACKLOG_MAX ||
+                im->backlog_head < 0 ||
+                im->backlog_head >= BACKLOG_MAX) {
+                im->backlog_count = 0;
+                im->backlog_head = 0;
+            } else {
+                for (i = 0; i < BACKLOG_MAX; i++) {
+                    const uint8_t *rec = seg5 + 8 + (size_t)i * 584;
+                    memcpy(im->backlog[i].text, rec, 512);
+                    im->backlog[i].text[511] = 0;
+                    memcpy(im->backlog[i].voice, rec + 512, 65);
+                    im->backlog[i].voice[64] = 0;
+                    im->backlog[i].msg_id = (int)get32(rec + 580);
+                }
+            }
+        }
+    } else {
+        /* 原版 PC 档：段0 首 128B 脚本名 + var4/str40 部分恢复，
+           从该脚本头执行（图层/调用栈/当前句无法确证恢复）。 */
+        char name[65];
+        size_t nl = 0;
+        while (nl < 64 && seg0[nl])
+            nl++;
+        memcpy(name, seg0, nl);
+        name[nl] = 0;
+        if (!name[0]) {
+            ogs5_save_free(&save);
+            return OGS2_ERR_FORMAT;
+        }
+        sn->depth = 1;
+        strncpy(sn->script[0], name, 64);
+        sn->ip[0] = 0;
+        sn->if_depth = 0;
+        im->last_load_partial = 1;
+    }
+    sn->used = 1;
+    ogs5_save_free(&save);
+    return OGS2_OK;
+}
+
+/* ---- 系统文件 ---- */
+ogs2_err ogs5_backend_sysflag_bytes(void *impl, uint8_t **out,
+                                    size_t *out_size)
+{
+    impl5 *im = (impl5 *)impl;
+    uint8_t header[0x40];
+    uint8_t *plain;
+    size_t plain_len = OGS5_VAR_COUNT * 4 +
+                       (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE;
+    ogs2_err err;
+    if (!im || !im->vm_ready || !out || !out_size)
+        return OGS2_ERR_INVAL;
+    plain = (uint8_t *)malloc(plain_len);
+    if (!plain)
+        return OGS2_ERR_NOMEM;
+    memcpy(plain, im->vm.var2, OGS5_VAR_COUNT * 4);
+    memcpy(plain + OGS5_VAR_COUNT * 4, im->vm.str20,
+           (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    memset(header, 0, sizeof(header));
+    memcpy(header, "LILITH SysData", 15);
+    err = ogs5_sysflag_build(header, plain, plain_len,
+                             (uint8_t)(time(NULL) & 0xFF), out, out_size);
+    free(plain);
+    return err;
+}
+
+ogs2_err ogs5_backend_sysflag_load(void *impl, const uint8_t *data,
+                                   size_t size)
+{
+    impl5 *im = (impl5 *)impl;
+    uint8_t *plain = NULL;
+    size_t plain_len = 0, need = OGS5_VAR_COUNT * 4 +
+                       (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE;
+    ogs2_err err;
+    if (!im || !im->vm_ready || !data)
+        return OGS2_ERR_INVAL;
+    err = ogs5_sysflag_parse(data, size, &plain, &plain_len, NULL);
+    if (err != OGS2_OK)
+        return err;
+    if (plain_len != need) {
+        free(plain);
+        return OGS2_ERR_FORMAT;
+    }
+    memcpy(im->vm.var2, plain, OGS5_VAR_COUNT * 4);
+    if (im->vm.str20)
+        memcpy(im->vm.str20, plain + OGS5_VAR_COUNT * 4,
+               (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
+    free(plain);
+    return OGS2_OK;
+}
+
+ogs2_err ogs5_backend_sysenv_bytes(void *impl, uint8_t **out,
+                                   size_t *out_size)
+{
+    impl5 *im = (impl5 *)impl;
+    ogs5_sysenv *env;
+    ogs2_err err;
+    int i;
+    if (!im || !out || !out_size)
+        return OGS2_ERR_INVAL;
+    env = (ogs5_sysenv *)calloc(1, sizeof(*env));
+    if (!env)
+        return OGS2_ERR_NOMEM;
+    ogs5_sysenv_defaults(env);
+    for (i = 0; i < OGS5_SYSENV_CONFIG; i++)
+        env->config[i] = im->config[i];
+    *out = (uint8_t *)malloc(OGS5_SYSENV_SIZE);
+    if (!*out) {
+        free(env);
+        return OGS2_ERR_NOMEM;
+    }
+    err = ogs5_sysenv_build(env, *out, OGS5_SYSENV_SIZE, out_size);
+    if (err != OGS2_OK) {
+        free(*out);
+        *out = NULL;
+    }
+    free(env);
+    return err;
+}
+
+ogs2_err ogs5_backend_sysenv_load(void *impl, const uint8_t *data,
+                                  size_t size)
+{
+    impl5 *im = (impl5 *)impl;
+    ogs5_sysenv *env;
+    ogs2_err err;
+    int i;
+    if (!im || !data)
+        return OGS2_ERR_INVAL;
+    env = (ogs5_sysenv *)calloc(1, sizeof(*env));
+    if (!env)
+        return OGS2_ERR_NOMEM;
+    err = ogs5_sysenv_parse(data, size, env, NULL);
+    if (err == OGS2_OK)
+        for (i = 0; i < OGS5_SYSENV_CONFIG; i++)
+            im->config[i] = env->config[i];
+    free(env);
+    return err;
+}
+
+ogs2_err ogs5_backend_msgflag_bytes(void *impl, uint8_t **out,
+                                    size_t *out_size)
+{
+    impl5 *im = (impl5 *)impl;
+    ogs5_msgflag_entry entries[READ_SCRIPTS_MAX];
+    int i;
+    ogs2_err err;
+    if (!im || !out || !out_size)
+        return OGS2_ERR_INVAL;
+    for (i = 0; i < im->read_count; i++) {
+        memset(&entries[i], 0, sizeof(entries[i]));
+        strncpy(entries[i].name, im->reads[i].name, 32);
+        entries[i].bits = im->reads[i].bits;
+        entries[i].bits_len = im->reads[i].bits_len;
+    }
+    err = ogs5_msgflag_build(entries, (uint32_t)im->read_count,
+                             NULL, 0, out_size);
+    if (err != OGS2_ERR_RANGE && err != OGS2_OK)
+        return err;
+    *out = (uint8_t *)malloc(*out_size ? *out_size : 1);
+    if (!*out)
+        return OGS2_ERR_NOMEM;
+    err = ogs5_msgflag_build(entries, (uint32_t)im->read_count,
+                             *out, *out_size, out_size);
+    if (err != OGS2_OK) {
+        free(*out);
+        *out = NULL;
+    }
+    return err;
+}
+
+ogs2_err ogs5_backend_msgflag_load(void *impl, const uint8_t *data,
+                                   size_t size)
+{
+    impl5 *im = (impl5 *)impl;
+    ogs5_msgflag_entry entries[READ_SCRIPTS_MAX];
+    uint32_t count = 0, i;
+    ogs2_err err;
+    if (!im || !data)
+        return OGS2_ERR_INVAL;
+    err = ogs5_msgflag_parse(data, size, entries, READ_SCRIPTS_MAX,
+                             &count);
+    if (err != OGS2_OK)
+        return err;
+    for (i = 0; i < count; i++) {
+        read5 *r = read_get(im, entries[i].name, 1);
+        if (!r)
+            continue;
+        if (entries[i].bits_len > READ_BITS_MAX)
+            continue;
+        free(r->bits);
+        r->bits = NULL;
+        r->bits_len = 0;
+        if (entries[i].bits_len) {
+            r->bits = (uint8_t *)malloc(entries[i].bits_len);
+            if (!r->bits)
+                return OGS2_ERR_NOMEM;
+            memcpy(r->bits, entries[i].bits, entries[i].bits_len);
+            r->bits_len = entries[i].bits_len;
+        }
+    }
+    return OGS2_OK;
 }
