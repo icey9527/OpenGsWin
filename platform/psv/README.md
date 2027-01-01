@@ -30,12 +30,12 @@ pak 走文件后端按条目随机读（`ogs2_pak_open_file`），GRP.pak
 ## 正文字体
 
 vpk 内置全量思源黑体（Noto Sans CJK Regular，SIL OFL 1.1，
-随包附 `OFL.txt`）为 `app0:font.ttc`，SDL2_ttf/FreeType 按
-960×544 贴屏后像素原生渲染正文/名字/选择肢/backlog
-（CP936/CP932/UTF-8 均可，码表 `codepage_map.h`），不再经
-24px 子集图集缩放。TTF 打开失败才回退 `app0:font.atlas`
-（CP936 子集，CI 生成）。菜单语言/编码在系统菜单里调，
-存 `opengswin.cfg`。
+随包附 `OFL.txt`）为 `app0:font.ttc`，正文直接用 TTF：
+SDL2_ttf/FreeType 按 960×544 贴屏后像素整行原生排版渲染
+正文/名字/选择肢/backlog（CP936/CP932/UTF-8 均可，码表
+`codepage_map.h`），【】（）等符号与基线全用字体原生度量，
+不手动调；不生成字库图集文件。菜单语言/编码在系统菜单
+里调，存 `opengswin.cfg`。
 
 ## 本地构建
 
@@ -44,11 +44,10 @@ vdpm install sdl2 sdl2_ttf freetype libpng bzip2 zlib
 mkdir -p build/psv
 cp <NotoSansCJK-Regular.ttc> build/psv/font.ttc
 cp <OFL.txt> build/psv/OFL.txt
-python3 platform/psv/make_font_atlas.py <NotoSansCJK.ttc> build/psv/font.atlas
 cmake -B build/psv -S platform/psv \
   -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
 cmake --build build/psv   # build/psv/OpenGsWin.vpk
 ```
 
 未真机验证项：SDL2 触屏/按键映射、音频输出、ux0 读写与建目录、
-960×544 缩放观感、TTF 叠字基线。
+960×544 缩放观感、TTF 原生排版观感。
