@@ -13,7 +13,13 @@
    叠加同几何；有图集时核心已画，不双写。
    设置：Tab 打开移植设置面板（默认中文，可切日文/英文；编码/速度/缩放/全屏/音量/自动/跳过/存读/回想/隐藏/回标题/菜单语言，
    鼠标键盘可操作，打开时暂停推进）；原版游戏设置走主菜单
-   “设置”或 F3（TITLE_B），两者互不替代。 */
+   “设置”或 F3（TITLE_B），两者互不替代。
+   GsWin5：真接 core/gswin5 后端（DataPack5 多包、99 opcode、
+   backlog/auto/skip、系统画面脚本压栈）；ogs2_engine 只作壳层
+   设置载体（scale/encoding/volume/cfg 六项），不推进。存档落
+   save_dir/SAVE/data%03d.sav + SysFlag/SysEnv/SysMsgFlag.dat。
+   原生黑体叠字只用于 GsWin2；GsWin5 文字在后端帧内（图集），
+   无图集时后端占位，不叠 GsWin2 的 MSG/选择肢几何。 */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
@@ -30,6 +36,7 @@
 #define ogs_mkdir(p) mkdir(p)
 
 #include "ogs2_engine.h"
+#include "ogs_gswin5.h"
 #include "ogs_launcher.h"
 #include "ogs_shell_cfg.h"
 #include "../linux/font_ascii.h"
@@ -54,7 +61,9 @@ typedef struct {
 } blob;
 
 typedef struct {
-    ogs2_engine *eng;
+    ogs2_engine *eng; /* GsWin5 时只作壳层设置载体 */
+    ogs_backend *be5; /* GsWin5 后端（NULL=GsWin2 模式） */
+    int gswin5_active;
     ogs2_atlas atlas;
     blob paks[MAX_PAKS];
     int pak_count;
@@ -89,6 +98,9 @@ typedef struct {
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
     int loading; /* 先出窗后加载期间挡输入 */
+    char flash[160]; /* 命令失败等短提示（ASCII，帧内底部叠加） */
+    DWORD flash_until;
+    int flash_drawn;
     int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
 } shell;
 
@@ -119,6 +131,12 @@ static void menu_set_sel(shell *sh, int row)
         (cur - (float)row > 2.0f || (float)row - cur > 2.0f);
     sh->menu_plate_from = sh->menu_plate_fade ? (float)row : cur;
     sh->menu_plate_ms = 0;
+    sh->force_draw = 1;
+}
+static void shell_flash(shell *sh, const char *msg)
+{
+    snprintf(sh->flash, sizeof(sh->flash), "%s", msg);
+    sh->flash_until = GetTickCount() + 2500;
     sh->force_draw = 1;
 }
 static void audio_pause(shell *sh);
@@ -187,20 +205,9 @@ static void blob_free(blob *b)
         free(b->data);
     b->data = NULL; b->size = 0; b->file = NULL; b->map = NULL;
 }
-static int blob_map_pak(const char *path, blob *b)
+static int blob_map_open(const char *path, blob *b)
 {
-    uint8_t head[0x1C];
-    FILE *f = fopen(path, "rb");
     LARGE_INTEGER sz;
-    memset(b, 0, sizeof(*b));
-    if (!f) return 0;
-    if (fread(head, 1, sizeof(head), f) != sizeof(head) ||
-        (memcmp(head, "GswSys PACK 2.0", 15) != 0 &&
-         memcmp(head, "OGS2 PACK 1.0", 13) != 0)) {
-        fclose(f);
-        return 0; /* 非 pak：只读了 28 字节就跳过 */
-    }
-    fclose(f);
     b->file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL); /* 按序流式读，慢磁盘少寻道 */
     if (b->file != INVALID_HANDLE_VALUE &&
@@ -216,6 +223,45 @@ static int blob_map_pak(const char *path, blob *b)
         b->file = NULL;
     b->data = read_file(path, &b->size); /* 老系统/特殊文件系统回退 */
     return b->data != NULL;
+}
+static int blob_map_pak(const char *path, blob *b)
+{
+    uint8_t head[0x1C];
+    FILE *f;
+    memset(b, 0, sizeof(*b));
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(head, 1, sizeof(head), f) != sizeof(head) ||
+        (memcmp(head, "GswSys PACK 2.0", 15) != 0 &&
+         memcmp(head, "OGS2 PACK 1.0", 13) != 0)) {
+        fclose(f);
+        return 0; /* 非 pak：只读了 28 字节就跳过 */
+    }
+    fclose(f);
+    return blob_map_open(path, b);
+}
+/* DataPack5：只读头判 magic，命中才映射（同 GsWin2 pak 机制）。 */
+static int blob_map_pak5(const char *path, blob *b)
+{
+    uint8_t head[0x48];
+    FILE *f;
+    memset(b, 0, sizeof(*b));
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(head, 1, sizeof(head), f) != sizeof(head) ||
+        memcmp(head, "DataPack5", 9) != 0) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (!blob_map_open(path, b))
+        return 0;
+    if (b->size < 0x48 ||
+        memcmp(b->data, "DataPack5", 9) != 0) { /* 读头-映射竞态复核 */
+        blob_free(b);
+        return 0;
+    }
+    return 1;
 }
 
 /* 存档槽文件：原版名 save_dir/data%02d.sav（槽 0..199，快存 103）；
@@ -396,6 +442,171 @@ static int msrf_write_cb(void *user, const uint8_t *data, size_t size)
     return 1;
 }
 
+/* ---- GsWin5 存档落盘：save_dir/SAVE/data%03d.sav（槽 0..127，
+   127=快存）+ SysFlag.dat/SysEnv.dat/SysMsgFlag.dat。
+   save_dir 语义与 GsWin2 一致（entry->save_dir 子目录）。 ---- */
+static int write_file_bytes(const char *path, const uint8_t *data,
+                            size_t size)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    if (size && fwrite(data, 1, size, f) != size) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static void gswin5_ensure_save_subdir(shell *sh)
+{
+    char path[PATH_MAX];
+    ensure_save_dir(sh);
+    snprintf(path, sizeof(path), "%s/SAVE", sh->save_dir);
+    ogs_mkdir(path);
+}
+
+static void gswin5_write_system_files(shell *sh)
+{
+    static const char *const names[3] = {
+        "SysFlag.dat", "SysEnv.dat", "SysMsgFlag.dat"
+    };
+    int i;
+    if (!sh->gswin5_active || !sh->be5)
+        return;
+    gswin5_ensure_save_subdir(sh);
+    for (i = 0; i < 3; i++) {
+        uint8_t *buf = NULL;
+        size_t size = 0;
+        ogs2_err err = i == 0
+            ? ogs5_backend_sysflag_bytes(sh->be5->impl, &buf, &size)
+            : i == 1
+            ? ogs5_backend_sysenv_bytes(sh->be5->impl, &buf, &size)
+            : ogs5_backend_msgflag_bytes(sh->be5->impl, &buf, &size);
+        if (err == OGS2_OK && buf) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/SAVE/%s",
+                     sh->save_dir, names[i]);
+            if (!write_file_bytes(path, buf, size))
+                fprintf(stderr, "gswin5: write %s failed\n", path);
+        }
+        free(buf);
+    }
+}
+
+static void gswin5_load_system_files(shell *sh)
+{
+    static const char *const names[3] = {
+        "SysFlag.dat", "SysEnv.dat", "SysMsgFlag.dat"
+    };
+    int i;
+    if (!sh->be5)
+        return;
+    for (i = 0; i < 3; i++) {
+        char path[PATH_MAX];
+        size_t size = 0;
+        uint8_t *data;
+        ogs2_err err;
+        snprintf(path, sizeof(path), "%s/SAVE/%s",
+                 sh->save_dir, names[i]);
+        data = read_file(path, &size);
+        if (!data || size == 0) {
+            free(data);
+            continue; /* 无系统文件：后端默认状态 */
+        }
+        err = i == 0
+            ? ogs5_backend_sysflag_load(sh->be5->impl, data, size)
+            : i == 1
+            ? ogs5_backend_sysenv_load(sh->be5->impl, data, size)
+            : ogs5_backend_msgflag_load(sh->be5->impl, data, size);
+        if (err != OGS2_OK)
+            fprintf(stderr, "gswin5: load %s failed (%d), ignored\n",
+                    path, (int)err);
+        free(data);
+    }
+}
+
+/* 后端 save_cb：SAVE_SLOT 时进程内快照已完成，这里取容器字节
+   落盘并同步系统文件；LOAD_SLOT 时先读文件填回快照槽，后端
+   随后恢复（文件缺失返回 0，后端退回进程内快照）。 */
+static int gswin5_save_cb(void *user, int slot, int is_load)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    if (!sh->be5 || slot < 0 || slot >= 128)
+        return 0;
+    snprintf(path, sizeof(path), "%s/SAVE/data%03d.sav",
+             sh->save_dir, slot);
+    if (is_load) {
+        size_t size = 0;
+        uint8_t *data = read_file(path, &size);
+        ogs2_err err;
+        if (!data || size == 0) {
+            free(data);
+            fprintf(stderr, "gswin5: load slot %d: no %s\n", slot, path);
+            return 0;
+        }
+        err = ogs5_backend_load_bytes(sh->be5->impl, slot, data, size);
+        free(data);
+        if (err != OGS2_OK)
+            fprintf(stderr, "gswin5: load slot %d failed (%d)\n",
+                    slot, (int)err);
+        return err == OGS2_OK;
+    } else {
+        uint8_t *buf = NULL;
+        size_t size = 0;
+        ogs2_err err = ogs5_backend_save_bytes(sh->be5->impl, slot,
+                                               &buf, &size);
+        int ok = 0;
+        gswin5_ensure_save_subdir(sh);
+        if (err == OGS2_OK && buf) {
+            ok = write_file_bytes(path, buf, size);
+            if (!ok)
+                fprintf(stderr, "gswin5: write %s failed\n", path);
+        } else
+            fprintf(stderr, "gswin5: save slot %d: no snapshot (%d)\n",
+                    slot, (int)err);
+        free(buf);
+        gswin5_write_system_files(sh);
+        return ok;
+    }
+}
+
+/* 拆 GsWin5 后端：write_sys 时先写一次系统文件（退出/切游戏）。
+   必须在释放 pak blob 前调用（后端借 pak 指针），且 save_dir
+   仍是该游戏的目录。 */
+static void teardown_be5(shell *sh, int write_sys)
+{
+    if (write_sys)
+        gswin5_write_system_files(sh);
+    if (sh->be5) {
+        ogs_backend_free(sh->be5);
+        sh->be5 = NULL;
+    }
+    sh->gswin5_active = 0;
+}
+
+/* 折叠菜单/快捷键命令分发：编号与 GsWin2 同（1存2读3设置
+   4回标题5回想6隐藏8自动9快进10鉴赏11退出13快存14快读）。
+   返回 0 时 flash 如实提示、不推进。 */
+static int shell_command(shell *sh, int cmd)
+{
+    int ok = (sh->gswin5_active && sh->be5)
+        ? sh->be5->ops->command(sh->be5->impl, cmd)
+        : ogs2_engine_command(sh->eng, cmd);
+    if (!ok) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "Command %d not available now", cmd);
+        shell_flash(sh, msg);
+        fprintf(stderr, "command %d rejected (%s)\n", cmd,
+                sh->gswin5_active ? "gswin5" : "gswin2");
+    }
+    sh->force_draw = 1;
+    return ok;
+}
+
 static void load_dir(shell *sh, const char *dir)
 {
     char pattern[PATH_MAX];
@@ -438,6 +649,98 @@ static void load_dir(shell *sh, const char *dir)
                 (unsigned long)b.size);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+}
+
+static int cmp_name(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* GsWin5 资源根一层收集（depth 0，子文件夹是别的游戏不串包）：
+   文件名字序收全部 DataPack5（低->高根由调用方顺序保证，
+   attach_paks 按此序判优先）+ font.atlas（高优先根覆盖，
+   同 iOS launchGsWin5）。GsWin2 包头在此忽略并记日志。 */
+static void load_dir5(shell *sh, const char *dir)
+{
+    char pattern[PATH_MAX];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    char **names = NULL;
+    int count = 0, cap = 0, i;
+    snprintf(pattern, sizeof(pattern), "%s/*", dir);
+    h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        char path[PATH_MAX];
+        struct stat st;
+        if (fd.cFileName[0] == '.')
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, fd.cFileName);
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        if (count >= cap) {
+            char **grown;
+            cap = cap ? cap * 2 : 32;
+            grown = (char **)realloc(names, sizeof(char *) * (size_t)cap);
+            if (!grown)
+                break;
+            names = grown;
+        }
+        names[count] = (char *)malloc(strlen(fd.cFileName) + 1);
+        if (!names[count])
+            break;
+        strcpy(names[count], fd.cFileName);
+        count++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (count > 1)
+        qsort(names, (size_t)count, sizeof(char *), cmp_name);
+    for (i = 0; i < count; i++) {
+        char path[PATH_MAX];
+        blob b;
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (_stricmp(names[i], "font.atlas") == 0) {
+            size_t size = 0;
+            uint8_t *data = read_file(path, &size);
+            if (data) {
+                ogs2_atlas tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                if (ogs2_atlas_load(data, size, &tmp) == OGS2_OK) {
+                    ogs2_atlas_free(&sh->atlas);
+                    sh->atlas = tmp; /* atlas 持有 data */
+                    fprintf(stderr, "font.atlas %s OK\n", path);
+                } else
+                    free(data);
+            }
+            continue;
+        }
+        if (sh->pak_count >= MAX_PAKS) {
+            fprintf(stderr, "gswin5: too many packs, skip %s\n", path);
+            continue;
+        }
+        if (!blob_map_pak5(path, &b)) {
+            /* GsWin2 包混在 GsWin5 目录：忽略并提示（只读头） */
+            uint8_t head[15];
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                if (fread(head, 1, sizeof(head), f) == sizeof(head) &&
+                    (memcmp(head, "GswSys PACK 2.0", 15) == 0 ||
+                     memcmp(head, "OGS2 PACK 1.0", 13) == 0))
+                    fprintf(stderr,
+                            "pak %s is GsWin2, ignored in GsWin5 launch\n",
+                            path);
+                fclose(f);
+            }
+            continue;
+        }
+        sh->paks[sh->pak_count++] = b;
+        fprintf(stderr, "DataPack5 %s size=%lu\n", path,
+                (unsigned long)b.size);
+    }
+    for (i = 0; i < count; i++)
+        free(names[i]);
+    free(names);
 }
 
 static void exe_dir(char *out, size_t cap)
@@ -642,11 +945,29 @@ static void shell_settings_save(shell *sh)
 static HWND g_hwnd;
 static WCHAR g_pending_title[256];
 
+/* 窗口标题走 ini 游戏名（原版标题是游戏名），不是 OpenGsWin；
+   ini 名 UTF-8 优先、失败按 CP936 解。自动启动在建窗前先存
+   pending，建窗后补设。 */
+static void set_pending_title(const ogs_launcher_entry *entry)
+{
+    int n;
+    if (!entry->name[0])
+        return;
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            entry->name, -1, g_pending_title, 256);
+    if (n <= 0)
+        n = MultiByteToWideChar(936, 0, entry->name, -1,
+                                g_pending_title, 256);
+    if (n > 0 && g_hwnd)
+        SetWindowTextW(g_hwnd, g_pending_title);
+}
+
 static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
     shell *sh = (shell *)user;
     int i;
     audio_pause(sh);
+    teardown_be5(sh, 1); /* 切回 GsWin2：先写 GsWin5 系统文件再拆 */
     for (i = 0; i < sh->pak_count; i++)
         blob_free(&sh->paks[i]);
     sh->pak_count = 0;
@@ -658,6 +979,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     ogs2_engine_free(sh->eng);
     sh->eng = ogs2_engine_new();
     if (!sh->eng) {
+        sh->started = 0;
         audio_resume(sh);
         return 0;
     }
@@ -702,20 +1024,7 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
         return 0;
     }
     sh->launcher_active = 0;
-    /* 窗口标题走 ini 游戏名（原版标题是游戏名，如「暗与帽子与
-       书之旅人」），不是 OpenGsWin；ini 名 UTF-8 优先、失败
-       按 CP936 解。标题栏蓝/白是窗口激活状态，系统决定。 */
-    if (entry->name[0]) {
-        /* 自动启动在建窗前：先存 pending，建窗后补设（GPT 检查） */
-        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                    entry->name, -1,
-                                    g_pending_title, 256);
-        if (n <= 0)
-            n = MultiByteToWideChar(936, 0, entry->name, -1,
-                                    g_pending_title, 256);
-        if (n > 0 && g_hwnd)
-            SetWindowTextW(g_hwnd, g_pending_title);
-    }
+    set_pending_title(entry);
     sh->menu_open = 0;
     sh->choice_sel = 0;
     sh->force_draw = 1;
@@ -724,14 +1033,116 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     return 1;
 }
 
+/* GsWin5 启动：资源根低->高、本层文件名字序收 DataPack5 +
+   font.atlas，核心 attach_paks 选含入口脚本的最高优先包作
+   脚本包。ogs2_engine 只作设置载体。失败回列表并说明原因。 */
 static int launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     shell *sh = (shell *)user;
-    /* GsWin5 后端未实现（create 返回 NULL）：提示并留在列表，
-       实现后在此按 entry->roots 加载 DataPack5 资源。 */
-    snprintf(sh->launcher_status, sizeof(sh->launcher_status),
-             "%s: GsWin5 engine not yet available", entry->name);
-    return 0;
+    const char *entry_script = entry->entry_script[0]
+        ? entry->entry_script : "SysEntry";
+    int i, n, script_idx = -1;
+    const uint8_t **datas;
+    size_t *sizes;
+    ogs2_err err;
+    ogs2_settings *st;
+    audio_pause(sh);
+    teardown_be5(sh, 1); /* 切游戏：上一 GsWin5 先写系统文件 */
+    for (i = 0; i < sh->pak_count; i++)
+        blob_free(&sh->paks[i]);
+    sh->pak_count = 0;
+    sh->have_scr = 0;
+    sh->has_chs = 0;
+    sh->encoding_manual = 0;
+    ogs2_atlas_free(&sh->atlas);
+    memset(&sh->atlas, 0, sizeof(sh->atlas));
+    ogs2_engine_free(sh->eng);
+    sh->eng = ogs2_engine_new(); /* 只作壳层设置载体 */
+    sh->started = 0;
+    if (!sh->eng) {
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: out of memory", entry->name);
+        audio_resume(sh);
+        return 0;
+    }
+    ogs2_engine_settings(sh->eng)->scale = OGS2_SCALE_FIT;
+    if (entry->save_dir[0])
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s/%s",
+                 sh->base_save_dir, entry->save_dir);
+    else
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s",
+                 sh->base_save_dir);
+    fprintf(stderr,
+            "launch %s (%s) engine=gswin5 entry=%s save_dir=%s\n",
+            entry->name, entry->id, entry_script, sh->save_dir);
+    for (i = 0; i < entry->root_count; i++)
+        load_dir5(sh, entry->roots[i]);
+    sh->be5 = ogs_backend_new(&ogs_gswin5_ops);
+    if (!sh->be5) {
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: GsWin5 backend creation failed", entry->name);
+        audio_resume(sh);
+        return 0;
+    }
+    n = sh->pak_count;
+    datas = (const uint8_t **)malloc(sizeof(*datas) *
+                                     (size_t)(n > 0 ? n : 1));
+    sizes = (size_t *)malloc(sizeof(*sizes) * (size_t)(n > 0 ? n : 1));
+    if (!datas || !sizes) {
+        free(datas);
+        free(sizes);
+        teardown_be5(sh, 0);
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: out of memory", entry->name);
+        audio_resume(sh);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        datas[i] = sh->paks[i].data;
+        sizes[i] = sh->paks[i].size;
+    }
+    err = ogs5_backend_attach_paks(sh->be5->impl, datas, sizes, n,
+                                   entry_script, &script_idx);
+    free(datas);
+    free(sizes);
+    if (err != OGS2_OK) {
+        teardown_be5(sh, 0);
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: no DataPack5 pack contains entry script %s "
+                 "(%d DataPack5 found)", entry->name, entry_script, n);
+        fprintf(stderr, "launch %s failed: attach_paks err=%d "
+                "entry=%s packs=%d\n", entry->id, (int)err,
+                entry_script, n);
+        audio_resume(sh);
+        return 0;
+    }
+    fprintf(stderr, "gswin5 script pack index=%d entry=%s packs=%d\n",
+            script_idx, entry_script, n);
+    sh->gswin5_active = 1;
+    sh->started = 1;
+    /* 编码：手动 cfg > ini > 默认 CP936（外传中文版字节为 GBK）。
+       cfg 六项（编码/速度/缩放/全屏/音量/菜单语言）照旧读回；
+       GsWin5 无 System.sav，cfg 是壳设置唯一持久层。 */
+    st = ogs2_engine_settings(sh->eng);
+    st->encoding = entry->has_encoding ? entry->encoding
+                                       : OGS2_ENCODING_CP936;
+    shell_settings_load(sh);
+    ogs5_backend_set_atlas(sh->be5->impl,
+                           sh->atlas.data ? &sh->atlas : NULL);
+    ogs5_backend_set_encoding(sh->be5->impl, (int)st->encoding);
+    ogs5_backend_set_volume(sh->be5->impl, st->volume);
+    ogs5_backend_set_save_cb(sh->be5->impl, gswin5_save_cb, sh);
+    gswin5_load_system_files(sh); /* SAVE/ 系统文件读回，失败忽略 */
+    sh->launcher_active = 0;
+    set_pending_title(entry);
+    sh->menu_open = 0;
+    sh->choice_sel = 0;
+    sh->last_gen = 0;
+    sh->force_draw = 1;
+    apply_saved_fullscreen(sh);
+    audio_resume(sh);
+    fprintf(stderr, "launched %s (%s) gswin5\n", entry->name, entry->id);
+    return 1;
 }
 
 static int launch_entry(shell *sh, const ogs_launcher_entry *entry)
@@ -878,6 +1289,8 @@ static int menu_adjust(shell *sh, int dir)
     case 0:
         st->encoding = (ogs2_text_encoding)((st->encoding + dir + 3) % 3);
         sh->encoding_manual = 1;
+        if (sh->gswin5_active && sh->be5)
+            ogs5_backend_set_encoding(sh->be5->impl, (int)st->encoding);
         break;
     case 1: /* 文字速度档位 0..3，与原版 tick 表一致 */
         st->text_speed_level += dir;
@@ -896,15 +1309,24 @@ static int menu_adjust(shell *sh, int dir)
         st->volume += dir * 10;
         if (st->volume < 0) st->volume = 0;
         if (st->volume > 100) st->volume = 100;
-        ogs2_engine_apply_volume(sh->eng);
+        if (sh->gswin5_active && sh->be5)
+            ogs5_backend_set_volume(sh->be5->impl, st->volume);
+        else
+            ogs2_engine_apply_volume(sh->eng);
         break;
-    case 5: ogs2_engine_toggle_auto(sh->eng); break;
-    case 6: ogs2_engine_toggle_skip(sh->eng); break;
+    case 5:
+        if (sh->gswin5_active) shell_command(sh, 8);
+        else ogs2_engine_toggle_auto(sh->eng);
+        break;
+    case 6:
+        if (sh->gswin5_active) shell_command(sh, 9);
+        else ogs2_engine_toggle_skip(sh->eng);
+        break;
     case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
         /* 存档/读档/回想/隐藏窗口/回标题/原版设置：成功才关面板，
            被原版谓词挡下（转场/选择中等）保持面板不误关 */
         static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
-        if (ogs2_engine_command(sh->eng, cmds[sh->menu_sel - 7]))
+        if (shell_command(sh, cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
     }
@@ -919,8 +1341,8 @@ static int menu_adjust(shell *sh, int dir)
     }
     sh->force_draw = 1;
     shell_settings_save(sh);
-    if (sh->started)
-        system_save(sh);
+    if (sh->started && !sh->gswin5_active)
+        system_save(sh); /* GsWin5 系统文件在存档/退出/切游戏时写 */
     return 0;
 }
 
@@ -931,6 +1353,12 @@ static int action_confirm(shell *sh)
 {
     if (sh->menu_open)
         return menu_adjust(sh, 1);
+    if (sh->gswin5_active && sh->be5) {
+        sh->be5->ops->tap(sh->be5->impl,
+                          OGS2_LOGICAL_W / 2, OGS2_LOGICAL_H / 2);
+        sh->force_draw = 1;
+        return 0;
+    }
     if (ogs2_engine_cursor_confirm(sh->eng)) {
         sh->force_draw = 1;
         return 0;
@@ -960,7 +1388,10 @@ static int action_cancel(shell *sh)
         sh->force_draw = 1;
         return 0;
     }
-    ogs2_engine_cancel(sh->eng, 400, 300);
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->cancel(sh->be5->impl, 400, 300);
+    else
+        ogs2_engine_cancel(sh->eng, 400, 300);
     sh->force_draw = 1;
     return 0;
 }
@@ -974,6 +1405,10 @@ static void action_move(shell *sh, int dir, int vertical)
     if (sh->menu_open) {
         if (vertical)
             menu_set_sel(sh, (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS);
+    } else if (sh->gswin5_active && sh->be5) {
+        /* GsWin5 上下=wheel（菜单/backlog 光标由后端 wheel 处理） */
+        if (vertical)
+            sh->be5->ops->wheel(sh->be5->impl, dir, 400, 300);
     } else if (ogs2_engine_cursor_move(sh->eng, dir)) {
         /* 光标态已处理 */
     } else if (ogs2_engine_backlog_active(sh->eng)) {
@@ -1019,7 +1454,9 @@ static int g_running = 1;
 
 static void audio_fill(shell *sh, int16_t *out, size_t frames)
 {
-    if (sh && sh->eng)
+    if (sh && sh->gswin5_active && sh->be5)
+        ogs5_backend_audio_render(sh->be5->impl, out, frames);
+    else if (sh && sh->eng)
         ogs2_audio_render(ogs2_engine_audio(sh->eng), out, frames);
     else
         memset(out, 0, frames * 2 * sizeof(int16_t));
@@ -1076,7 +1513,11 @@ static void audio_init(shell *sh)
         g_wave = NULL;
         return;
     }
-    ogs2_engine_apply_volume(sh->eng);
+    if (sh->gswin5_active && sh->be5)
+        ogs5_backend_set_volume(sh->be5->impl,
+                                ogs2_engine_settings(sh->eng)->volume);
+    else
+        ogs2_engine_apply_volume(sh->eng);
     for (i = 0; i < AUDIO_BUFS; i++) {
         memset(&g_wave_hdr[i], 0, sizeof(g_wave_hdr[i]));
         g_wave_hdr[i].lpData = (LPSTR)g_wave_buf[i];
@@ -1622,12 +2063,22 @@ static void draw_panel_gdi(HDC hdc, const RECT *dst, double scale)
     snprintf(values[3], 64, "%s",
              sh->fullscreen ? ogs_menu_on[lang] : ogs_menu_off[lang]);
     snprintf(values[4], 64, "%d", st->volume);
-    snprintf(values[5], 64, "%s",
-             ogs2_engine_auto_mode(sh->eng) ? ogs_menu_on[lang]
-                                            : ogs_menu_off[lang]);
-    snprintf(values[6], 64, "%s",
-             ogs2_engine_skip_mode(sh->eng) ? ogs_menu_on[lang]
-                                            : ogs_menu_off[lang]);
+    {
+        int auto_on, skip_on;
+        if (sh->gswin5_active && sh->be5) {
+            ogs5_backend_state bst;
+            ogs5_backend_get_state(sh->be5->impl, &bst);
+            auto_on = bst.auto_mode;
+            skip_on = bst.skip_mode;
+        } else {
+            auto_on = ogs2_engine_auto_mode(sh->eng);
+            skip_on = ogs2_engine_skip_mode(sh->eng);
+        }
+        snprintf(values[5], 64, "%s",
+                 auto_on ? ogs_menu_on[lang] : ogs_menu_off[lang]);
+        snprintf(values[6], 64, "%s",
+                 skip_on ? ogs_menu_on[lang] : ogs_menu_off[lang]);
+    }
     snprintf(values[7], 64, "F1");
     snprintf(values[8], 64, "F2");
     snprintf(values[9], 64, "%s", wheel_val[lang]);
@@ -1783,11 +2234,33 @@ static void paint(HWND hwnd)
         if (g_sh->launcher_active) {
             if (!g_sh->atlas.data)
                 draw_launcher_text_gdi(mem, &dst, scale);
-        } else if (g_sh->started && !g_sh->atlas.data) {
+        } else if (g_sh->started && !g_sh->atlas.data &&
+                   !g_sh->gswin5_active) {
+            /* GsWin5 文字在后端帧内（图集/占位），不叠 GsWin2 几何 */
             draw_game_text_gdi(mem, &dst, scale);
         }
         if (g_sh->menu_open && g_sh->started)
             draw_panel_gdi(mem, &dst, scale);
+        if (g_sh->flash[0] &&
+            (long)(GetTickCount() - g_sh->flash_until) < 0) {
+            /* 命令失败提示盖过 Tab 面板，确保看得见（帧内 flash
+               在面板下会被遮） */
+            RECT fr;
+            HBRUSH hb = CreateSolidBrush(RGB(18, 18, 28));
+            fr.left = dst.left + (int)(24 * scale);
+            fr.top = dst.top + (int)((OGS2_LOGICAL_H - 40) * scale);
+            fr.right = dst.left +
+                (int)((40 + (int)strlen(g_sh->flash) * 8) * scale);
+            fr.bottom = dst.top + (int)((OGS2_LOGICAL_H - 16) * scale);
+            FillRect(mem, &fr, hb);
+            DeleteObject(hb);
+            SelectObject(mem, get_font(mem, (int)(15 * scale + 0.5)));
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(255, 200, 120));
+            TextOutA(mem, dst.left + (int)(32 * scale),
+                     dst.top + (int)((OGS2_LOGICAL_H - 36) * scale),
+                     g_sh->flash, (int)strlen(g_sh->flash));
+        }
         SelectClipRgn(mem, NULL);
         /* 还原 stock 对象，字体缓存淘汰时不删选中字体 */
         SelectObject(mem, GetStockObject(DEFAULT_GUI_FONT));
@@ -1914,9 +2387,17 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
     }
     /* 按住重复：原版方向边沿只触发一次，仅 backlog 持 Up/Down
        加速滚动；其余忽略 repeat。 */
-    if (repeat && !(ogs2_engine_backlog_active(sh->eng) &&
-                    (vk == VK_UP || vk == VK_DOWN)))
-        return 0;
+    if (repeat) {
+        int backlog = 0;
+        if (sh->gswin5_active && sh->be5) {
+            ogs5_backend_state bst;
+            ogs5_backend_get_state(sh->be5->impl, &bst);
+            backlog = bst.backlog_active;
+        } else
+            backlog = ogs2_engine_backlog_active(sh->eng);
+        if (!(backlog && (vk == VK_UP || vk == VK_DOWN)))
+            return 0;
+    }
     switch (vk) {
     case VK_RETURN: case VK_SPACE: case 'Z':
         return action_confirm(sh);
@@ -1935,36 +2416,57 @@ static int handle_key(shell *sh, HWND hwnd, WPARAM vk, int repeat,
         action_move(sh, 1, 0);
         break;
     case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
-        ogs2_engine_set_ctrl_skip(sh->eng, 1);
+        if (sh->gswin5_active && sh->be5)
+            ogs5_backend_set_ctrl_skip(sh->be5->impl, 1);
+        else
+            ogs2_engine_set_ctrl_skip(sh->eng, 1);
         break;
-    case VK_F1: ogs2_engine_command(sh->eng, 1); break;
-    case VK_F2: ogs2_engine_command(sh->eng, 2); break;
-    case VK_F3: ogs2_engine_command(sh->eng, 3); break;
-    case VK_NUMPAD0: ogs2_engine_toggle_force_unread(sh->eng); break;
-    case 'A': ogs2_engine_toggle_auto(sh->eng); break;
-    case 'K': ogs2_engine_toggle_skip(sh->eng); break;
+    case VK_F1: shell_command(sh, 1); break;
+    case VK_F2: shell_command(sh, 2); break;
+    case VK_F3: shell_command(sh, 3); break;
+    case VK_NUMPAD0:
+        if (sh->gswin5_active)
+            shell_flash(sh, "Force unread: not available in GsWin5");
+        else
+            ogs2_engine_toggle_force_unread(sh->eng);
+        break;
+    case 'A':
+        if (sh->gswin5_active) shell_command(sh, 8);
+        else ogs2_engine_toggle_auto(sh->eng);
+        break;
+    case 'K':
+        if (sh->gswin5_active) shell_command(sh, 9);
+        else ogs2_engine_toggle_skip(sh->eng);
+        break;
     case 'S':
         if (!ctrl)
-            ogs2_engine_command(sh->eng, 13); /* S 快存103 */
+            shell_command(sh, 13); /* S 快存（GsWin2 槽103/GsWin5 槽127） */
         break;
-    case 'L': ogs2_engine_command(sh->eng, 14); break;
+    case 'L': shell_command(sh, 14); break;
     case 'R':
         if (ctrl)
-            ogs2_engine_command(sh->eng, 12); /* Ctrl+R */
+            shell_command(sh, 12); /* Ctrl+R（GsWin5 后端返回 0 提示） */
         break;
-    case 'T': ogs2_engine_command(sh->eng, 4); break;
-    case VK_F7: ogs2_engine_command(sh->eng, 10); break;
+    case 'T': shell_command(sh, 4); break;
+    case VK_F7: shell_command(sh, 10); break;
     case 'M': case VK_TAB:
         sh->menu_open = !sh->menu_open;
         sh->force_draw = 1;
         break;
     case 'Q':
         /* 与关窗口/Alt+F4 统一：先弹原版退出确认框，已在框内
-           再按才直退（原版无 Q 键，移植键不绕确认） */
-        if (!sh->started ||
-            ogs2_engine_confirm_active(sh->eng) == 2 ||
-            !ogs2_engine_command(sh->eng, 11))
+           再按才直退（原版无 Q 键，移植键不绕确认）。GsWin5
+           command 11 压栈 SysQueryExit，确认后后端 done 退出；
+           脚本缺失返回 0 时同 GsWin2 兜底直退，不困死窗口。 */
+        if (!sh->started)
             return 1;
+        if (sh->gswin5_active && sh->be5) {
+            if (!sh->be5->ops->command(sh->be5->impl, 11))
+                return 1;
+        } else if (ogs2_engine_confirm_active(sh->eng) == 2 ||
+                   !ogs2_engine_command(sh->eng, 11))
+            return 1;
+        sh->force_draw = 1;
         break;
     default: break;
     }
@@ -2027,10 +2529,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CLOSE:
         /* 原版 WM_CLOSE 先开退出确认框，已在框内再关才直退；
-           启动列表/无游戏时直接退 */
-        if (!sh || sh->launcher_active || !sh->started ||
-            ogs2_engine_confirm_active(sh->eng) == 2 ||
-            !ogs2_engine_command(sh->eng, 11))
+           启动列表/无游戏时直接退。GsWin5 同 Q：command 11
+           压栈 SysQueryExit，返回 0 兜底直退。 */
+        if (!sh || sh->launcher_active || !sh->started)
+            DestroyWindow(hwnd);
+        else if (sh->gswin5_active && sh->be5) {
+            if (!sh->be5->ops->command(sh->be5->impl, 11))
+                DestroyWindow(hwnd);
+            else
+                sh->force_draw = 1;
+        } else if (ogs2_engine_confirm_active(sh->eng) == 2 ||
+                   !ogs2_engine_command(sh->eng, 11))
             DestroyWindow(hwnd);
         else
             sh->force_draw = 1;
@@ -2053,14 +2562,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_KILLFOCUS:
-        if (sh)
+        if (sh) {
             ogs2_engine_set_ctrl_skip(sh->eng, 0);
+            if (sh->be5)
+                ogs5_backend_set_ctrl_skip(sh->be5->impl, 0);
+        }
         return 0;
     case WM_KEYUP:
     case WM_SYSKEYUP:
         if (sh && (wp == VK_CONTROL || wp == VK_LCONTROL ||
-                   wp == VK_RCONTROL))
+                   wp == VK_RCONTROL)) {
             ogs2_engine_set_ctrl_skip(sh->eng, 0);
+            if (sh->be5)
+                ogs5_backend_set_ctrl_skip(sh->be5->impl, 0);
+        }
         return 0;
     case WM_MOUSEMOVE:
         if (sh && sh->menu_open) {
@@ -2076,7 +2591,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (sh && !sh->launcher_active && !sh->menu_open) {
             to_logical(hwnd, (short)LOWORD(lp), (short)HIWORD(lp),
                        &lx, &ly);
-            ogs2_engine_hover(sh->eng, lx, ly); /* 菜单悬停态/说明文 */
+            if (sh->gswin5_active && sh->be5)
+                sh->be5->ops->hover(sh->be5->impl, lx, ly);
+            else
+                ogs2_engine_hover(sh->eng, lx, ly); /* 菜单悬停态/说明文 */
         }
         return 0;
     case WM_LBUTTONDOWN:
@@ -2106,7 +2624,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (!sh->menu_open && lx >= 0 && lx < OGS2_LOGICAL_W &&
                    ly >= 0 && ly < OGS2_LOGICAL_H) {
-            if (msg == WM_RBUTTONDOWN)
+            if (sh->gswin5_active && sh->be5) {
+                if (msg == WM_RBUTTONDOWN)
+                    sh->be5->ops->cancel(sh->be5->impl, lx, ly);
+                else {
+                    sh->be5->ops->press(sh->be5->impl, lx, ly);
+                    sh->be5->ops->tap(sh->be5->impl, lx, ly);
+                }
+            } else if (msg == WM_RBUTTONDOWN)
                 ogs2_engine_cancel(sh->eng, lx, ly);
             else {
                 ogs2_engine_press(sh->eng, lx, ly);
@@ -2118,8 +2643,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONUP:
     case WM_MBUTTONUP:
     case WM_RBUTTONUP:
-        if (sh && !sh->launcher_active)
-            ogs2_engine_release(sh->eng);
+        if (sh && !sh->launcher_active && !sh->gswin5_active)
+            ogs2_engine_release(sh->eng); /* GsWin5 无 release 原语 */
         return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
@@ -2134,7 +2659,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             pt.y = (short)HIWORD(lp);
             ScreenToClient(hwnd, &pt);
             to_logical(hwnd, pt.x, pt.y, &lx, &ly);
-            ogs2_engine_wheel(sh->eng, delta < 0 ? 1 : -1, lx, ly);
+            if (sh->gswin5_active && sh->be5)
+                sh->be5->ops->wheel(sh->be5->impl,
+                                    delta < 0 ? 1 : -1, lx, ly);
+            else
+                ogs2_engine_wheel(sh->eng, delta < 0 ? 1 : -1, lx, ly);
             sh->force_draw = 1;
         }
         return 0;
@@ -2386,12 +2915,15 @@ int main(int argc, char **argv)
     if (sh.launcher_active)
         draw_launcher(&sh);
     else if (sh.started) {
-        const ogs2_fb *fb0 = ogs2_engine_frame(sh.eng);
+        const ogs2_fb *fb0 = (sh.gswin5_active && sh.be5)
+            ? sh.be5->ops->frame(sh.be5->impl)
+            : ogs2_engine_frame(sh.eng);
         memcpy(sh.fb_copy, fb0->px,
                OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
     }
     sh.loading = 0;
     if (!g_running) { /* 加载中关了窗 */
+        teardown_be5(&sh, 1);
         ogs2_engine_free(sh.eng);
         for (i = 0; i < sh.pak_count; i++)
             blob_free(&sh.paks[i]);
@@ -2436,12 +2968,30 @@ int main(int argc, char **argv)
         } else {
             const ogs2_fb *fb;
             uint32_t gen;
-            if (sh.started && !sh.menu_open)
-                ogs2_engine_update(sh.eng, dt);
-            if (ogs2_engine_exit_requested(sh.eng))
+            if (sh.flash[0] && (long)(now - sh.flash_until) >= 0) {
+                sh.flash[0] = '\0';
+                if (sh.flash_drawn) {
+                    sh.flash_drawn = 0;
+                    sh.force_draw = 1; /* 过期重绘擦提示 */
+                }
+            }
+            if (sh.started && !sh.menu_open) {
+                if (sh.gswin5_active && sh.be5)
+                    sh.be5->ops->update(sh.be5->impl, dt);
+                else
+                    ogs2_engine_update(sh.eng, dt);
+            }
+            if (sh.gswin5_active && sh.be5) {
+                if (sh.be5->ops->done(sh.be5->impl))
+                    break; /* SysQueryExit 确认/TITLE_EXIT */
+            } else if (ogs2_engine_exit_requested(sh.eng))
                 break; /* 退出确认选是 */
-            fb = ogs2_engine_frame(sh.eng);
-            gen = ogs2_engine_frame_gen(sh.eng);
+            fb = (sh.gswin5_active && sh.be5)
+                ? sh.be5->ops->frame(sh.be5->impl)
+                : ogs2_engine_frame(sh.eng);
+            gen = (sh.gswin5_active && sh.be5)
+                ? sh.be5->ops->frame_gen(sh.be5->impl)
+                : ogs2_engine_frame_gen(sh.eng);
             if (!(sh.started && !sh.force_draw && gen == sh.last_gen &&
                   sh.choice_sel == sh.last_sel &&
                   sh.menu_open == sh.last_menu_open)) {
@@ -2457,6 +3007,14 @@ int main(int argc, char **argv)
                               ogs2_rgb565(255, 255, 0), 3);
                     draw_text(sh.fb_copy, 60, 130, sh.status,
                               ogs2_rgb565(255, 255, 255), 2);
+                }
+                if (sh.flash[0]) {
+                    int tw = (int)strlen(sh.flash) * 8 + 16;
+                    fill_rect(sh.fb_copy, 24, OGS2_LOGICAL_H - 40,
+                              tw, 24, ogs2_rgb565(18, 18, 28));
+                    draw_text(sh.fb_copy, 32, OGS2_LOGICAL_H - 34,
+                              sh.flash, ogs2_rgb565(255, 200, 120), 1);
+                    sh.flash_drawn = 1;
                 }
                 /* 选择肢高亮由核心 SYSG003 光晕绘制，壳层不叠自创框；
                    Tab 面板在 paint 里 GDI 叠加，不进帧缓冲 */
@@ -2479,14 +3037,18 @@ int main(int argc, char **argv)
         if (max_frames > 0 && --max_frames == 0)
             break;
         frame_count++;
-        if (sh.started &&
+        if (sh.started && !sh.gswin5_active &&
             (frame_count == 120 || frame_count % 600 == 0))
-            system_save(&sh); /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播 */
+            system_save(&sh); /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播。
+                                 GsWin5 系统文件在存档回调/退出/切游戏写，
+                                 不周期重压 SysFlag 免低配机卡顿 */
         Sleep(8); /* 约 60fps 上限，变化才重绘 */
     }
 
     audio_shutdown();
-    if (sh.started)
+    if (sh.gswin5_active)
+        teardown_be5(&sh, 1); /* 退出写一次系统文件，再拆后端 */
+    else if (sh.started)
         system_save(&sh);
     free(sh.fb_copy);
     free(sh.fb_prev);
