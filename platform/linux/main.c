@@ -60,6 +60,7 @@
 #include <SDL.h>
 
 #include "ogs2_engine.h"
+#include "ogs_gswin5.h"
 #include "ogs_launcher.h"
 #include "ogs_shell_cfg.h"
 #include "font_ascii.h"
@@ -110,7 +111,9 @@ typedef struct {
 } pak_file;
 
 typedef struct {
-    ogs2_engine *eng;
+    ogs2_engine *eng; /* GsWin5 时只作壳层设置载体 */
+    ogs_backend *be5; /* GsWin5 后端（NULL=GsWin2 模式） */
+    int gswin5_active;
     ogs2_atlas atlas;
     blob paks[MAX_PAKS];
     pak_file pak_files[MAX_PAKS];
@@ -163,7 +166,10 @@ static int vita_font_open(int px); /* 定义见贴帧前 TTF 叠字段 */
 static void audio_cb(void *user, Uint8 *stream, int len)
 {
     shell *sh = (shell *)user;
-    if (sh->eng)
+    if (sh->gswin5_active && sh->be5)
+        ogs5_backend_audio_render(sh->be5->impl, (int16_t *)stream,
+                                  (size_t)len / (2 * sizeof(int16_t)));
+    else if (sh->eng)
         ogs2_audio_render(ogs2_engine_audio(sh->eng), (int16_t *)stream,
                           (size_t)len / (2 * sizeof(int16_t)));
     else
@@ -839,6 +845,273 @@ static void apply_saved_fullscreen(shell *sh)
     }
 }
 
+
+/* ---- GsWin5 壳层接线（后端见 core/gswin5，API 见 ogs_gswin5.h） ---- */
+static void teardown_be5(shell *sh)
+{
+    if (sh->be5) {
+        ogs_backend_free(sh->be5);
+        sh->be5 = NULL;
+    }
+    sh->gswin5_active = 0;
+}
+
+static int shell_command(shell *sh, int cmd)
+{
+    if (sh->gswin5_active && sh->be5)
+        return sh->be5->ops->command(sh->be5->impl, cmd);
+    return ogs2_engine_command(sh->eng, cmd);
+}
+static void shell_tap(shell *sh, int x, int y)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->tap(sh->be5->impl, x, y);
+    else
+        ogs2_engine_tap(sh->eng, x, y);
+}
+static void shell_cancel(shell *sh, int x, int y)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->cancel(sh->be5->impl, x, y);
+    else
+        ogs2_engine_cancel(sh->eng, x, y);
+}
+static void shell_wheel(shell *sh, int dir, int x, int y)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->wheel(sh->be5->impl, dir, x, y);
+    else
+        ogs2_engine_wheel(sh->eng, dir, x, y);
+}
+static void shell_hover(shell *sh, int x, int y)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->hover(sh->be5->impl, x, y);
+    else
+        ogs2_engine_hover(sh->eng, x, y);
+}
+static void shell_press(shell *sh, int x, int y)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->press(sh->be5->impl, x, y);
+    else
+        ogs2_engine_press(sh->eng, x, y);
+}
+static void shell_release(shell *sh)
+{
+    if (sh->gswin5_active && sh->be5)
+        sh->be5->ops->press(sh->be5->impl, -1, -1);
+    else
+        ogs2_engine_release(sh->eng);
+}
+static void shell_ctrl_skip(shell *sh, int on)
+{
+    if (sh->gswin5_active && sh->be5)
+        ogs5_backend_set_ctrl_skip(sh->be5->impl, on);
+    else
+        ogs2_engine_set_ctrl_skip(sh->eng, on);
+}
+static int shell_backlog_active(shell *sh)
+{
+    if (sh->gswin5_active && sh->be5) {
+        ogs5_backend_state st;
+        ogs5_backend_get_state(sh->be5->impl, &st);
+        return st.backlog_active;
+    }
+    return ogs2_engine_backlog_active(sh->eng);
+}
+
+static void gswin5_write_sys_files(shell *sh)
+{
+    static const char *const names[3] = {
+        "SysFlag.dat", "SysEnv.dat", "SysMsgFlag.dat"
+    };
+    int i;
+    if (!sh->gswin5_active || !sh->be5)
+        return;
+    ensure_save_dir(sh);
+    {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/SAVE", sh->save_dir);
+        ogs_mkdir(dir);
+    }
+    for (i = 0; i < 3; i++) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        char path[PATH_MAX];
+        FILE *f;
+        ogs2_err err = i == 0
+            ? ogs5_backend_sysflag_bytes(sh->be5->impl, &buf, &len)
+            : i == 1 ? ogs5_backend_sysenv_bytes(sh->be5->impl, &buf, &len)
+                     : ogs5_backend_msgflag_bytes(sh->be5->impl, &buf, &len);
+        if (err != OGS2_OK || !buf)
+            continue;
+        snprintf(path, sizeof(path), "%s/SAVE/%s", sh->save_dir, names[i]);
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(buf, 1, len, f);
+            fclose(f);
+        }
+        free(buf);
+    }
+}
+
+static void gswin5_load_sys_files(shell *sh)
+{
+    static const char *const names[3] = {
+        "SysFlag.dat", "SysEnv.dat", "SysMsgFlag.dat"
+    };
+    int i;
+    if (!sh->be5)
+        return;
+    for (i = 0; i < 3; i++) {
+        char path[PATH_MAX];
+        size_t len = 0;
+        uint8_t *buf;
+        snprintf(path, sizeof(path), "%s/SAVE/%s", sh->save_dir, names[i]);
+        buf = read_file(path, &len);
+        if (!buf)
+            continue;
+        if (i == 0)
+            ogs5_backend_sysflag_load(sh->be5->impl, buf, len);
+        else if (i == 1)
+            ogs5_backend_sysenv_load(sh->be5->impl, buf, len);
+        else
+            ogs5_backend_msgflag_load(sh->be5->impl, buf, len);
+        free(buf);
+    }
+}
+
+/* GsWin5 存读回调：后端快照 <-> SAVE/data%03d.sav 落盘 */
+static int gswin5_save_cb(void *user, int slot, int is_load)
+{
+    shell *sh = (shell *)user;
+    char path[PATH_MAX];
+    if (!sh->be5 || slot < 0 || slot >= 128)
+        return 0;
+    ensure_save_dir(sh);
+    {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s/SAVE", sh->save_dir);
+        ogs_mkdir(dir);
+    }
+    snprintf(path, sizeof(path), "%s/SAVE/data%03d.sav",
+             sh->save_dir, slot);
+    if (!is_load) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        FILE *f;
+        if (ogs5_backend_save_bytes(sh->be5->impl, slot, &buf, &len) !=
+            OGS2_OK)
+            return 0;
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(buf, 1, len, f);
+            fclose(f);
+        }
+        free(buf);
+        gswin5_write_sys_files(sh);
+        return f != NULL;
+    }
+    {
+        size_t len = 0;
+        uint8_t *buf = read_file(path, &len);
+        ogs2_err err;
+        if (!buf)
+            return 0;
+        err = ogs5_backend_load_bytes(sh->be5->impl, slot, buf, len);
+        free(buf);
+        return err == OGS2_OK;
+    }
+}
+
+static int cmp_str(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* 收集一个资源根的 DataPack5（本层、名字序）进 sh->paks；
+   font.atlas 顺带加载。桌面 mmap 按需分页，PSV/PS2 整读
+   （文件后端未接 GsWin5，大包内存占用见 docs/gswin5.md）。 */
+static void load_dir5(shell *sh, const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    char *names[256];
+    int n = 0, i;
+    if (!d)
+        return;
+    while ((e = readdir(d)) != NULL && n < 256) {
+        if (e->d_name[0] == '.')
+            continue;
+        names[n] = strdup(e->d_name);
+        if (names[n])
+            n++;
+    }
+    closedir(d);
+    qsort(names, (size_t)n, sizeof(char *), cmp_str);
+    for (i = 0; i < n; i++) {
+        char path[PATH_MAX];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (strcmp(names[i], "font.atlas") == 0) {
+                if (!sh->atlas.data) {
+                    size_t asize = 0;
+                    uint8_t *adata = read_file(path, &asize);
+                    if (adata && ogs2_atlas_load(adata, asize,
+                                                 &sh->atlas) != OGS2_OK)
+                        free(adata);
+                }
+            } else if (sh->pak_count < MAX_PAKS &&
+                       st.st_size >= 0x48) {
+                FILE *f = fopen(path, "rb");
+                uint8_t head[9];
+                int is5 = 0;
+                if (f) {
+                    is5 = fread(head, 1, 9, f) == 9 &&
+                          memcmp(head, "DataPack5", 9) == 0;
+                    fclose(f);
+                }
+                if (is5) {
+                    blob pak;
+                    pak.data = NULL; pak.size = 0; pak.mapped = 0;
+#if !defined(_WIN32) && !defined(__vita__) && !defined(__PS2__)
+                    {
+                        int fd = open(path, O_RDONLY);
+                        if (fd >= 0) {
+                            void *map = mmap(NULL, (size_t)st.st_size,
+                                             PROT_READ, MAP_PRIVATE,
+                                             fd, 0);
+                            close(fd);
+                            if (map != MAP_FAILED) {
+                                pak.data = (uint8_t *)map;
+                                pak.size = (size_t)st.st_size;
+                                pak.mapped = 1;
+#ifdef MADV_SEQUENTIAL
+                                madvise(map, pak.size, MADV_SEQUENTIAL);
+#endif
+                            }
+                        }
+                    }
+#endif
+                    if (!pak.data)
+                        pak.data = read_file(path, &pak.size);
+                    if (pak.data &&
+                        pak.size == (size_t)st.st_size &&
+                        memcmp(pak.data, "DataPack5", 9) == 0) {
+                        sh->paks[sh->pak_count++] = pak;
+                        fprintf(stderr, "DataPack5 %s size=%lu\n", path,
+                                (unsigned long)pak.size);
+                    } else
+                        blob_release(&pak);
+                }
+            }
+        }
+        free(names[i]);
+    }
+}
+
 /* 重建引擎并加载选中游戏的全部资源根（低->高优先，旧合并顺序）。 */
 static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 {
@@ -846,6 +1119,9 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
     int i;
     if (sh->audio_dev > 0)
         SDL_PauseAudioDevice(sh->audio_dev, 1);
+    if (sh->gswin5_active)
+        gswin5_write_sys_files(sh);
+    teardown_be5(sh);
     for (i = 0; i < sh->pak_count; i++) {
         blob_release(&sh->paks[i]); /* mmap 的 munmap，勿 free */
         if (sh->pak_files[i].fp)
@@ -932,11 +1208,112 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 static int launch_gswin5(void *user, const ogs_launcher_entry *entry)
 {
     shell *sh = (shell *)user;
-    /* GsWin5 后端未实现（create 返回 NULL）：提示并留在列表，
-       实现后在此按 entry->roots 加载 DataPack5 资源。 */
-    snprintf(sh->launcher_status, sizeof(sh->launcher_status),
-             "%s: GsWin5 engine not yet available", entry->name);
-    return 0;
+    int i, n, script_idx = -1;
+    const uint8_t **datas;
+    size_t *sizes;
+    ogs2_err err;
+    const char *entry_script = entry->entry_script[0]
+                                   ? entry->entry_script : "SysEntry";
+    if (sh->audio_dev > 0)
+        SDL_PauseAudioDevice(sh->audio_dev, 1);
+    if (sh->gswin5_active)
+        gswin5_write_sys_files(sh);
+    teardown_be5(sh);
+    for (i = 0; i < sh->pak_count; i++) {
+        blob_release(&sh->paks[i]);
+        if (sh->pak_files[i].fp)
+            fclose(sh->pak_files[i].fp);
+        sh->pak_files[i].fp = NULL;
+    }
+    sh->pak_count = 0;
+    sh->have_scr = 0;
+    sh->has_chs = 0;
+    sh->encoding_manual = 0;
+    ogs2_atlas_free(&sh->atlas);
+    memset(&sh->atlas, 0, sizeof(sh->atlas));
+    ogs2_engine_free(sh->eng);
+    sh->eng = ogs2_engine_new(); /* 只作壳层设置载体 */
+    if (!sh->eng)
+        return 0;
+    ogs2_engine_settings(sh->eng)->scale = OGS2_SCALE_FIT;
+    if (entry->save_dir[0])
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s/%s",
+                 sh->base_save_dir, entry->save_dir);
+    else
+        snprintf(sh->save_dir, sizeof(sh->save_dir), "%s",
+                 sh->base_save_dir);
+    for (i = 0; i < entry->root_count; i++)
+        load_dir5(sh, entry->roots[i]);
+#ifdef __PS2__
+    if (!sh->atlas.data) {
+        size_t asize = 0;
+        uint8_t *adata = read_file("mass:/OpenGsWin/font.atlas", &asize);
+        if (adata && ogs2_atlas_load(adata, asize, &sh->atlas) != OGS2_OK)
+            free(adata);
+    }
+#endif
+    sh->be5 = ogs_backend_new(&ogs_gswin5_ops);
+    if (!sh->be5) {
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: GsWin5 backend create failed", entry->name);
+        return 0;
+    }
+    n = sh->pak_count;
+    datas = (const uint8_t **)malloc(sizeof(*datas) * (size_t)(n ? n : 1));
+    sizes = (size_t *)malloc(sizeof(*sizes) * (size_t)(n ? n : 1));
+    if (!datas || !sizes) {
+        free(datas); free(sizes);
+        teardown_be5(sh);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        datas[i] = sh->paks[i].data;
+        sizes[i] = sh->paks[i].size;
+    }
+    err = ogs5_backend_attach_paks(sh->be5->impl, datas, sizes, n,
+                                   entry_script, &script_idx);
+    free(datas);
+    free(sizes);
+    if (err != OGS2_OK) {
+        snprintf(sh->launcher_status, sizeof(sh->launcher_status),
+                 "%s: no DataPack5 with entry script %s (%d packs)",
+                 entry->name, entry_script, n);
+        fprintf(stderr, "launch5 %s failed err=%d packs=%d\n",
+                entry->id, (int)err, n);
+        teardown_be5(sh);
+        sh->started = 0;
+        return 0;
+    }
+    sh->gswin5_active = 1;
+    sh->started = 1;
+#ifdef __vita__
+    (void)vita_font_open(22); /* 正文 TTF 叠字，不设图集防双写 */
+#else
+    if (sh->atlas.data)
+        ogs5_backend_set_atlas(sh->be5->impl, &sh->atlas);
+#endif
+    ogs2_engine_settings(sh->eng)->encoding = entry->has_encoding
+        ? entry->encoding : OGS2_ENCODING_CP936;
+    if (!shell_settings_load(sh)) {
+        /* 无手动编码：保留 ini/默认 CP936 */
+    }
+    ogs5_backend_set_encoding(sh->be5->impl,
+        (int)ogs2_engine_settings(sh->eng)->encoding);
+    ogs5_backend_set_volume(sh->be5->impl,
+                            ogs2_engine_settings(sh->eng)->volume);
+    ogs5_backend_set_save_cb(sh->be5->impl, gswin5_save_cb, sh);
+    gswin5_load_sys_files(sh);
+    if (sh->audio_dev > 0)
+        SDL_PauseAudioDevice(sh->audio_dev, 0);
+    sh->launcher_active = 0;
+    sh->menu_open = 0;
+    sh->choice_sel = 0;
+    sh->force_draw = 1;
+    sh->last_gen = 0;
+    apply_saved_fullscreen(sh);
+    fprintf(stderr, "launched5 %s (%s) script_pack=%d packs=%d\n",
+            entry->name, entry->id, script_idx, n);
+    return 1;
 }
 
 static int launch_entry(shell *sh, const ogs_launcher_entry *entry)
@@ -1213,14 +1590,19 @@ static void draw_menu(shell *sh, uint16_t *fb)
                          sh->fullscreen ? ogs_menu_on[lang]
                                         : ogs_menu_off[lang]); break;
         case 4: snprintf(val, sizeof(val), "< %d >", st->volume); break;
-        case 5: snprintf(val, sizeof(val), "< %s >",
-                         ogs2_engine_auto_mode(sh->eng)
-                             ? ogs_menu_on[lang] : ogs_menu_off[lang]);
-                break;
-        case 6: snprintf(val, sizeof(val), "< %s >",
-                         ogs2_engine_skip_mode(sh->eng)
-                             ? ogs_menu_on[lang] : ogs_menu_off[lang]);
-                break;
+        case 5: case 6: {
+            int on;
+            if (sh->gswin5_active && sh->be5) {
+                ogs5_backend_state bst;
+                ogs5_backend_get_state(sh->be5->impl, &bst);
+                on = i == 5 ? bst.auto_mode : bst.skip_mode;
+            } else
+                on = i == 5 ? ogs2_engine_auto_mode(sh->eng)
+                            : ogs2_engine_skip_mode(sh->eng);
+            snprintf(val, sizeof(val), "< %s >",
+                     on ? ogs_menu_on[lang] : ogs_menu_off[lang]);
+            break;
+        }
         case 7: snprintf(val, sizeof(val), "F1"); break;
         case 8: snprintf(val, sizeof(val), "F2"); break;
         case 9: snprintf(val, sizeof(val), "%s", wheel_val[lang]); break;
@@ -1261,6 +1643,8 @@ static int menu_adjust(shell *sh, int dir)
     case 0:
         st->encoding = (ogs2_text_encoding)((st->encoding + dir + 3) % 3);
         sh->encoding_manual = 1;
+        if (sh->gswin5_active && sh->be5)
+            ogs5_backend_set_encoding(sh->be5->impl, (int)st->encoding);
         break;
     case 1:
         st->text_speed_level += dir;
@@ -1283,12 +1667,20 @@ static int menu_adjust(shell *sh, int dir)
         if (st->volume < 0) st->volume = 0;
         if (st->volume > 100) st->volume = 100;
         ogs2_engine_apply_volume(sh->eng);
+        if (sh->gswin5_active && sh->be5)
+            ogs5_backend_set_volume(sh->be5->impl, st->volume);
         break;
-    case 5: ogs2_engine_toggle_auto(sh->eng); break;
-    case 6: ogs2_engine_toggle_skip(sh->eng); break;
+    case 5:
+        if (sh->gswin5_active) shell_command(sh, 8);
+        else ogs2_engine_toggle_auto(sh->eng);
+        break;
+    case 6:
+        if (sh->gswin5_active) shell_command(sh, 9);
+        else ogs2_engine_toggle_skip(sh->eng);
+        break;
     case 7: case 8: case 9: case 10: case 11: case 12: case 13: {
         static const int cmds[7] = {1, 2, 5, 6, 4, 10, 3};
-        if (ogs2_engine_command(sh->eng, cmds[sh->menu_sel - 7]))
+        if (shell_command(sh, cmds[sh->menu_sel - 7]))
             sh->menu_open = 0;
         break;
     }
@@ -1303,7 +1695,9 @@ static int menu_adjust(shell *sh, int dir)
     }
     sh->force_draw = 1;
     shell_settings_save(sh);
-    if (sh->started)
+    if (sh->started && sh->gswin5_active)
+        gswin5_write_sys_files(sh);
+    else if (sh->started)
         system_save(sh);
     return 0;
 }
@@ -1315,6 +1709,11 @@ static int action_confirm(shell *sh)
 {
     if (sh->menu_open)
         return menu_adjust(sh, 1);
+    if (sh->gswin5_active) {
+        shell_tap(sh, -1, -1); /* 确认 hover 菜单/选择肢，正文推进 */
+        sh->force_draw = 1;
+        return 0;
+    }
     if (ogs2_engine_cursor_confirm(sh->eng)) {
         sh->force_draw = 1;
         return 0;
@@ -1344,7 +1743,7 @@ static int action_cancel(shell *sh)
         sh->force_draw = 1;
         return 0;
     }
-    ogs2_engine_cancel(sh->eng, 400, 300);
+    shell_cancel(sh, 400, 300);
     sh->force_draw = 1;
     return 0;
 }
@@ -1358,6 +1757,13 @@ static void action_move(shell *sh, int dir, int vertical)
     if (sh->menu_open) {
         if (vertical)
             sh->menu_sel = (sh->menu_sel + dir + MENU_ITEMS) % MENU_ITEMS;
+    } else if (sh->gswin5_active) {
+        /* GsWin5：上下=滚轮（上进回想/翻页，下推进/翻页），
+           左右在菜单/选择肢里移 hover（hover 负坐标步进） */
+        if (vertical)
+            shell_wheel(sh, dir, 400, 300);
+        else
+            shell_hover(sh, dir < 0 ? -2 : -3, 0);
     } else if (ogs2_engine_cursor_move(sh->eng, dir)) {
         /* 光标态已处理 */
     } else if (ogs2_engine_backlog_active(sh->eng)) {
@@ -1386,13 +1792,17 @@ static int ps2_joy_button(shell *sh, int btn)
     case PS2_BTN_CROSS: return action_confirm(sh);
     case PS2_BTN_CIRCLE: return action_cancel(sh);
     case PS2_BTN_SQUARE:
-        if (!sh->menu_open) ogs2_engine_command(sh->eng, 10);
+        if (!sh->menu_open) shell_command(sh, 10);
         break;
     case PS2_BTN_TRIANGLE:
-        if (!sh->menu_open) ogs2_engine_command(sh->eng, 5);
+        if (!sh->menu_open) shell_command(sh, 5);
         break;
-    case PS2_BTN_START: /* 原版顶部菜单，方向选/×执行/○隐藏 */
-        if (!sh->menu_open) ogs2_engine_top_menu_toggle(sh->eng);
+    case PS2_BTN_START: /* 原版顶部菜单，方向选/×执行/○隐藏；
+                           GsWin5 无顶部菜单，开壳系统菜单 */
+        if (!sh->menu_open) {
+            if (sh->gswin5_active) sh->menu_open = 1;
+            else ogs2_engine_top_menu_toggle(sh->eng);
+        }
         break;
     case PS2_BTN_SELECT: /* 壳系统菜单 */
         sh->menu_open = !sh->menu_open;
@@ -1408,10 +1818,10 @@ static int ps2_joy_button(shell *sh, int btn)
         else action_move(sh, 1, 0);
         break;
     case PS2_BTN_L1:
-        if (!sh->menu_open) ogs2_engine_wheel(sh->eng, -1, 400, 300);
+        if (!sh->menu_open) shell_wheel(sh, -1, 400, 300);
         break;
     case PS2_BTN_R1:
-        if (!sh->menu_open) ogs2_engine_wheel(sh->eng, 1, 400, 300);
+        if (!sh->menu_open) shell_wheel(sh, 1, 400, 300);
         break;
     default: break;
     }
@@ -1684,6 +2094,70 @@ static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
         px = 8;
     if (!vita_font_open(px))
         return;
+    if (sh->gswin5_active && sh->be5) {
+        /* GsWin5 无图集：后端帧只有底图/面板，文字全靠 TTF 叠。
+           几何与后端 render 一致（正文 52,448 行高 26；回想
+           每页 5 条 y=56+k*102；选择肢 200..600 bh36 间隔 8）。 */
+        ogs5_backend_state bst;
+        SDL_Color white = {250, 250, 250, 255};
+        int i;
+        ogs5_backend_get_state(sh->be5->impl, &bst);
+        if (bst.backlog_active) {
+            for (i = 0; i < 5; i++) {
+                char text[512];
+                if (!ogs5_backend_backlog_entry(sh->be5->impl, i,
+                                                text, sizeof(text),
+                                                NULL, 0))
+                    continue;
+                vita_draw_run(ren, dst, scale, enc,
+                              (const uint8_t *)text, strlen(text), 0,
+                              (size_t)-1, 52, 56 + i * 102, white,
+                              255, shadow, 0, 0);
+            }
+            return;
+        }
+        if (bst.wait_kind == OGS5_WAIT_SEL) {
+            int count = 0, bh = 36, total, y0;
+            char text[512];
+            while (ogs5_backend_sel_text(sh->be5->impl, count,
+                                         text, sizeof(text)))
+                count++;
+            total = count * (bh + 8);
+            y0 = (600 - total) / 2;
+            for (i = 0; i < count; i++) {
+                int tw = 0, th = 0;
+                char utf8[512];
+                size_t pos = 0, n = 0, len;
+                if (!ogs5_backend_sel_text(sh->be5->impl, i,
+                                           text, sizeof(text)))
+                    continue;
+                len = strlen(text);
+                utf8[0] = 0;
+                while (pos < len) {
+                    size_t adv = 1;
+                    uint32_t key = ogs2_text_decode_next(
+                        enc, (const uint8_t *)text + pos, len - pos, &adv);
+                    pos += adv ? adv : 1;
+                    if (key == '\n' || key == '\r')
+                        continue;
+                    n = vita_utf8_append(utf8, sizeof(utf8), n,
+                                         vita_key_to_uni(enc, key));
+                }
+                TTF_SizeUTF8(vita_font, utf8, &tw, &th);
+                vita_draw_utf8(ren, utf8,
+                               dst->x + (int)(400 * scale) - tw / 2,
+                               dst->y + (int)((y0 + i * (bh + 8) + bh / 2)
+                                              * scale) - th / 2,
+                               white, 255, shadow, scale);
+            }
+        }
+        if (bst.msg_text[0] && bst.wait_kind == OGS5_WAIT_MSG)
+            vita_draw_run(ren, dst, scale, enc,
+                          (const uint8_t *)bst.msg_text,
+                          strlen(bst.msg_text), 0, (size_t)-1,
+                          52, 448, white, 255, shadow, 0, 0);
+        return;
+    }
     if (ogs2_engine_msg_visible(eng)) {
         size_t len, len2, name_len;
         const uint8_t *text = ogs2_engine_msg_text(eng, &len);
@@ -2320,8 +2794,11 @@ int main(int argc, char **argv)
             switch (ev.type) {
             case SDL_QUIT:
                 /* 原版 WM_CLOSE 先开退出确认框，已在框内再关才直退 */
-                if (ogs2_engine_confirm_active(sh.eng) == 2 ||
-                    !ogs2_engine_command(sh.eng, 11))
+                if (sh.gswin5_active) {
+                    if (!shell_command(&sh, 11))
+                        running = 0;
+                } else if (ogs2_engine_confirm_active(sh.eng) == 2 ||
+                           !ogs2_engine_command(sh.eng, 11))
                     running = 0;
                 sh.force_draw = 1;
                 break;
@@ -2329,7 +2806,7 @@ int main(int argc, char **argv)
                 /* 按住重复：原版方向边沿只触发一次，仅 backlog
                    持 Up/Down 加速滚动；其余忽略 repeat。 */
                 if (ev.key.repeat &&
-                    !(ogs2_engine_backlog_active(sh.eng) &&
+                    !(shell_backlog_active(&sh) &&
                       (ev.key.keysym.sym == SDLK_UP ||
                        ev.key.keysym.sym == SDLK_DOWN)))
                     break;
@@ -2364,10 +2841,10 @@ int main(int argc, char **argv)
                     } else action_move(&sh, 1, 0);
                     break;
                 case SDLK_LCTRL: case SDLK_RCTRL:
-                    ogs2_engine_set_ctrl_skip(sh.eng, 1); break;
-                case SDLK_F1: ogs2_engine_command(sh.eng, 1); break;
-                case SDLK_F2: ogs2_engine_command(sh.eng, 2); break;
-                case SDLK_F3: ogs2_engine_command(sh.eng, 3); break;
+                    shell_ctrl_skip(&sh, 1); break;
+                case SDLK_F1: shell_command(&sh, 1); break;
+                case SDLK_F2: shell_command(&sh, 2); break;
+                case SDLK_F3: shell_command(&sh, 3); break;
                 case SDLK_F5:
                     sh.fullscreen = !sh.fullscreen;
                     SDL_SetWindowFullscreen(win, sh.fullscreen
@@ -2375,23 +2852,34 @@ int main(int argc, char **argv)
                     sh.force_draw = 1;
                     shell_settings_save(&sh); /* 快捷键全屏也落 cfg */
                     break;
-                case SDLK_KP_0: ogs2_engine_toggle_force_unread(sh.eng); break;
-                case SDLK_a: ogs2_engine_toggle_auto(sh.eng); break;
-                case SDLK_k: ogs2_engine_toggle_skip(sh.eng); break;
+                case SDLK_KP_0:
+                    if (!sh.gswin5_active)
+                        ogs2_engine_toggle_force_unread(sh.eng);
+                    break;
+                case SDLK_a:
+                    if (sh.gswin5_active) shell_command(&sh, 8);
+                    else ogs2_engine_toggle_auto(sh.eng);
+                    break;
+                case SDLK_k:
+                    if (sh.gswin5_active) shell_command(&sh, 9);
+                    else ogs2_engine_toggle_skip(sh.eng);
+                    break;
                 case SDLK_s:
                     if (!(ev.key.keysym.mod & KMOD_CTRL))
-                        ogs2_engine_command(sh.eng, 13); /* S 快存103 */
+                        shell_command(&sh, 13); /* S 快存 */
                     break;
-                case SDLK_l: ogs2_engine_command(sh.eng, 14); break;
+                case SDLK_l: shell_command(&sh, 14); break;
                 case SDLK_r:
                     if (ev.key.keysym.mod & KMOD_CTRL)
-                        ogs2_engine_command(sh.eng, 12); /* Ctrl+R */
+                        shell_command(&sh, 12); /* Ctrl+R */
                     break;
-                case SDLK_t: ogs2_engine_command(sh.eng, 4); break;
-                case SDLK_F7: ogs2_engine_command(sh.eng, 10); break;
+                case SDLK_t: shell_command(&sh, 4); break;
+                case SDLK_F7: shell_command(&sh, 10); break;
                 case SDLK_m: /* 原版顶部菜单（鼠标顶边悬停也可） */
-                    if (!sh.menu_open)
-                        ogs2_engine_top_menu_toggle(sh.eng);
+                    if (!sh.menu_open) {
+                        if (sh.gswin5_active) sh.menu_open = 1;
+                        else ogs2_engine_top_menu_toggle(sh.eng);
+                    }
                     sh.force_draw = 1;
                     break;
                 case SDLK_TAB: /* 壳系统菜单 */
@@ -2405,18 +2893,18 @@ int main(int argc, char **argv)
                 break;
             case SDL_WINDOWEVENT:
                 if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
-                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                    shell_ctrl_skip(&sh, 0);
                 break;
             case SDL_KEYUP:
                 if (ev.key.keysym.sym == SDLK_LCTRL ||
                     ev.key.keysym.sym == SDLK_RCTRL)
-                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                    shell_ctrl_skip(&sh, 0);
                 break;
             case SDL_MOUSEWHEEL:
                 if (!sh.menu_open && ev.wheel.y != 0) {
                     int mx, my;
                     SDL_GetMouseState(&mx, &my);
-                    ogs2_engine_wheel(sh.eng, ev.wheel.y < 0 ? 1 : -1,
+                    shell_wheel(&sh, ev.wheel.y < 0 ? 1 : -1,
                         dst_w ? (mx - dst_x) * OGS2_LOGICAL_W / dst_w : 400,
                         dst_h ? (my - dst_y) * OGS2_LOGICAL_H / dst_h : 300);
                     sh.force_draw = 1;
@@ -2445,29 +2933,31 @@ int main(int argc, char **argv)
                     } else action_move(&sh, 1, 0);
                     break;
                 case SDL_CONTROLLER_BUTTON_START: /* 原版顶部菜单 */
-                    if (!sh.menu_open)
-                        ogs2_engine_top_menu_toggle(sh.eng);
+                    if (!sh.menu_open) {
+                        if (sh.gswin5_active) sh.menu_open = 1;
+                        else ogs2_engine_top_menu_toggle(sh.eng);
+                    }
                     sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_BACK: /* Select 壳系统菜单 */
                     sh.menu_open = !sh.menu_open; sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_X: /* 鉴赏 F7 彩蛋 */
-                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 10);
+                    if (!sh.menu_open) shell_command(&sh, 10);
                     sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_Y: /* 回想 backlog */
-                    if (!sh.menu_open) ogs2_engine_command(sh.eng, 5);
+                    if (!sh.menu_open) shell_command(&sh, 5);
                     sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* 滚轮上 */
                     if (!sh.menu_open)
-                        ogs2_engine_wheel(sh.eng, -1, 400, 300);
+                        shell_wheel(&sh, -1, 400, 300);
                     sh.force_draw = 1;
                     break;
                 case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* 滚轮下 */
                     if (!sh.menu_open)
-                        ogs2_engine_wheel(sh.eng, 1, 400, 300);
+                        shell_wheel(&sh, 1, 400, 300);
                     sh.force_draw = 1;
                     break;
                 default: break;
@@ -2477,14 +2967,14 @@ int main(int argc, char **argv)
             case SDL_JOYBUTTONDOWN:
                 if (ev.jbutton.button == PS2_BTN_L2 ||
                     ev.jbutton.button == PS2_BTN_R2)
-                    ogs2_engine_set_ctrl_skip(sh.eng, 1); /* 按住快进 */
+                    shell_ctrl_skip(&sh, 1); /* 按住快进 */
                 else if (ps2_joy_button(&sh, ev.jbutton.button))
                     running = 0;
                 break;
             case SDL_JOYBUTTONUP:
                 if (ev.jbutton.button == PS2_BTN_L2 ||
                     ev.jbutton.button == PS2_BTN_R2)
-                    ogs2_engine_set_ctrl_skip(sh.eng, 0);
+                    shell_ctrl_skip(&sh, 0);
                 break;
 #endif
             case SDL_CONTROLLERDEVICEADDED:
@@ -2495,7 +2985,7 @@ int main(int argc, char **argv)
                 if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
                     int lx = (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w;
                     int ly = (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h;
-                    ogs2_engine_hover(sh.eng, lx, ly); /* 菜单悬停态/说明文 */
+                    shell_hover(&sh, lx, ly); /* 菜单悬停态/说明文 */
                 }
                 break;
             case SDL_MOUSEBUTTONDOWN: {
@@ -2506,11 +2996,11 @@ int main(int argc, char **argv)
                     if (lx >= 0 && lx < OGS2_LOGICAL_W && ly >= 0 &&
                         ly < OGS2_LOGICAL_H) {
                         if (ev.button.button == SDL_BUTTON_RIGHT)
-                            ogs2_engine_cancel(sh.eng, lx, ly);
+                            shell_cancel(&sh, lx, ly);
                         else if (ev.button.button == SDL_BUTTON_LEFT ||
                                  ev.button.button == SDL_BUTTON_MIDDLE) {
-                            ogs2_engine_press(sh.eng, lx, ly);
-                            ogs2_engine_tap(sh.eng, lx, ly);
+                            shell_press(&sh, lx, ly);
+                            shell_tap(&sh, lx, ly);
                         }
                         sh.force_draw = 1;
                     }
@@ -2518,7 +3008,7 @@ int main(int argc, char **argv)
                 break;
             }
             case SDL_MOUSEBUTTONUP:
-                ogs2_engine_release(sh.eng);
+                shell_release(&sh);
                 break;
             case SDL_FINGERDOWN: {
                 int mx = (int)(ev.tfinger.x * win_w);
@@ -2531,8 +3021,8 @@ int main(int argc, char **argv)
                         sh.finger_x = lx; sh.finger_y = ly;
                         sh.finger_max = 1;
                         sh.finger_start_ms = SDL_GetTicks();
-                        ogs2_engine_hover(sh.eng, lx, ly);
-                        ogs2_engine_press(sh.eng, lx, ly);
+                        shell_hover(&sh, lx, ly);
+                        shell_press(&sh, lx, ly);
                     } else {
                         sh.finger_max++;
                     }
@@ -2544,7 +3034,7 @@ int main(int argc, char **argv)
                     !sh.menu_open) {
                     int mx = (int)(ev.tfinger.x * win_w);
                     int my = (int)(ev.tfinger.y * win_h);
-                    ogs2_engine_hover(sh.eng,
+                    shell_hover(&sh,
                         (mx - dst_x) * OGS2_LOGICAL_W / dst_w,
                         (my - dst_y) * OGS2_LOGICAL_H / dst_h);
                     sh.force_draw = 1;
@@ -2558,26 +3048,29 @@ int main(int argc, char **argv)
                     int ly = (my - dst_y) * OGS2_LOGICAL_H / dst_h;
                     int dx = lx - sh.finger_x, dy = ly - sh.finger_y;
                     Uint32 dur = SDL_GetTicks() - sh.finger_start_ms;
-                    ogs2_engine_release(sh.eng);
+                    shell_release(&sh);
                     if (!sh.menu_open &&
                         lx >= 0 && lx < OGS2_LOGICAL_W &&
                         ly >= 0 && ly < OGS2_LOGICAL_H) {
                         if (sh.finger_max >= 2 ||
                             (dur >= 450 && dx > -40 && dx < 40 &&
                              dy > -40 && dy < 40))
-                            ogs2_engine_cancel(sh.eng, lx, ly);
+                            shell_cancel(&sh, lx, ly);
                         else if (dy > 40 && sh.finger_y <= 48 &&
+                                 sh.gswin5_active) {
+                            sh.menu_open = 1; /* GsWin5 顶部下拉=壳菜单 */
+                        } else if (dy > 40 && sh.finger_y <= 48 &&
                                  ogs2_engine_top_menu_show(sh.eng, 1))
                             ; /* 顶部下拉调出原版顶部菜单，不推进 */
-                        else if (dy < -40 &&
+                        else if (dy < -40 && !sh.gswin5_active &&
                                  ogs2_engine_top_menu_active(sh.eng))
                             ogs2_engine_top_menu_show(sh.eng, 0);
                         else if (dy < -40)
-                            ogs2_engine_wheel(sh.eng, -1, lx, ly);
+                            shell_wheel(&sh, -1, lx, ly);
                         else if (dy > 40)
-                            ogs2_engine_wheel(sh.eng, 1, lx, ly);
+                            shell_wheel(&sh, 1, lx, ly);
                         else if (dx > -40 && dx < 40 && dur < 450)
-                            ogs2_engine_tap(sh.eng, lx, ly);
+                            shell_tap(&sh, lx, ly);
                     }
                     sh.force_draw = 1;
                 }
@@ -2605,14 +3098,24 @@ int main(int argc, char **argv)
             continue;
         }
 
-        if (sh.started && !sh.menu_open)
-            ogs2_engine_update(sh.eng, dt);
-        if (ogs2_engine_exit_requested(sh.eng))
+        if (sh.started && !sh.menu_open) {
+            if (sh.gswin5_active && sh.be5)
+                sh.be5->ops->update(sh.be5->impl, dt);
+            else
+                ogs2_engine_update(sh.eng, dt);
+        }
+        if (sh.gswin5_active && sh.be5 && sh.be5->ops->done(sh.be5->impl))
+            running = 0; /* GsWin5 退出确认选是/脚本结束 */
+        else if (!sh.gswin5_active && ogs2_engine_exit_requested(sh.eng))
             running = 0; /* 退出确认选是 */
 
         {
-            const ogs2_fb *fb = ogs2_engine_frame(sh.eng);
-            uint32_t gen = ogs2_engine_frame_gen(sh.eng);
+            const ogs2_fb *fb = sh.gswin5_active && sh.be5
+                ? sh.be5->ops->frame(sh.be5->impl)
+                : ogs2_engine_frame(sh.eng);
+            uint32_t gen = sh.gswin5_active && sh.be5
+                ? sh.be5->ops->frame_gen(sh.be5->impl)
+                : ogs2_engine_frame_gen(sh.eng);
             if (sh.started && !sh.force_draw && gen == sh.last_gen &&
                 sh.choice_sel == sh.last_sel &&
                 sh.menu_open == sh.last_menu_open) {
@@ -2624,7 +3127,8 @@ int main(int argc, char **argv)
             sh.last_gen = gen;
             sh.last_sel = sh.choice_sel;
             sh.last_menu_open = sh.menu_open;
-            uint32_t nchoices = ogs2_engine_choice_count(sh.eng);
+            uint32_t nchoices = sh.gswin5_active
+                ? 0 : ogs2_engine_choice_count(sh.eng);
             memcpy(sh.fb_copy, fb->px, OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2);
             if (!sh.started) {
                 fill_rect(sh.fb_copy, 0, 0, OGS2_LOGICAL_W, OGS2_LOGICAL_H,
@@ -2656,8 +3160,12 @@ int main(int argc, char **argv)
             static unsigned frame_count;
             frame_count++;
             if (sh.started &&
-                (frame_count == 120 || frame_count % 600 == 0))
-                system_save(&sh); /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播 */
+                (frame_count == 120 || frame_count % 600 == 0)) {
+                if (sh.gswin5_active)
+                    gswin5_write_sys_files(&sh);
+                else
+                    system_save(&sh); /* G[100] 等尽早落盘防重走首运行；logo 本就每冷启动重播 */
+            }
         }
         SDL_Delay(16); /* 约 60fps 上限，变化才重绘 */
     }
@@ -2668,8 +3176,11 @@ int main(int argc, char **argv)
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
-    if (sh.started)
+    if (sh.started && sh.gswin5_active)
+        gswin5_write_sys_files(&sh);
+    else if (sh.started)
         system_save(&sh);
+    teardown_be5(&sh);
     free(sh.fb_copy);
     free(sh.tex_buf);
     free(sh.fb_prev);
