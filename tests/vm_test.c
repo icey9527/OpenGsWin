@@ -48,7 +48,7 @@ typedef struct synth {
     uint32_t ops[64];
     buf bodies[64];
     int count;
-    const char *strings[16];
+    const char *strings[32];
     int string_count;
     struct { const char *name; int instr; } labels[16];
     int label_count;
@@ -117,7 +117,7 @@ static ogs2_err synth_build(synth *s, ogs2_scw *scw)
     {
         size_t code_size = raw.len - code_off;
         size_t strings_off = raw.len;
-        uint32_t str_offs[16], str_lens[16];
+        uint32_t str_offs[32], str_lens[32];
         size_t label_names_off;
         uint32_t label_offs[16];
         for (i = 0; i < (size_t)s->string_count; i++) {
@@ -469,6 +469,486 @@ static void expr_flow_test(void)
     ogs2_scw_free(&scw);
 }
 
+/* ---------- 冷门 opcode 参数对账（2027-01-01 A组子任务2） ----------
+   对照伪 C dispatch FUN_00403390 与 handler/表达式函数：
+   省略默认、越界、冷门运算符/节点 kind、IF/SEL/GOTO/CALL
+   冷门路径、FILL/SET/ONKEY/WAIT 冷门参数。 */
+
+static void arg_int(buf *b, int32_t v)
+{
+    put32(b, 1);
+    put_node(b, 1, 1, v, 0x1D);
+}
+static void arg_omit(buf *b) { put32(b, 0xFFFFFFFFu); }
+static void arg_node(buf *b, int kind, int32_t v)
+{
+    put32(b, 1);
+    put_node(b, kind, 1, v, 0x1D);
+}
+static void arg_str(synth *s, buf *b, const char *str)
+{
+    put32(b, 1);
+    put_node(b, 2, 2, synth_str(s, str), 0x1D);
+}
+static void arg_label(synth *s, buf *b, const char *str)
+{
+    put32(b, 1);
+    put_node(b, 32, 32, synth_str(s, str), 0x1D);
+}
+/* SET V[idx] assign_op 右参（右参由调用方续写） */
+static buf *synth_set_op(synth *s, int idx, uint32_t assign_op)
+{
+    buf *body = synth_add(s, 96);
+    put32(body, 1);
+    put_node(body, 4, 1, idx, 0x1D);
+    put32(body, assign_op);
+    return body;
+}
+
+static void cold_expr_set_fill_test(void)
+{
+    static synth s;
+    ogs2_scw scw;
+    ogs2_vm *vm;
+    int32_t v = 0;
+    buf *body;
+    int i;
+    /* 20 op 6 全运算符（FUN_00408a50） */
+    static const struct { uint32_t op; int32_t want; } ops[] = {
+        {0x1D,26},{0x1E,14},{0x1F,120},{0x20,3},{0x21,22},{0x22,4},
+        {0x23,18},{0x33,2},{0x3C,0},{0x3D,1280},
+        {0x2F,6},{0x34,6},{0x35,6},{0x36,6},{0x37,6},{0x38,6},
+        {0x39,6},{0x3E,6},{0x3F,6},{0x40,6},{0x41,6},{0x42,6},
+        {0x43,6},{0x44,6},{0x45,6},{0x46,6},
+        {0x24,20},{0x47,20},{0x48,20},{0x00,20} /* 未知 op 不改累加器 */
+    };
+    memset(&s, 0, sizeof(s));
+    for (i = 0; i < (int)(sizeof(ops) / sizeof(ops[0])); i++)
+        synth_set(&s, 100 + i, 20, ops[i].op, 6);
+    synth_set(&s, 200, 20, 0x20, 0);       /* 除零降级 0 */
+    synth_set(&s, 201, 20, 0x33, 0);       /* 模零降级 0 */
+    synth_set(&s, 202, 1, 0x3D, 33);       /* 移位 &31 -> 2 */
+    synth_set(&s, 203, -8, 0x3C, 33);      /* 算术右移 -> -4 */
+    synth_set(&s, 204, 2147483647, 0x1D, 1); /* 回绕 INT_MIN */
+    /* SET 冷门：右参字符串节点/省略 -> 按 0 赋值（405470） */
+    synth_set(&s, 210, 99, 0, 0);
+    body = synth_set_op(&s, 210, 0x2F);
+    arg_str(&s, body, "X");
+    synth_set(&s, 211, 99, 0, 0);
+    body = synth_set_op(&s, 211, 0x2F);
+    arg_omit(body);
+    synth_set(&s, 212, 99, 0, 0);
+    body = synth_set_op(&s, 212, 0x3E);    /* += 失败右参 -> 不变 */
+    arg_node(body, 16, 0);
+    synth_set(&s, 213, 99, 0, 0);
+    body = synth_set_op(&s, 213, 0x41);    /* /= 0 -> 0 */
+    arg_int(body, 0);
+    synth_set(&s, 214, 99, 0, 0);
+    body = synth_set_op(&s, 214, 0x24);    /* 冷门 assign_op 不写 */
+    arg_int(body, 1);
+    /* 左值 kind1 / 下标越界：不写、推进（不停机） */
+    body = synth_add(&s, 96);
+    arg_int(body, 1);
+    put32(body, 0x2F);
+    arg_int(body, 7);
+    body = synth_add(&s, 96);
+    put32(body, 1); put_node(body, 4, 1, 5000, 0x1D);
+    put32(body, 0x2F); arg_int(body, 7);
+    body = synth_add(&s, 96);
+    put32(body, 1); put_node(body, 8, 1, -1, 0x1D);
+    put32(body, 0x2F); arg_int(body, 7);
+    body = synth_add(&s, 96);              /* G[4999]=7 边界可写 */
+    put32(body, 1); put_node(body, 8, 1, 4999, 0x1D);
+    put32(body, 0x2F); arg_int(body, 7);
+    /* FILL 冷门（4057a0 差一/省略按0/值失败按0） */
+    body = synth_add(&s, 91);              /* V[4999] 填1：end=5000 拒绝 */
+    put32(body, 1); put_node(body, 4, 1, 4999, 0x1D);
+    arg_int(body, 1); arg_int(body, 9);
+    body = synth_add(&s, 91);              /* V[4998] 填1：end=4999 可 */
+    put32(body, 1); put_node(body, 4, 1, 4998, 0x1D);
+    arg_int(body, 1); arg_int(body, 9);
+    synth_set(&s, 220, 55, 0, 0);
+    body = synth_add(&s, 91);              /* 个数省略 -> 0 不填 */
+    put32(body, 1); put_node(body, 4, 1, 220, 0x1D);
+    arg_omit(body); arg_int(body, 9);
+    synth_set(&s, 221, 55, 0, 0);
+    body = synth_add(&s, 91);              /* 值字符串节点 -> 填 0 */
+    put32(body, 1); put_node(body, 4, 1, 221, 0x1D);
+    arg_int(body, 1); arg_str(&s, body, "Y");
+    body = synth_add(&s, 91);              /* 负个数 end>=0 不填 */
+    put32(body, 1); put_node(body, 4, 1, 222, 0x1D);
+    arg_int(body, -5); arg_int(body, 9);
+    body = synth_add(&s, 91);              /* 左值 S 不填推进 */
+    put32(body, 1); put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    arg_int(body, 1); arg_int(body, 9);
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &scw) == OGS2_OK);
+    vm = ogs2_vm_new(NULL);
+    CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+    CHECK(ogs2_vm_run(vm, 1000, NULL, NULL, NULL) == OGS2_VM_DONE);
+    for (i = 0; i < (int)(sizeof(ops) / sizeof(ops[0])); i++) {
+        CHECK(ogs2_vm_get_var(vm, 4, 100 + i, &v) == OGS2_OK &&
+              v == ops[i].want);
+    }
+    CHECK(ogs2_vm_get_var(vm, 4, 200, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 201, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 202, &v) == OGS2_OK && v == 2);
+    CHECK(ogs2_vm_get_var(vm, 4, 203, &v) == OGS2_OK && v == -4);
+    CHECK(ogs2_vm_get_var(vm, 4, 204, &v) == OGS2_OK && v == INT32_MIN);
+    CHECK(ogs2_vm_get_var(vm, 4, 210, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 211, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 212, &v) == OGS2_OK && v == 99);
+    CHECK(ogs2_vm_get_var(vm, 4, 213, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 214, &v) == OGS2_OK && v == 99);
+    CHECK(ogs2_vm_get_var(vm, 4, 4999, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 8, 4999, &v) == OGS2_OK && v == 7);
+    CHECK(ogs2_vm_get_var(vm, 4, 4998, &v) == OGS2_OK && v == 9);
+    CHECK(ogs2_vm_get_var(vm, 4, 220, &v) == OGS2_OK && v == 55);
+    CHECK(ogs2_vm_get_var(vm, 4, 221, &v) == OGS2_OK && v == 0);
+    CHECK(ogs2_vm_get_var(vm, 4, 222, &v) == OGS2_OK && v == 0);
+    printf("cold expr/set/fill: ok\n");
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&scw);
+}
+
+static void cold_wait_onkey_test(void)
+{
+    static synth s;
+    ogs2_scw scw;
+    ogs2_vm *vm;
+    buf *body;
+    ogs2_vm_event ev;
+    ogs2_vm_status st;
+    int seen_skip = 0, seen_wait = 0, seen_wait_alt = 0, seen_onkey = 0;
+    memset(&s, 0, sizeof(s));
+    body = synth_add(&s, 82); arg_omit(body);          /* SKIP 省略=0 */
+    body = synth_add(&s, 85); arg_str(&s, body, "X");  /* AUTO 失败=0 */
+    body = synth_add(&s, 78); arg_omit(body);          /* WAIT 省略=0 */
+    body = synth_add(&s, 88); arg_omit(body);          /* WAIT_ALT 首参省略不等待 */
+    body = synth_add(&s, 88); arg_int(body, 100); arg_omit(body);
+    body = synth_add(&s, 75);                          /* ONKEY kind 失败不登记 */
+    arg_str(&s, body, "X"); arg_int(body, 0); arg_label(&s, body, "L1");
+    body = synth_add(&s, 75);                          /* ONKEY ms 省略=0 */
+    arg_int(body, 1); arg_omit(body); arg_label(&s, body, "L1");
+    body = synth_add(&s, 75);                          /* ONKEY ms 失败不登记 */
+    arg_int(body, 2); arg_str(&s, body, "X"); arg_label(&s, body, "L1");
+    s.labels[s.label_count].name = "L1";
+    s.labels[s.label_count++].instr = s.count;
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &scw) == OGS2_OK);
+    vm = ogs2_vm_new(NULL);
+    CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+    do {
+        st = ogs2_vm_step(vm, &ev);
+        if (st == OGS2_VM_EVENT && ev.opcode == 82) {
+            seen_skip++;
+            CHECK(ev.arg == 0 && !(ev.arg_present & 1));
+        }
+        if (st == OGS2_VM_EVENT && ev.opcode == 85)
+            CHECK(ev.arg == 0);
+        if (st == OGS2_VM_EVENT && ev.opcode == 78) {
+            seen_wait++;
+            CHECK(ev.arg == 0);
+        }
+        if (st == OGS2_VM_EVENT && ev.opcode == 88) {
+            seen_wait_alt++;
+            CHECK(ev.arg == 100 && ev.arg_count == 1);
+        }
+        if (st == OGS2_VM_EVENT && ev.opcode == 75) {
+            seen_onkey++;
+            CHECK(ev.arg == 1 && ev.args[1] == 0 &&
+                  ev.text_len == 2 && memcmp(ev.text, "L1", 2) == 0);
+        }
+        CHECK(st != OGS2_VM_ERROR);
+    } while (st != OGS2_VM_DONE);
+    CHECK(seen_skip == 1 && seen_wait == 1 && seen_wait_alt == 1 &&
+          seen_onkey == 1);
+    printf("cold wait/onkey: ok\n");
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&scw);
+}
+
+static void cold_if_goto_sel_test(void)
+{
+    static synth s;
+    ogs2_scw scw;
+    ogs2_vm *vm;
+    buf *body;
+    int32_t v = 0;
+    int if_idx, else_idx, endif_idx, i;
+    const uint8_t *text;
+    size_t text_len;
+    memset(&s, 0, sizeof(s));
+    /* ELSE 空栈落入体 */
+    else_idx = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else_idx, 0);
+    synth_set(&s, 1, 1, 0, 0);
+    memcpy(s.bodies[else_idx].data + 8,
+           &(uint32_t){ (uint32_t)s.count }, 4);
+    /* ELIF 空栈 cond 假跳过体 */
+    {
+        int elif_idx = s.count;
+        body = synth_add(&s, 154);
+        synth_if_head(body, elif_idx, 0);
+        synth_cond(body, 1, 0x39, 999);
+        synth_set(&s, 2, 99, 0, 0);
+        memcpy(s.bodies[elif_idx].data + 8,
+               &(uint32_t){ (uint32_t)s.count }, 4);
+    }
+    synth_set(&s, 2, 2, 0, 0);
+    /* IF 求值失败（左值 kind1）压 taken=0 落入体，ELSE 再落入 */
+    if_idx = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if_idx, 0);
+    put32(body, 1);
+    arg_int(body, 1);
+    put32(body, 1); put_node(body, 1, 1, 1, 0x39);
+    put32(body, 1); put32(body, 0);
+    synth_set(&s, 3, 1, 0, 0);
+    else_idx = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else_idx, 0);
+    synth_set(&s, 3, 2, 0, 0);
+    endif_idx = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if_idx].data + 8, &(uint32_t){ (uint32_t)else_idx }, 4);
+    memcpy(s.bodies[else_idx].data + 8,
+           &(uint32_t){ (uint32_t)endif_idx }, 4);
+    /* GOTO 标签求值失败：IF 已清，ELSE 空栈落入 */
+    if_idx = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if_idx, 0);
+    synth_cond(body, 1, 0x39, 1);
+    body = synth_add(&s, 140); arg_int(body, 1); /* 标签 kind1 失败 */
+    synth_set(&s, 4, 1, 0, 0);
+    else_idx = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else_idx, 0);
+    synth_set(&s, 4, 2, 0, 0);
+    endif_idx = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if_idx].data + 8, &(uint32_t){ (uint32_t)else_idx }, 4);
+    memcpy(s.bodies[else_idx].data + 8,
+           &(uint32_t){ (uint32_t)endif_idx }, 4);
+    /* GOTO_IF 左下标越界 / 真但标签失败：推进不跳 */
+    body = synth_add(&s, 141);
+    put32(body, 1); put_node(body, 4, 1, 5000, 0x1D);
+    put32(body, 1); put_node(body, 1, 1, 0, 0x39);
+    arg_label(&s, body, "SKIP");
+    synth_set(&s, 5, 5, 0, 0);
+    body = synth_add(&s, 141);
+    put32(body, 1); put_node(body, 4, 1, 5, 0x1D);
+    put32(body, 1); put_node(body, 1, 1, 5, 0x39);
+    arg_int(body, 1);
+    synth_set(&s, 6, 6, 0, 0);
+    s.labels[s.label_count].name = "SKIP";
+    s.labels[s.label_count++].instr = s.count;
+    /* 300 条件 IF（原版无上限）全真 */
+    if_idx = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if_idx, 0);
+    put32(body, 300);
+    for (i = 0; i < 300; i++) {
+        put32(body, 1); put_node(body, 4, 1, 1, 0x1D);
+        put32(body, 1); put_node(body, 1, 1, 1, 0x39);
+        put32(body, 1); put32(body, 0);
+    }
+    synth_set(&s, 7, 7, 0, 0);
+    else_idx = s.count; body = synth_add(&s, 153);
+    synth_if_head(body, else_idx, 0);
+    synth_set(&s, 7, 99, 0, 0);
+    endif_idx = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if_idx].data + 8, &(uint32_t){ (uint32_t)else_idx }, 4);
+    memcpy(s.bodies[else_idx].data + 8,
+           &(uint32_t){ (uint32_t)endif_idx }, 4);
+    /* S 内嵌 NUL：strncmp 比较相等、拼接截断（408e60/43c7c0） */
+    body = synth_add(&s, 141);
+    put32(body, 1); put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put32(body, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "A"), 0x39, 0, 0, 0);
+    arg_label(&s, body, "NULOK");
+    synth_set(&s, 8, 99, 0, 0);
+    s.labels[s.label_count].name = "NULOK";
+    s.labels[s.label_count++].instr = s.count;
+    synth_set(&s, 8, 8, 0, 0);
+    /* SEL 冷门：文本失败不添加/标签失败空标签/颜色失败默认/超6不添加 */
+    synth_add(&s, 146);
+    body = synth_add(&s, 148);           /* 文本 kind1 失败 */
+    arg_int(body, 1); arg_label(&s, body, "LA"); arg_omit(body);
+    body = synth_add(&s, 148);           /* 标签 kind1 失败 -> 空标签 */
+    arg_str(&s, body, "T1"); arg_int(body, 1); arg_omit(body);
+    body = synth_add(&s, 148);           /* 颜色字符串节点 -> 默认色 */
+    arg_str(&s, body, "T2"); arg_label(&s, body, "LA");
+    arg_str(&s, body, "X");
+    body = synth_add(&s, 148);           /* S[0]+"Z" -> "AZ" */
+    put32(body, 2);
+    put_node_full(body, 16, 1, 0, 0x1D, 0, 1, 1);
+    put_node_full(body, 2, 2, synth_str(&s, "Z"), 0x1D, 1, 0, 0);
+    arg_label(&s, body, "LA"); arg_omit(body);
+    for (i = 0; i < 4; i++) {            /* 补到 7 项尝试 */
+        body = synth_add(&s, 148);
+        arg_str(&s, body, "TX"); arg_label(&s, body, "LA"); arg_omit(body);
+    }
+    synth_add(&s, 147);
+    s.labels[s.label_count].name = "LA";
+    s.labels[s.label_count++].instr = s.count;
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &scw) == OGS2_OK);
+    vm = ogs2_vm_new(NULL);
+    CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+    CHECK(ogs2_vm_set_str_var(vm, 0, (const uint8_t *)"A\0B", 3) == OGS2_OK);
+    CHECK(ogs2_vm_run(vm, 1000, NULL, NULL, NULL) == OGS2_VM_CHOICE);
+    CHECK(ogs2_vm_get_var(vm, 4, 1, &v) == OGS2_OK && v == 1);
+    CHECK(ogs2_vm_get_var(vm, 4, 2, &v) == OGS2_OK && v == 2);
+    CHECK(ogs2_vm_get_var(vm, 4, 3, &v) == OGS2_OK && v == 2);
+    CHECK(ogs2_vm_get_var(vm, 4, 4, &v) == OGS2_OK && v == 2);
+    CHECK(ogs2_vm_get_var(vm, 4, 5, &v) == OGS2_OK && v == 5);
+    CHECK(ogs2_vm_get_var(vm, 4, 6, &v) == OGS2_OK && v == 6);
+    CHECK(ogs2_vm_get_var(vm, 4, 7, &v) == OGS2_OK && v == 7);
+    CHECK(ogs2_vm_get_var(vm, 4, 8, &v) == OGS2_OK && v == 8);
+    CHECK(ogs2_vm_choice_count(vm) == 6);
+    CHECK(ogs2_vm_choice_color(vm, 0) == 0xA2A2A2);
+    CHECK(ogs2_vm_choice_color(vm, 1) == 0xA2A2A2);
+    CHECK(ogs2_vm_choice_text(vm, 2, &text, &text_len) == OGS2_OK &&
+          text_len == 2 && memcmp(text, "AZ", 2) == 0);
+    CHECK(ogs2_vm_choose(vm, 1) == OGS2_OK);
+    CHECK(ogs2_vm_run(vm, 1000, NULL, NULL, NULL) == OGS2_VM_DONE);
+    printf("cold if/goto/sel: ok\n");
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&scw);
+}
+
+typedef struct cold_host {
+    const ogs2_scw *main_scw;
+    const ogs2_scw *sub_scw;
+} cold_host;
+
+static ogs2_err cold_load(void *user, const uint8_t *name, size_t name_len,
+                          const ogs2_scw **out)
+{
+    cold_host *h = (cold_host *)user;
+    if (name_len == 4 && memcmp(name, "MAIN", 4) == 0) {
+        *out = h->main_scw;
+        return OGS2_OK;
+    }
+    if (name_len == 3 && memcmp(name, "SUB", 3) == 0) {
+        *out = h->sub_scw;
+        return OGS2_OK;
+    }
+    return OGS2_ERR_RANGE;
+}
+
+static void cold_call_test(void)
+{
+    static synth s;
+    ogs2_scw main_scw, sub_scw;
+    cold_host host;
+    ogs2_vm_host vm_host;
+    ogs2_vm *vm;
+    buf *body;
+    int32_t v = 0;
+    int if_idx, endif_idx;
+    /* SUB: V[1]+=1; IF V[1]<20 CALL_SCR SUB; RET_SCR */
+    memset(&s, 0, sizeof(s));
+    body = synth_set_op(&s, 1, 0x3E);
+    arg_int(body, 1);
+    if_idx = s.count; body = synth_add(&s, 152);
+    synth_if_head(body, if_idx, 0);
+    synth_cond(body, 1, 0x36, 20); /* < */
+    body = synth_add(&s, 138);
+    arg_str(&s, body, "SUB");
+    endif_idx = s.count; synth_add(&s, 155);
+    memcpy(s.bodies[if_idx].data + 8,
+           &(uint32_t){ (uint32_t)endif_idx }, 4);
+    synth_add(&s, 139);
+    CHECK(synth_build(&s, &sub_scw) == OGS2_OK);
+    /* MAIN: RET 空栈推进; JUMP 缺失推进; CALL SUB(栈满钳制); END */
+    memset(&s, 0, sizeof(s));
+    synth_add(&s, 139);
+    body = synth_add(&s, 137);
+    arg_str(&s, body, "NOPE");
+    synth_set(&s, 2, 1, 0, 0);
+    body = synth_add(&s, 138);
+    arg_str(&s, body, "SUB");
+    synth_set(&s, 2, 99, 0, 0);
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &main_scw) == OGS2_OK);
+    host.main_scw = &main_scw;
+    host.sub_scw = &sub_scw;
+    vm_host.user = &host;
+    vm_host.load_script = cold_load;
+    vm = ogs2_vm_new(&vm_host);
+    CHECK(ogs2_vm_start(vm, "MAIN") == OGS2_OK);
+    CHECK(ogs2_vm_run(vm, 10000, NULL, NULL, NULL) == OGS2_VM_DONE);
+    CHECK(ogs2_vm_get_var(vm, 4, 1, &v) == OGS2_OK && v == 20);
+    CHECK(ogs2_vm_get_var(vm, 4, 2, &v) == OGS2_OK && v == 99);
+    ogs2_vm_free(vm);
+    /* CALL 缺失脚本保留 ERROR（原版重执行无限循环） */
+    ogs2_scw_free(&main_scw);
+    memset(&s, 0, sizeof(s));
+    body = synth_add(&s, 138);
+    arg_str(&s, body, "NOPE");
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &main_scw) == OGS2_OK);
+    host.main_scw = &main_scw;
+    vm = ogs2_vm_new(&vm_host);
+    CHECK(ogs2_vm_start(vm, "MAIN") == OGS2_OK);
+    CHECK(ogs2_vm_run(vm, 100, NULL, NULL, NULL) == OGS2_VM_ERROR);
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&main_scw);
+    ogs2_scw_free(&sub_scw);
+    printf("cold call/jump/ret: ok\n");
+}
+
+static void cold_stub_test(void)
+{
+    static synth s;
+    ogs2_scw scw;
+    ogs2_vm *vm;
+    buf *body;
+    ogs2_vm_event ev;
+    memset(&s, 0, sizeof(s));
+    /* MENU_BTN 坐标 kind32 按名 int 求值，标签/说明不被挤位 */
+    body = synth_add(&s, 177);
+    arg_int(body, 1);
+    put32(body, 1); put_node(body, 32, 32, synth_str(&s, "NAMED"), 0x1D);
+    arg_int(body, 0); arg_int(body, 10); arg_int(body, 10);
+    arg_int(body, 0); arg_int(body, 0);
+    arg_label(&s, body, "LAB");
+    arg_str(&s, body, "DESC");
+    /* BG dstX kind32 不进 aux */
+    body = synth_add(&s, 118);
+    arg_str(&s, body, "BG1");
+    put32(body, 1); put_node(body, 32, 32, synth_str(&s, "NAMED"), 0x1D);
+    arg_omit(body); arg_omit(body); arg_omit(body);
+    /* EFFECT type 字符串节点求值失败 present 清 */
+    body = synth_add(&s, 126);
+    arg_str(&s, body, "X"); arg_int(body, 1);
+    /* CHARA name 省略 visible 显式 0 */
+    body = synth_add(&s, 131);
+    arg_omit(body); arg_int(body, 0);
+    /* SPRITE name 省略 dst 显式 */
+    body = synth_add(&s, 119);
+    arg_int(body, 3); arg_omit(body); arg_int(body, 5);
+    synth_add(&s, 2);
+    CHECK(synth_build(&s, &scw) == OGS2_OK);
+    vm = ogs2_vm_new(NULL);
+    CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_STUB && ev.opcode == 177);
+    CHECK(ev.text_len == 3 && memcmp(ev.text, "LAB", 3) == 0);
+    CHECK(ev.aux_len == 4 && memcmp(ev.aux, "DESC", 4) == 0);
+    CHECK(ev.args[1] == 0 && (ev.arg_present & 2));
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_STUB && ev.opcode == 118);
+    CHECK(ev.text_len == 3 && memcmp(ev.text, "BG1", 3) == 0);
+    CHECK(ev.aux == NULL && ev.args[1] == 0 && (ev.arg_present & 2));
+    CHECK(!(ev.arg_present & 4)); /* dstY 省略 */
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_STUB && ev.opcode == 126);
+    CHECK(!(ev.arg_present & 1) && ev.args[0] == 0);
+    CHECK(ev.arg_present & 2);
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_STUB && ev.opcode == 131);
+    CHECK(ev.text == NULL && !(ev.arg_present & 1));
+    CHECK((ev.arg_present & 2) && ev.args[1] == 0);
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_STUB && ev.opcode == 119);
+    CHECK(ev.text == NULL && ev.args[0] == 3 && ev.args[2] == 5);
+    CHECK(ogs2_vm_step(vm, &ev) == OGS2_VM_DONE);
+    printf("cold stub args: ok\n");
+    ogs2_vm_free(vm);
+    ogs2_scw_free(&scw);
+}
+
 /* ---------- 真 SCR.pak ---------- */
 
 typedef struct cache {
@@ -682,6 +1162,11 @@ int main(int argc, char **argv)
     synthetic_test();
     expr_flow_test();
     cold_opcode_test();
+    cold_expr_set_fill_test();
+    cold_wait_onkey_test();
+    cold_if_goto_sel_test();
+    cold_call_test();
+    cold_stub_test();
     if (argc != 2) {
         fprintf(stderr, "usage: %s <SCR.pak>\n", argv[0]);
         return fails ? 1 : 2;
