@@ -123,6 +123,7 @@ typedef struct {
     char status[256];
     int menu_open;
     int menu_sel;
+    Uint32 menu_gallery_down_ms; /* CG鉴赏行鼠标/触摸按下时刻 */
     int choice_sel;
     uint16_t *fb_copy; /* 叠加菜单/高亮后的帧 */
     uint16_t *fb_prev; /* 上一帧，用于只在变化时重绘 */
@@ -1733,6 +1734,34 @@ static int menu_adjust(shell *sh, int dir)
     return 0;
 }
 
+/* 壳菜单面板行命中（与 draw_menu 几何同源：x180 y20 w440，
+   首行 y+46、行高30）。Linux 此前菜单只认键盘，鼠标/触摸
+   点 CG鉴赏行被 !menu_open 门控整段吞掉（真机复现）。 */
+static int menu_row_at(int lx, int ly)
+{
+    if (lx < 180 || lx >= 620 || ly < 66 || ly >= 66 + MENU_ITEMS * 30)
+        return -1;
+    return (ly - 66) / 30;
+}
+static int menu_click(shell *sh, int lx, int ly, int down, Uint32 now)
+{
+    int row = menu_row_at(lx, ly);
+    if (down) {
+        if (row < 0) { sh->menu_open = 0; sh->force_draw = 1; return 0; }
+        sh->menu_sel = row;
+        sh->force_draw = 1;
+        if (row == 12) { sh->menu_gallery_down_ms = now; return 0; }
+        return menu_adjust(sh, lx < 400 ? -1 : 1);
+    }
+    if (sh->menu_gallery_down_ms) {
+        Uint32 dur = now - sh->menu_gallery_down_ms;
+        sh->menu_gallery_down_ms = 0;
+        if (row == 12)
+            return menu_adjust(sh, dur >= 600 ? 2 : 1);
+    }
+    return 0;
+}
+
 /* 确认键：折叠菜单开则调整/退出；光标态只确认 hover（原版
    confirm 只选 hover，无 hover 不误选）；backlog 确认悬停条目/
    箭头；否则点按推进。 */
@@ -3079,7 +3108,14 @@ int main(int argc, char **argv)
                     pad = SDL_GameControllerOpen(ev.cdevice.which);
                 break;
             case SDL_MOUSEMOTION:
-                if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
+                if (dst_w > 0 && dst_h > 0 && sh.menu_open) {
+                    int row = menu_row_at(
+                        (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w,
+                        (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h);
+                    if (row >= 0 && row != sh.menu_sel) {
+                        sh.menu_sel = row; sh.force_draw = 1;
+                    }
+                } else if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
                     int lx = (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w;
                     int ly = (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h;
                     shell_hover(&sh, lx, ly); /* 菜单悬停态/说明文 */
@@ -3087,7 +3123,15 @@ int main(int argc, char **argv)
                 break;
             case SDL_MOUSEBUTTONDOWN: {
                 int lx, ly;
-                if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
+                if (dst_w > 0 && dst_h > 0 && sh.menu_open &&
+                    !sh.launcher_active) {
+                    lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    if (ev.button.button == SDL_BUTTON_RIGHT) {
+                        sh.menu_open = 0; sh.force_draw = 1;
+                    } else if (menu_click(&sh, lx, ly, 1, SDL_GetTicks()))
+                        running = 0;
+                } else if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
                     lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
                     ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (lx >= 0 && lx < OGS2_LOGICAL_W && ly >= 0 &&
@@ -3105,7 +3149,14 @@ int main(int argc, char **argv)
                 break;
             }
             case SDL_MOUSEBUTTONUP:
-                shell_release(&sh);
+                if (sh.menu_open && sh.menu_gallery_down_ms &&
+                    dst_w > 0 && dst_h > 0) {
+                    int lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    if (menu_click(&sh, lx, ly, 0, SDL_GetTicks()))
+                        running = 0;
+                } else
+                    shell_release(&sh);
                 break;
             case SDL_FINGERDOWN: {
                 int mx = (int)(ev.tfinger.x * win_w);

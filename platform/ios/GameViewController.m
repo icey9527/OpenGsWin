@@ -2741,6 +2741,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         /* 按钮按下立即送达：默认 delaysContentTouches 会拖住
            TouchDown，长按计时/按住快进都晚一拍 */
         [(UIScrollView *)_menuPanel setDelaysContentTouches:NO];
+        /* 滚动手势不得取消按钮触摸：长按 CG鉴赏时手指微动会让
+           scrollView 接管并给按钮发 TouchCancel，计时器被清、
+           松手只剩短按被未通关挡（真机点不了）。 */
+        [(UIScrollView *)_menuPanel setCanCancelContentTouches:NO];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.94]];
         [[_menuPanel layer] setCornerRadius:10];
@@ -2978,9 +2982,14 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 {
     _galleryHoldFired = NO;
     [_galleryHoldTimer invalidate];
-    _galleryHoldTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
+    /* 必须进 CommonModes：按钮在 UIScrollView 里，按住时
+       runloop 在 UITrackingRunLoopMode，默认模式定时器不触发，
+       要等松手才补发——长按永远判不出来。 */
+    _galleryHoldTimer = [NSTimer timerWithTimeInterval:0.6
         target:self selector:@selector(galleryHoldTimerFired)
         userInfo:nil repeats:NO];
+    [[NSRunLoop mainRunLoop] addTimer:_galleryHoldTimer
+                              forMode:NSRunLoopCommonModes];
 }
 - (void)galleryHoldTimerFired
 {
