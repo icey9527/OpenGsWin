@@ -445,8 +445,8 @@ static void test_blend_atlas(void)
     CHECK(fb.px[0] == 0x0000 && fb.px[1] == 0xF800 && fb.px[4] == 0x0000);
 
     ogs2_fb_clear(&fb, 0x001F);
-    ogs2_fb_blit_rect_key(&fb, &img, 0, 0, 0, 0, 6, 1); /* 色键+a0 */
-    CHECK(fb.px[0] == 0x001F && fb.px[1] == 0x001F && fb.px[4] == 0x001F);
+    ogs2_fb_blit_rect_key(&fb, &img, 0, 0, 0, 0, 6, 1); /* 纯色键不看 alpha */
+    CHECK(fb.px[0] == 0x001F && fb.px[1] == 0xF800 && fb.px[4] == 0x001F);
     CHECK(fb.px[2] == 0xF800 && fb.px[3] == 0xF800 && fb.px[5] == 0x07E0);
 
     ogs2_fb_clear(&fb, 0x001F);

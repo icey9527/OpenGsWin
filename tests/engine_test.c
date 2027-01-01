@@ -1117,10 +1117,10 @@ static void test_ghidra(void)
             ogs2_engine_settings(e)->text_speed_level = 0;
             ogs2_engine_update(e, 16);
             CHECK(ogs2_engine_msg_active(e));
-            CHECK(ogs2_engine_msg_shown1(e) == 168); /* 42半角x4行 */
+            CHECK(ogs2_engine_msg_shown1(e) == 172); /* 43半角x4行（原版字節容量） */
             CHECK(ogs2_engine_msg_page_start(e) == 0);
             ogs2_engine_tap(e, 400, 300);            /* 清屏下一页 */
-            CHECK(ogs2_engine_msg_page_start(e) == 168);
+            CHECK(ogs2_engine_msg_page_start(e) == 172);
             CHECK(ogs2_engine_msg_shown1(e) == 200);
             ogs2_engine_wheel(e, 1, 400, 300);       /* 滚轮下推进 */
             CHECK(!ogs2_engine_msg_active(e));
@@ -5404,8 +5404,134 @@ static void test_effect3d(void)
 #undef E3_SAVE
 }
 
+/* ---------- 對話框每日審計 2027-01-01 ----------
+   原版 FUN_00413620 每 tick 雙流各進一字（並行非串行）、
+   FUN_00413170 第二次 #B 覆蓋第二流、FUN_004041a0 case
+   0x67/68 auto（cfg byte13）或 opcode104 時逐字速度強制
+   level2 且不呼叫等待光標 animate FUN_00411fa0(1)；
+   opcode104 打完後 2600ms 定時推進。 */
+static void test_dialog_audit(void)
+{
+    const char *strs[5] = {"ABCD#Bxy", "AB#Bxx#By",
+                           "ABCDEFGHIJ", "Hi", "Yo"};
+    uint32_t ops[8];
+    tbuf bodies[8];
+    uint8_t *scw[5], *pak, *bg, *cur;
+    size_t ls[5], lpak, lbg, lcur;
+    pak_entry_in entries[8];
+    int i, n;
+    memset(bodies, 0, sizeof(bodies));
+    for (i = 0; i < 4; i++) {
+        n = 0;
+        ops[n] = 103; tb32(&bodies[n], (uint32_t)i);
+        tb32(&bodies[n], 0xFFFFFFFFu); n++;
+        ops[n] = 2; n++;
+        scw[i] = make_scw(ops, bodies, n, strs, 5, &ls[i]);
+        for (n = 0; n < 8; n++) {
+            free(bodies[n].d);
+            bodies[n].d = NULL; bodies[n].len = bodies[n].cap = 0;
+        }
+    }
+    n = 0;
+    ops[n] = 104; tb32(&bodies[n], 3); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 103; tb32(&bodies[n], 4); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw[4] = make_scw(ops, bodies, n, strs, 5, &ls[4]);
+    for (n = 0; n < 8; n++) {
+        free(bodies[n].d);
+        bodies[n].d = NULL; bodies[n].len = bodies[n].cap = 0;
+    }
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    cur = make_grp_solid(100, 60, 24, 255, 0, 0, 255, &lcur);
+    memset(cur + 40, 0, 3); /* (0,0) 黑=色鍵，其餘紅 */
+    entries[0] = (pak_entry_in){"D1", scw[0], ls[0]};
+    entries[1] = (pak_entry_in){"D2", scw[1], ls[1]};
+    entries[2] = (pak_entry_in){"D3", scw[2], ls[2]};
+    entries[3] = (pak_entry_in){"D4", scw[3], ls[3]};
+    entries[4] = (pak_entry_in){"SYSG013", cur, lcur};
+    entries[5] = (pak_entry_in){"SYSG300", bg, lbg};
+    entries[6] = (pak_entry_in){"SYSG301", cur, lcur};
+    entries[7] = (pak_entry_in){"D5", scw[4], ls[4]};
+    pak = make_pak(entries, 8, &lpak);
+    {   /* #B 並行逐字：40ms 後雙流各 1 字 */
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "D1") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        ogs2_engine_update(e, 40);
+        CHECK(ogs2_engine_msg_shown1(e) == 1);
+        CHECK(ogs2_engine_msg_shown2(e) == 1);
+        ogs2_engine_free(e);
+    }
+    {   /* 第二次 #B 覆蓋第二流 */
+        ogs2_engine *e = ogs2_engine_new();
+        const uint8_t *t2;
+        size_t len2 = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "D2") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        t2 = ogs2_engine_msg_text2(e, &len2);
+        CHECK(t2 != NULL && len2 == 1 && t2[0] == 'y');
+        CHECK(ogs2_engine_msg_shown1(e) == 2);
+        CHECK(ogs2_engine_msg_shown2(e) == 1);
+        ogs2_engine_free(e);
+    }
+    {   /* auto 逐字速度強制 level2=40ms（設定 level3=60ms 不生效） */
+        ogs2_engine *e = ogs2_engine_new();
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 3;
+        CHECK(ogs2_engine_start_script(e, "D3") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        ogs2_engine_update(e, 40);
+        CHECK(ogs2_engine_msg_shown1(e) == 1);
+        ogs2_engine_free(e);
+    }
+    {   /* 等待光標：常態顯示、auto 不顯示、TITLE_B 上不顯示 */
+        ogs2_engine *e = ogs2_engine_new();
+        const ogs2_fb *fb;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        ogs2_engine_settings(e)->text_speed_level = 0;
+        CHECK(ogs2_engine_start_script(e, "D4") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 700, 550) == ogs2_rgb565(255, 0, 0));
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        ogs2_engine_update(e, 16);
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 700, 550) != ogs2_rgb565(255, 0, 0));
+        CHECK(ogs2_engine_toggle_auto(e) == 1);
+        CHECK(ogs2_engine_command(e, 3) == 1); /* TITLE_B */
+        fb = ogs2_engine_frame(e);
+        CHECK(px_at(fb, 700, 550) != ogs2_rgb565(255, 0, 0));
+        ogs2_engine_free(e);
+    }
+    {   /* opcode104: 打完後 2600ms 自動推進到下一條 */
+        ogs2_engine *e = ogs2_engine_new();
+        const uint8_t *t;
+        size_t tl = 0;
+        CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+        CHECK(ogs2_engine_start_script(e, "D5") == OGS2_OK);
+        ogs2_engine_update(e, 16);
+        ogs2_engine_update(e, 80); /* level2 強制: 2字打完 */
+        CHECK(ogs2_engine_msg_shown1(e) == 2);
+        ogs2_engine_update(e, 2599);
+        t = ogs2_engine_msg_text(e, &tl);
+        CHECK(tl == 2 && t[0] == 'H');
+        ogs2_engine_update(e, 2);
+        ogs2_engine_update(e, 16);
+        t = ogs2_engine_msg_text(e, &tl);
+        CHECK(tl == 2 && t[0] == 'Y');
+        ogs2_engine_free(e);
+    }
+    for (i = 0; i < 5; i++) free(scw[i]);
+    free(bg); free(cur); free(pak);
+}
+
 int main(int argc, char **argv)
 {
+    test_dialog_audit();
     test_secondary_paths();
     test_lifecycle2();
     test_logo_system_load();
