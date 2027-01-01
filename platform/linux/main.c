@@ -2363,6 +2363,8 @@ int main(int argc, char **argv)
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
     SDL_GameController *pad = NULL;
+    int pad_skip_btn = 0;      /* R 肩键按住快进 */
+    int pad_skip_trig[2] = {0, 0}; /* LT/RT 扳机按住快进 */
     char dir[PATH_MAX - 64];
     char roots_buf[3][PATH_MAX];
     const char *roots[3];
@@ -2476,15 +2478,38 @@ int main(int argc, char **argv)
 #ifndef _WIN32
         sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
 #endif
+#ifdef __vita__
+        /* PSV 必须用硬件渲染：VitaSDK 自带 SDL2 的 SDL_Renderer
+           后端就是 SceGxm（GPU），不需要 vitaGL/libvita2d；
+           强制 SOFTWARE 会走 CPU 最近邻缩放，800x600 非整数倍
+           缩到 725x544 丢行丢列，就是糊+小锯齿。双线性滤波
+           hint 须在建纹理前设。 */
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED |
+                                              SDL_RENDERER_PRESENTVSYNC);
+        if (!ren)
+            ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+        if (!ren)
+            ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+#else
         ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
         if (!ren)
             ren = SDL_CreateRenderer(win, -1, 0);
+#endif
         if (!ren) {
             fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
             SDL_DestroyWindow(win);
             SDL_Quit();
             return 1;
         }
+#ifdef __vita__
+        {
+            SDL_RendererInfo info;
+            if (SDL_GetRendererInfo(ren, &info) == 0)
+                fprintf(stderr, "renderer: %s flags=0x%x\n",
+                        info.name, (unsigned)info.flags);
+        }
+#endif
         tex = SDL_CreateTexture(ren,
 #ifdef __PS2__
                                 SDL_PIXELFORMAT_ABGR1555,
@@ -2892,8 +2917,11 @@ int main(int argc, char **argv)
                 }
                 break;
             case SDL_WINDOWEVENT:
-                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    pad_skip_btn = 0;
+                    pad_skip_trig[0] = pad_skip_trig[1] = 0;
                     shell_ctrl_skip(&sh, 0);
+                }
                 break;
             case SDL_KEYUP:
                 if (ev.key.keysym.sym == SDLK_LCTRL ||
@@ -2955,12 +2983,38 @@ int main(int argc, char **argv)
                         shell_wheel(&sh, -1, 400, 300);
                     sh.force_draw = 1;
                     break;
-                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* 滚轮下 */
-                    if (!sh.menu_open)
-                        shell_wheel(&sh, 1, 400, 300);
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+                    /* R 按住快进（同 PC Ctrl/PS2 R2）：PSV 无 L2/R2，
+                       此前只绑滚轮下，快进键无从触发。滚轮下=推进
+                       由 ×/方向下代替，L 滚轮上（回想）保留。
+                       GsWin5 经 shell_ctrl_skip 同样生效。 */
+                    if (!sh.menu_open) {
+                        pad_skip_btn = 1;
+                        shell_ctrl_skip(&sh, 1);
+                    }
                     sh.force_draw = 1;
                     break;
                 default: break;
+                }
+                break;
+            case SDL_CONTROLLERBUTTONUP:
+                if (ev.cbutton.button ==
+                    SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+                    pad_skip_btn = 0;
+                    if (!pad_skip_trig[0] && !pad_skip_trig[1])
+                        shell_ctrl_skip(&sh, 0);
+                }
+                break;
+            case SDL_CONTROLLERAXISMOTION:
+                /* 有 LT/RT 的手柄（PortMaster/桌面）扳机按住快进 */
+                if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
+                    ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+                    int idx = ev.caxis.axis ==
+                              SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
+                    pad_skip_trig[idx] = ev.caxis.value > 16000;
+                    shell_ctrl_skip(&sh,
+                        !sh.menu_open && (pad_skip_btn ||
+                        pad_skip_trig[0] || pad_skip_trig[1]));
                 }
                 break;
 #ifdef __PS2__
