@@ -193,6 +193,33 @@ int main(void)
                                        OGS2_AUDIO_UI_SE_CHAN));
         ogs2_audio_stop_all(a);
     }
+    /* skip 淡变只登记槽：可听声像不变，槽值更新（下次淡变起点） */
+    {
+        uint8_t *w2 = make_wav(44100, 1, 44100, 16000, &wav_size);
+        CHECK(ogs2_audio_play_chan(a, OGS2_AUDIO_SE, 0, w2, wav_size,
+                                   1, 0, 0, 0) == OGS2_OK);
+        ogs2_audio_set_chan_slot(a, OGS2_AUDIO_SE, 0, -10000, -6000);
+        CHECK(ogs2_audio_chan_pan(a, OGS2_AUDIO_SE, 0) == -10000);
+        CHECK(ogs2_audio_chan_vol(a, OGS2_AUDIO_SE, 0) == -6000);
+        ogs2_audio_render(a, pcm, 4410);
+        /* 可听仍居中：左右峰值接近（若误改可听则右声道近零） */
+        CHECK(peak_ch(pcm, 4410, 1) > peak_ch(pcm, 4410, 0) / 2);
+        ogs2_audio_stop_all(a);
+        /* 预览音按 cfg 类别取音量：BGM cfg 静音偏移时预览近无声，
+           SE 类别则正常（滑杆预览 FUN_00417c30） */
+        ogs2_audio_set_cfg_volume(a, OGS2_AUDIO_BGM, -10000);
+        ogs2_audio_set_cfg_volume(a, OGS2_AUDIO_SE, 0);
+        CHECK(ogs2_audio_play_preview(a, OGS2_AUDIO_BGM, w2,
+                                      wav_size) == OGS2_OK);
+        ogs2_audio_render(a, pcm, 4410);
+        CHECK(peak(pcm, 4410) < 100);
+        CHECK(ogs2_audio_play_preview(a, OGS2_AUDIO_SE, w2,
+                                      wav_size) == OGS2_OK);
+        ogs2_audio_render(a, pcm, 4410);
+        CHECK(peak(pcm, 4410) > 4000);
+        ogs2_audio_stop_all(a);
+        free(w2);
+    }
     free(wav);
 
     /* 坏数据被拒不崩 */

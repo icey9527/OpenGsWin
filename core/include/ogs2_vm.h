@@ -130,7 +130,9 @@ ogs2_err ogs2_vm_load(ogs2_vm *vm, const uint8_t *buf, size_t size);
 typedef struct ogs2_vm_frame_state {
     char name[64];
     uint32_t ip;
+    uint32_t ip_offset;    /* ip 指令在 code 中的字节偏移（帧 +4） */
     uint32_t gosub_ip;
+    uint32_t gosub_offset; /* GOSUB 返回指令字节偏移（帧 +0x14） */
     int gosub_valid;
     uint32_t if_count;
     uint32_t if_depth[OGS2_VM_STATE_IFS];
@@ -140,6 +142,9 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                               int32_t *g5000, uint8_t *s500x128,
                               ogs2_vm_frame_state *frames,
                               uint32_t *frame_count);
+/* 顶帧脚本中指令 ip 的字节偏移（菜单等待存档回退 MENU_INIT 用）；
+   越界/无帧返回 0。 */
+uint32_t ogs2_vm_top_instr_offset(const ogs2_vm *vm, uint32_t ip);
 ogs2_err ogs2_vm_import_state(ogs2_vm *vm, const int32_t *v5000,
                               const int32_t *g5000,
                               const uint8_t *s500x128,

@@ -2064,6 +2064,17 @@ uint32_t ogs2_vm_name_lookup_miss(const ogs2_vm *vm) { return vm ? vm->name_look
 
 /* ---------- 原版存档全量状态快照（见 ogs2_vm.h） ---------- */
 
+uint32_t ogs2_vm_top_instr_offset(const ogs2_vm *vm, uint32_t ip)
+{
+    ogs2_instr ins;
+    if (!vm || vm->frame_count == 0)
+        return 0;
+    if (ogs2_scw_instr_at(vm->frames[vm->frame_count - 1].scw, ip,
+                          &ins) != OGS2_OK)
+        return 0;
+    return ins.offset;
+}
+
 ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                               int32_t *g5000, uint8_t *s500x128,
                               ogs2_vm_frame_state *frames,
@@ -2095,6 +2106,14 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
             memset(out, 0, sizeof(*out));
             snprintf(out->name, sizeof(out->name), "%s", fr->name);
             out->ip = fr->ip;
+            {   /* 帧 +4/+0x14 字节偏移（原版 ctx FUN_0040fac0/8f） */
+                ogs2_instr ins;
+                if (ogs2_scw_instr_at(fr->scw, fr->ip, &ins) == OGS2_OK)
+                    out->ip_offset = ins.offset;
+                if (fr->gosub_valid &&
+                    ogs2_scw_instr_at(fr->scw, fr->gosub_ip, &ins) == OGS2_OK)
+                    out->gosub_offset = ins.offset;
+            }
             out->gosub_ip = fr->gosub_ip;
             out->gosub_valid = fr->gosub_valid;
             out->if_count = fr->if_count;
@@ -2115,6 +2134,7 @@ ogs2_err ogs2_vm_export_state(const ogs2_vm *vm, int32_t *v5000,
                     break;
                 if (instr.opcode == 146) {
                     frames[vm->frame_count - 1].ip = ip;
+                    frames[vm->frame_count - 1].ip_offset = instr.offset;
                     break;
                 }
                 if (instr.opcode == 147)
