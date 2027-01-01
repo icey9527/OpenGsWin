@@ -24,10 +24,13 @@ core/common/backend/backend.c core/common/launcher/launcher.c core/gswin2/backen
 core/gswin5/backend/backend.c core/gswin5/pak/pak5.c core/gswin5/scw/scw5.c \
 core/gswin5/render/img5.c core/gswin5/vm/opcodes.c core/gswin5/vm/vm5.c core/gswin5/save/save5.c"
 mkdir -p build/windows
+# manifest 资源（现代标题栏视觉样式）：windres 与编译器同前缀
+WINDRES="${WINDRES:-${CC%gcc}windres}"
+"$WINDRES" -I platform/windows platform/windows/app.rc -O coff -o build/windows/app_res.o
 # shellcheck disable=SC2086
 $CC -Os -std=c99 -Wall -Wextra -Icore/include \
     -ffunction-sections -fdata-sections \
-    $CORE platform/windows/main.c \
+    $CORE platform/windows/main.c build/windows/app_res.o \
     -Wl,--gc-sections -s -mwindows \
     -lgdi32 -luser32 -lwinmm -lshell32 -lm \
     -o build/windows/OpenGsWin.exe
