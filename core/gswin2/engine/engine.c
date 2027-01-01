@@ -290,6 +290,7 @@ struct ogs2_engine {
     int btn_enabled;
     int msg_has_voice;
     int32_t msg_auto_ms;
+    int msg_auto_armed; /* auto定时已启动: 点击清auto后定时继续(原版0x6c) */
     int32_t pause_ms; /* PAUSE auto 定时，-1 等点按 */
     char bgm_name[64];
     char se_name[64];
@@ -556,10 +557,11 @@ static void stop_skip_mode(ogs2_engine *eng)
     mirror_g50_off(eng, prev);
     replay_deferred(eng);
 }
-/* 开 skip：与 auto 互斥。 */
+/* 开 skip：setter 本身不互斥清 auto（原版 FUN_00402510；
+   互斥只靠 btn/菜单谓词，脚本 SKIP_SET 可与 auto 双开）。 */
 static void start_skip_mode(ogs2_engine *eng, int mode)
 {
-    set_auto_mode(eng, 0);
+    replay_deferred(eng); /* SKIP_SET 入口先补播延迟音频 */
     eng->skip_mode = mode;
     eng->win_btn_state[2] = mode ? 2 : 0;
     mirror_g50_on(eng, mode);
@@ -3800,7 +3802,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
          合成时无条件 frame_dirty=1，静止等待也每帧全屏重合成
          +壳层重绘，是闪屏/费电根因之一。 */
         int waiting_done = eng->waiting_msg && !eng->window_hidden &&
-            !eng->backlog_active && !eng->auto_mode &&
+            !eng->backlog_active && !eng->auto_mode && !eng->skip_mode &&
+            !eng->ctrl_skip && !eng->force_unread &&
             eng->msg_opcode != 104 &&
             !eng->waiting_title && !eng->waiting_book &&
             !eng->book_retained && !eng->waiting_menu &&
@@ -3995,9 +3998,16 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             return; /* 转场阻塞 VM（原版 e34=0） */
         }
     }
-    if (eng->waiting_msg && (eng->ctrl_skip || eng->force_unread) && !eng->backlog_active &&
+    if (eng->waiting_msg && eng->skip_mode == 1 && eng->settings.switches[1] &&
+        !eng->force_unread && !read_test(eng, eng->msg_text_index) &&
+        !eng->backlog_active && !eng->window_hidden) {
+        stop_skip_mode(eng); /* 未读停: 中途开skip同样停(原版L2686) */
+        return;
+    }
+    if (eng->waiting_msg && (eng->skip_mode == 1 || eng->ctrl_skip || eng->force_unread) && !eng->backlog_active &&
         !eng->window_hidden && !eng->waiting_title && !eng->waiting_book &&
-        !eng->waiting_menu && !eng->waiting_choice && !eng->sysg400_active) { /* Ctrl 按住快速推进（原版 flag 0x100） */
+        !eng->waiting_menu && !eng->waiting_choice && !eng->sysg400_active) {
+        /* skip1/Ctrl/小键盘锁存: 瞬显+合成确认同帧推进(原版L2706) */
         msg_finish(eng);
     } else if (eng->waiting_msg) {
         int speed = text_speed_ms(&eng->settings); /* level 单源 */
@@ -4021,23 +4031,32 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             eng->last_shown = eng->box.shown_chars;
             eng->frame_dirty = 1;
         }
-        if ((eng->auto_mode || eng->msg_opcode == 104) &&
+        if ((eng->auto_mode || eng->msg_opcode == 104 || eng->msg_auto_armed) &&
             !eng->window_hidden &&
             !eng->waiting_book &&
             eng->box.shown_chars >= msg_page_target(eng)) {
-            /* 组A 自动等待：表索引 clamp(组A-1)，有语音/无语音两表 */
+            /* 原版L2740: 先等语音播完再启动定时; 104的2600分支
+               是死代码与auto共表; 分页满定时=等级*1000不查语音 */
             static const int voice_ms[3] = {400, 1000, 3000};
             static const int plain_ms[3] = {600, 1500, 3500};
             int lvl = eng->settings.auto_speed_level - 1;
             int need;
             if (lvl < 0) lvl = 0;
             if (lvl > 2) lvl = 2;
-            need = eng->msg_opcode == 104 ? 2600 /* 0xa28 定時推進 */
-                   : eng->msg_has_voice ? voice_ms[lvl] : plain_ms[lvl];
+            if (!msg_page_is_last(eng)) {
+                need = (lvl + 1) * 1000;
+            } else {
+                if (eng->msg_has_voice &&
+                    ogs2_audio_playing_chan(eng->audio, OGS2_AUDIO_VOICE, 0))
+                    return; /* 等语音播完, 定时未启动 */
+                need = eng->msg_has_voice ? voice_ms[lvl] : plain_ms[lvl];
+            }
+            eng->msg_auto_armed = 1;
             if (!just_done)
                 eng->msg_auto_ms += (int32_t)dt_ms;
             if (eng->msg_auto_ms >= need) {
                 eng->msg_auto_ms = 0;
+                eng->msg_auto_armed = 0;
                 if (msg_advance_page(eng))
                     return; /* 清屏继续下一页 */
                 msg_finish(eng);
@@ -4203,7 +4222,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                     backlog_add(eng, ev.text, ev.text_len, ev.aux,
                                 ev.aux_len, ev.text_index, ev.arg);
                 eng->msg_has_voice = ev.aux != NULL;
-                eng->msg_auto_ms = 0;
+                eng->msg_auto_ms = 0; eng->msg_auto_armed = 0;
                 eng->msg_text_index = ev.text_index;
                 msg_page_setup(eng);
                 /* 已读 skip（伪C 0x4052xx case 0x67/68/6b）：仅普通
@@ -4233,14 +4252,14 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                 eng->timer_base_ms = eng->elapsed_ms;
                 continue;
             }
-            if (ev.opcode == 78) { /* WAIT：skip/Ctrl 入口瞬时 bypass */
-                if (eng->skip_mode || eng->ctrl_skip)
+            if (ev.opcode == 78) { /* WAIT：仅skip入口绕过, Ctrl不绕(原版L2018) */
+                if (eng->skip_mode)
                     continue;
                 eng->wait_until_ms = ev.arg > 0 ? ev.arg : 0;
                 return;
             }
-            if (ev.opcode == 88) { /* WAIT_ALT：skip/Ctrl bypass */
-                if (eng->skip_mode || eng->ctrl_skip)
+            if (ev.opcode == 88) { /* WAIT_ALT：仅skip绕过(原版L2072) */
+                if (eng->skip_mode)
                     continue;
                 eng->wait_ms = ev.arg > 0 ? ev.arg : 0;
                 eng->wait_click_skip =
@@ -4254,10 +4273,8 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
                     stop_skip_mode(eng);
                 continue;
             }
-            if (ev.opcode == 85) { /* AUTO_SET：与 skip 互斥，auto 不碰 G50 */
+            if (ev.opcode == 85) { /* AUTO_SET：不清skip(原版L2056), auto不碰G50 */
                 set_auto_mode(eng, ev.arg != 0);
-                if (eng->auto_mode)
-                    stop_skip_mode(eng);
                 continue;
             }
             if (ev.opcode == 83) { /* BTN_EN */
@@ -5142,7 +5159,7 @@ static int win_btn_enabled(ogs2_engine *eng, int btn)
         return 0;
     switch (btn) {
     case 1:
-        return eng->auto_mode || (!eng->skip_mode && !eng->ctrl_skip);
+        return eng->auto_mode || (!eng->skip_mode && !eng->ctrl_skip && !eng->force_unread);
     case 2:
         return eng->skip_mode || !eng->auto_mode;
     case 3:
@@ -5289,11 +5306,15 @@ static int msg_confirm(ogs2_engine *eng)
     if (!eng->waiting_msg)
         return 0;
     if (eng->skip_mode || eng->auto_mode) {
+        /* 原版L2625: 点击只清模式消费输入, 不补全不推进;
+           auto定时已启动则继续到期推进(L2842) */
+        if (eng->auto_mode && eng->box.shown_chars >= msg_page_target(eng))
+            eng->msg_auto_armed = 1;
         set_auto_mode(eng, 0); /* auto 不误清 G50 */
         stop_skip_mode(eng);
-        msg_complete_page(eng); /* 补全本页，本帧不推进 */
         return 1;
     }
+    eng->msg_auto_armed = 0;
     if (eng->box.shown_chars < msg_page_target(eng)) {
         msg_complete_page(eng);
         return 1;
@@ -5652,8 +5673,8 @@ int ogs2_engine_toggle_auto(ogs2_engine *eng)
     if (eng->auto_mode) {
         set_auto_mode(eng, 0); /* auto 不碰 G50 */
     } else {
-        if (eng->skip_mode || eng->ctrl_skip)
-            return 0; /* FUN_0040ff10 flags==0 谓词门控，不互斥停 skip */
+        if (eng->skip_mode || eng->ctrl_skip || eng->force_unread)
+            return 0; /* FUN_0040ff10 模式字全0谓词门控 */
         set_auto_mode(eng, 1); /* cfg13/15 镜像同步 */
     }
     eng->frame_dirty = 1;

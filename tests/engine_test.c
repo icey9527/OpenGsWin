@@ -5507,7 +5507,7 @@ static void test_dialog_audit(void)
         CHECK(px_at(fb, 700, 550) != ogs2_rgb565(255, 0, 0));
         ogs2_engine_free(e);
     }
-    {   /* opcode104: 打完後 2600ms 自動推進到下一條 */
+    {   /* opcode104: 2600分支死代码, 与auto共表(无语音等级2=1500ms) */
         ogs2_engine *e = ogs2_engine_new();
         const uint8_t *t;
         size_t tl = 0;
@@ -5516,7 +5516,7 @@ static void test_dialog_audit(void)
         ogs2_engine_update(e, 16);
         ogs2_engine_update(e, 80); /* level2 強制: 2字打完 */
         CHECK(ogs2_engine_msg_shown1(e) == 2);
-        ogs2_engine_update(e, 2599);
+        ogs2_engine_update(e, 1499);
         t = ogs2_engine_msg_text(e, &tl);
         CHECK(tl == 2 && t[0] == 'H');
         ogs2_engine_update(e, 2);

@@ -29,3 +29,4 @@
 - 修：UI音受cfg25 SE开关（FUN_00424050入口查0x19，原移植绕过）；小键盘0锁存强制越过未读（flags bit12，FUN_004041a0：边沿置位、再按/确认清，MSG快进+未读不停+PAUSE旁路），Linux KP0/Windows VK_NUMPAD0接线，tap确认清锁存；Linux折叠菜单/Windows Tab面板补自动阅读(A)/跳过(K)项显示开关态；桌面失焦清Ctrl防粘连（SDL FOCUS_LOST/WM_KILLFOCUS）。
 - 实跑真包截图 your_files/OpenGsWin/shots-buttons-20270101/（normal/btn hover/auto on/advancing/skip on/advancing/tap停/cmd）。
 - 未确证：窗口按钮悬停音（原版无记录，移植无声）、冷却跨钮冻结、字节16极性、skip时等待光标（移植照闪）。
+- 续修（原版审计全报告到达后更正上条两处误读）：auto 先等语音播完再启动定时表（L2740-2792），104 的 2600ms 是死代码与 auto 共表，分页满定时=等级×1000 不查语音；skip1/Ctrl/锁存瞬显+合成确认同帧推进（约50条/秒上限），非瞬显等点击——移植此前 skip 开了不推进，已修（含中途开 skip 未读停）；SKIP_SET/AUTO_SET setter 不互斥清对方（脚本可双开，互斥只靠 btn/菜单谓词）；WAIT/WAIT_ALT 仅 skip 绕过、Ctrl 不绕；点击清 auto 后已启动定时继续到期推进，点击只清模式不补全页；btn1 谓词模式字全0含小键盘锁存；等待光标 skip/Ctrl/锁存不出现。
