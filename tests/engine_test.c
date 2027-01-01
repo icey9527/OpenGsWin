@@ -6352,6 +6352,8 @@ static void test_cold_opcode(void)
     free(scw_a); free(scw_b); free(scw_c); free(scw_d);
     free(scw_e); free(scw_f); free(scw_g);
     printf("cold opcode engine: ok\n");
+}
+
 /* 冷门 opcode 参数 engine 侧（A 组子任务3）：EFFECT flag 归一化、
    BG_FADE 空名/长名、CHARA 长名、音频空名登记/pan 饱和/SE chan5、
    MOVIE dx=dy=0 与 int16 截断、ANIM 极端 p3/p4、MENU 负宽、
