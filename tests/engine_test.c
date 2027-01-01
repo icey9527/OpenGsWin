@@ -2046,7 +2046,8 @@ static void test_anim_effect(void)
         else CHECK(maxrun <= 32);        /* 100 振幅32 */
         ogs2_engine_free(e);
     }
-    {   /* A4 闪烁表 [8,24,16,8,24,16] 加色：G 增量只取 {1,3,5} */
+    {   /* A4 闪烁表 [8,24,16,8,24,16] 加色：G 增量取 {2,4,6}
+       （565 量化 Bayer 抖动，平均 1.98/5.93/3.95） */
         ogs2_engine *e = ogs2_engine_new();
         const ogs2_fb *fb;
         int seen[64] = {0}, distinct = 0, mx = 0;
@@ -2059,9 +2060,9 @@ static void test_anim_effect(void)
             g = (px_at(fb, 50, 50) >> 5) & 63;
             if (!seen[g]) { seen[g] = 1; distinct++; }
             if (g > mx) mx = g;
-            CHECK(g == 1 || g == 3 || g == 5);
+            CHECK(g == 2 || g == 4 || g == 6);
         }
-        CHECK(distinct >= 2 && mx == 5); /* 表值24出现 */
+        CHECK(distinct >= 2 && mx == 6); /* 表值24出现 */
         ogs2_engine_free(e);
     }
     {   /* A5 ANIM type3 模糊：边界亮度渐变（无模糊则阶跃） */
@@ -2534,8 +2535,8 @@ static void test_effect_grad(void)
         ogs2_engine_update(e, 20); /* BG绿+ANIM4 首帧 t=2 */
         for (k = 0; k < 31; k++) ogs2_engine_update(e, 20); /* t=64 */
         fb = ogs2_engine_frame(e);
-        CHECK(((px_at(fb, 400, 100) >> 5) & 63) >= 58 &&
-              (px_at(fb, 400, 100) & 31) <= 2);
+        CHECK(((px_at(fb, 400, 100) >> 5) & 63) >= 56 &&
+              (px_at(fb, 400, 100) & 31) <= 4); /* 抖动累积差<=2 LSB */
         ogs2_engine_free(e);
         /* 滞后跳绘制: type4 update(250) 推 t 不绘制, 下帧才画 */
         e = ogs2_engine_new();
@@ -2576,7 +2577,7 @@ static void test_effect_grad(void)
         for (k = 0; k < 10; k++) ogs2_engine_update(e, 20);
         fb = ogs2_engine_frame(e);
         g = (px_at(fb, 50, 50) >> 5) & 63;
-        CHECK(g == 1 || g == 3 || g == 5);
+        CHECK(g == 2 || g == 4 || g == 6);
         CHECK(px_at(fb, 350, 150) == ogs2_rgb565(0, 0, 255));
         ogs2_engine_free(e);
     }
@@ -5231,7 +5232,7 @@ static void test_effect3c(void)
         ogs2_engine_update(e, 0);
         for (k = 0; k < 10; k++) ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e); /* 84 压暗段中 */
-        CHECK(((px_at(fb, 30, 30) >> 11) & 31) == 0); /* 无白 ghost */
+        CHECK(((px_at(fb, 30, 30) >> 11) & 31) <= 1); /* 无白 ghost（抖动<=1） */
         for (k = 0; k < 300; k++) ogs2_engine_update(e, 25);
         fb = ogs2_engine_frame(e);
         r = (px_at(fb, 30, 30) >> 11) & 31;

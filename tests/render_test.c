@@ -205,14 +205,17 @@ static void test_blit(void)
     ogs2_fb_blit(&fb, &red, 100, 100); /* 完全在外，不崩 */
     ogs2_fb_blit(&fb, NULL, 0, 0);
 
-    /* alpha 混合：半透明红盖黑底 -> r5=15（打包混合差 <=1 LSB） */
+    /* alpha 混合：半透明红盖黑底 -> r5=15/16（565 量化
+       Bayer 抖动，平均 15.56；旧截断恒 15 偏暗成色环） */
     ogs2_fb_clear(&fb, 0x0000);
     ogs2_fb_blit_alpha(&fb, &half_red, 0, 0, 255);
-    CHECK(fb.px[0] == (15 << 11));
+    CHECK(((fb.px[0] >> 11) & 31) >= 15 &&
+          ((fb.px[0] >> 11) & 31) <= 16);
     /* 整体 alpha 128 × 像素 255 同样效果 */
     ogs2_fb_clear(&fb, 0x0000);
     ogs2_fb_blit_alpha(&fb, &red, 0, 0, 128);
-    CHECK(fb.px[0] == (15 << 11));
+    CHECK(((fb.px[0] >> 11) & 31) >= 15 &&
+          ((fb.px[0] >> 11) & 31) <= 16);
     /* alpha 0 不动底图 */
     ogs2_fb_blit_alpha(&fb, &red, 3, 3, 0);
     CHECK(fb.px[3 * 4 + 3] == 0x0000);
@@ -250,7 +253,7 @@ static void test_fade(void)
     ogs2_fade_start(&fade, &a, &b, 10);
     CHECK(ogs2_fade_advance(&fade, 5) == 0);
     ogs2_fade_render(&fade, &dst);
-    CHECK(dst.px[0] == ((15 << 11) | 15));
+    CHECK(((dst.px[0] >> 11) & 31) >= 15 && (dst.px[0] & 31) >= 15);
     CHECK(ogs2_fade_advance(&fade, 100) == 1);
     ogs2_fade_render(&fade, &dst);
     CHECK(dst.px[0] == 0x001F);
@@ -304,9 +307,9 @@ static void test_blur(void)
     ogs2_fb_clear(&fb, 0);
     ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
     CHECK(fb.px[0] == 0); /* 边缘复制：窗口全黑 */
-    CHECK(fb.px[1] == ogs2_rgb565(85, 85, 85));
-    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
-    CHECK(fb.px[3] == ogs2_rgb565(85, 85, 85));
+    CHECK(((fb.px[1] >> 11) & 31) >= 10 && ((fb.px[1] >> 11) & 31) <= 11);
+    CHECK(((fb.px[2] >> 11) & 31) >= 10 && ((fb.px[2] >> 11) & 31) <= 11);
+    CHECK(((fb.px[3] >> 11) & 31) >= 10 && ((fb.px[3] >> 11) & 31) <= 11);
     CHECK(fb.px[4] == 0);
     /* alpha 通道同滤：白图 alpha 0,0,255,0,0 -> 中心 alpha 85 */
     for (i = 0; i < 5; i++) { img.px[i] = 0xFFFF; img.alpha[i] = 0; }
@@ -314,7 +317,7 @@ static void test_blur(void)
     ogs2_fb_clear(&fb, 0);
     ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
     CHECK(fb.px[0] == 0);
-    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
+    CHECK(((fb.px[2] >> 11) & 31) >= 10 && ((fb.px[2] >> 11) & 31) <= 11);
     /* r=0 等价普通 alpha 贴图 */
     ogs2_fb_clear(&fb, 0);
     ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 0);
@@ -399,7 +402,7 @@ static void test_extreme_and_mask(void)
     CHECK(fb.px[0] == 0x001F);
     for (i = 0; i < 16; i++) mask.index[i] = 128;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
-    CHECK(((fb.px[0] >> 11) & 31) == 0 && (fb.px[0] & 31) >= 30);
+    CHECK(((fb.px[0] >> 11) & 31) <= 1 && (fb.px[0] & 31) >= 30);
     for (i = 0; i < 16; i++) mask.index[i] = 160;
     ogs2_fb_mask_blend(&fb, &a, &b, &mask, 128, 64);
     CHECK(((fb.px[0] >> 11) & 31) >= 14 &&
@@ -468,13 +471,13 @@ static void test_blend_atlas(void)
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect(&fb, &img, 0, 0, 0, 0, 6, 1, 1); /* 逐像素 alpha */
     CHECK(fb.px[0] == 0x0000 && fb.px[1] == 0x001F && fb.px[3] == 0xF800);
-    CHECK(fb.px[2] == ((15 << 11) | 15)); /* 红 a128 盖蓝 */
+    CHECK(((fb.px[2] >> 11) & 31) >= 15 && (fb.px[2] & 31) >= 15); /* 红 a128 盖蓝（抖动） */
 
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect_global_alpha(&fb, &img, 0, 0, 0, 0, 6, 1, 128);
-    CHECK(fb.px[1] == ((15 << 11) | 15)); /* a0 红也按全局混合 */
-    CHECK(fb.px[0] == 15);                /* 黑 a255 半盖蓝：蓝减半 */
-    CHECK(fb.px[3] == ((15 << 11) | 15));
+    CHECK(((fb.px[1] >> 11) & 31) >= 15 && (fb.px[1] & 31) >= 15);
+    CHECK((fb.px[0] & 31) >= 15 && (fb.px[0] & 31) <= 16);
+    CHECK(((fb.px[3] >> 11) & 31) >= 15 && (fb.px[3] & 31) >= 15);
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect_global_alpha(&fb, &img, 0, 0, 0, 0, 6, 1, 255);
     CHECK(fb.px[1] == 0xF800 && fb.px[0] == 0x0000); /* 255=不透明 */
@@ -484,12 +487,38 @@ static void test_blend_atlas(void)
 
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect_global_add(&fb, &img, 0, 0, 0, 0, 6, 1, 128);
-    CHECK(fb.px[1] == ((15 << 11) | 0x001F)); /* a0 红也加算 */
+    CHECK(((fb.px[1] >> 11) & 31) >= 15 && (fb.px[1] & 31) == 0x1F);
     CHECK(fb.px[4] == 0x001F);                /* 黑加算不改变 */
-    CHECK(fb.px[5] == ((31 << 5) | 0x001F));  /* 绿 a128 同样全加算 */
+    CHECK(((fb.px[5] >> 5) & 63) >= 31 && (fb.px[5] & 31) == 0x1F);
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect_global_add(&fb, &img, 0, 0, 0, 0, 6, 1, 0);
     CHECK(fb.px[3] == 0x001F);
+
+    /* 低 alpha 加算抖动（OP 闪烁层 alpha16 白加黑底）：565
+       截断恒 r5=2 成同心色环，抖动后 r5=1/2 混排平均≈1.94 */
+    {
+        ogs2_image white;
+        ogs2_fb big;
+        int i, n1 = 0, n2 = 0, sum = 0;
+        memset(&white, 0, sizeof(white));
+        white.width = 16; white.height = 16;
+        white.px = (uint16_t *)malloc(16 * 16 * 2);
+        for (i = 0; i < 256; i++) white.px[i] = 0xFFFF;
+        CHECK(ogs2_fb_init(&big, 16, 16) == OGS2_OK);
+        ogs2_fb_clear(&big, 0);
+        ogs2_fb_blit_rect_global_add(&big, &white, 0, 0, 0, 0,
+                                     16, 16, 16);
+        for (i = 0; i < 256; i++) {
+            int r = (big.px[i] >> 11) & 31;
+            sum += r;
+            if (r == 1) n1++;
+            if (r == 2) n2++;
+        }
+        CHECK(n1 > 0 && n2 > n1); /* 两档混排，非整面单档色环 */
+        CHECK(sum > 256 * 17 / 10 && sum < 256 * 21 / 10);
+        ogs2_fb_free(&big);
+        ogs2_image_free(&white);
+    }
 
     /* 无 alpha 平面：alpha-test 全不透明，色键只判色键色 */
     img.alpha = NULL; img.has_alpha = 0;
@@ -536,7 +565,7 @@ static void test_trans_modes(void)
     CHECK(ogs2_fb_init(&fb, 5, 1) == OGS2_OK);
     ogs2_fb_clear(&fb, 0);
     ogs2_fb_blit_rect_blur_alpha(&fb, &img, 0, 0, 0, 0, 5, 1, 255, 1);
-    CHECK(fb.px[2] == ogs2_rgb565(85, 85, 85));
+    CHECK(((fb.px[2] >> 11) & 31) >= 10 && ((fb.px[2] >> 11) & 31) <= 11);
     ogs2_fb_clear(&fb, 0);
     ogs2_fb_blit_rect_blur_global_alpha(&fb, &img, 0, 0, 0, 0, 5, 1,
                                         255, 1);
@@ -565,7 +594,7 @@ static void test_trans_modes(void)
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_rect_alpha_key(&fb, &img, 0, 0, 0, 0, 3, 1, 128);
     CHECK(fb.px[0] == 0x001F);
-    CHECK(fb.px[1] == ((15 << 11) | 15)); /* 非键按全局半混合 */
+    CHECK(((fb.px[1] >> 11) & 31) >= 15 && (fb.px[1] & 31) >= 15);
     ogs2_fb_clear(&fb, 0x001F);
     ogs2_fb_blit_scaled_alpha_key(&fb, &img, 0, 0, 3, 1, 255);
     CHECK(fb.px[0] == 0x001F && fb.px[1] == 0xF800);

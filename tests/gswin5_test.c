@@ -420,10 +420,10 @@ static void layer5_test(void)
     CHECK(ogs5_backend_add_pak(backend->impl, resource, build_pak(resource, image, length)) == OGS2_OK);
     backend->ops->update(backend->impl, 0);
     frame = backend->ops->frame(backend->impl);
-    CHECK(frame->px[0] == 0 && frame->px[1] == 15);
+    CHECK(frame->px[0] == 0 && frame->px[1] >= 15 && frame->px[1] <= 16); /* 565抖动 */
     backend->ops->tap(backend->impl, 0, 0);
     backend->ops->update(backend->impl, 0);
-    CHECK(frame->px[0] == 0 && frame->px[1] == 0 && frame->px[2] == 7 && frame->px[3] == 7);
+    CHECK(frame->px[0] == 0 && frame->px[1] == 0 && frame->px[2] >= 7 && frame->px[2] <= 8 && frame->px[3] >= 7 && frame->px[3] <= 8);
     backend->ops->tap(backend->impl, 0, 0);
     backend->ops->update(backend->impl, 0);
     CHECK(frame->px[2] == 0 && frame->px[3] == 0);

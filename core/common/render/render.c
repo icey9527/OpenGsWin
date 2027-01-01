@@ -18,21 +18,47 @@ static int div255(int x)
     return (x + (x >> 8) + 1) >> 8;
 }
 
-/* RGB565 按 alpha 混合：src 盖 dst，a 0..255。通道展开到 8bit 后
-   整数混合再压回，与旧 RGBA 路径结果一致（源色已量化到 565）。 */
-/* RGB565 打包混合：R/B 两通道并行乘加，G 单独。a 0..255，
-   结果与逐通道展开混合差 <=1 LSB（仅转场中间帧）。 */
-static uint16_t blend565(uint16_t dst, uint16_t src, int a)
+/* RGB565 量化有序抖动：原版 32bpp 表面低 alpha 加算/混合是
+   平滑渐变（如 OP 闪烁层 OP_OV01 alpha 表 8/24/16 加算 over
+   黑底，FUN_00402fd0 mode2），565 直接截断会把渐变压成
+   同心色环（2027-01-01 用户 Windows 截图）。混合在 8bit
+   通道算完后按 Bayer 4x4 阈值量化回 565，平均亮度不变，
+   色环散成抖动纹理。x/y 为目标帧坐标。 */
+static const uint8_t bayer4[4][4] = {
+    {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}
+};
+static int quant_dither(int v8, int maxv, int bayer)
 {
-    int ia = 255 - a;
-    uint32_t s_rb = ((uint32_t)(src & 0xF800) << 8) | (src & 0x001F);
-    uint32_t d_rb = ((uint32_t)(dst & 0xF800) << 8) | (dst & 0x001F);
-    uint32_t y = s_rb * (uint32_t)a + d_rb * (uint32_t)ia;
-    uint32_t rb = ((y + ((y >> 8) & 0x00FF00FFu) + 0x00010001u) >> 8) &
-                  0x00F8001Fu;
-    int g = ((src >> 5) & 63) * a + ((dst >> 5) & 63) * ia;
-    g = (g + (g >> 8) + 1) >> 8;
-    return (uint16_t)(((rb >> 8) & 0xF800) | (g << 5) | (rb & 0x001F));
+    int num = v8 * maxv;
+    int q = num / 255;
+    int rem = num - q * 255;
+    if (rem * 32 > (2 * bayer + 1) * 255 && q < maxv)
+        q++;
+    return q;
+}
+static uint16_t pack565_dither(int r, int g, int b, int x, int y)
+{
+    int bayer = bayer4[y & 3][x & 3];
+    return (uint16_t)((quant_dither(r, 31, bayer) << 11) |
+                      (quant_dither(g, 63, bayer) << 5) |
+                      quant_dither(b, 31, bayer));
+}
+static void expand565(uint16_t px, int *r, int *g, int *b)
+{
+    int r5 = (px >> 11) & 31, g6 = (px >> 5) & 63, b5 = px & 31;
+    *r = (r5 << 3) | (r5 >> 2);
+    *g = (g6 << 2) | (g6 >> 4);
+    *b = (b5 << 3) | (b5 >> 2);
+}
+/* RGB565 按 alpha 混合：src 盖 dst，a 0..255。 */
+static uint16_t blend565(uint16_t dst, uint16_t src, int a, int x, int y)
+{
+    int ia = 255 - a, sr, sg, sb, dr, dg, db;
+    expand565(src, &sr, &sg, &sb);
+    expand565(dst, &dr, &dg, &db);
+    return pack565_dither(div255(sr * a + dr * ia),
+                          div255(sg * a + dg * ia),
+                          div255(sb * a + db * ia), x, y);
 }
 
 ogs2_err ogs2_grp_decode(const uint8_t *data, size_t size, ogs2_image *img)
@@ -353,7 +379,7 @@ void ogs2_fb_blit_alpha(ogs2_fb *fb, const ogs2_image *img, int x, int y,
             int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
             if (a == 0)
                 continue;
-            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a, dx + xx, dy + yy);
         }
     }
 }
@@ -383,7 +409,7 @@ void ogs2_fb_blit_rect(ogs2_fb *fb, const ogs2_image *img,
             int a = sa[xx];
             if (a == 0)
                 continue;
-            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a, dx + xx, dy + yy);
         }
     }
 }
@@ -410,7 +436,7 @@ void ogs2_fb_blit_rect_alpha(ogs2_fb *fb, const ogs2_image *img,
             int a = sa ? div255(sa[xx] * global_alpha) : global_alpha;
             if (a == 0)
                 continue;
-            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a);
+            dst[xx] = a == 255 ? src[xx] : blend565(dst[xx], src[xx], a, dx + xx, dy + yy);
         }
     }
 }
@@ -495,7 +521,7 @@ static void blit_rect_blur(ogs2_fb *fb, const ogs2_image *img,
                     (int)(((long long)sg * scale + 0x8000) >> 16),
                     (int)(((long long)sb * scale + 0x8000) >> 16));
                 uint16_t *dst = &fb->px[(size_t)ty * fb->width + tx];
-                *dst = a == 255 ? src : blend565(*dst, src, a);
+                *dst = a == 255 ? src : blend565(*dst, src, a, tx, ty);
             }
             if (xx + 1 < xx1) {
                 blur_sample(img, syy, (long long)sx + xx - blur_r,
@@ -571,7 +597,7 @@ void ogs2_fb_blit_rect_scaled_alpha(ogs2_fb *fb, const ogs2_image *img,
             fb->px[(size_t)ty * fb->width + tx] =
                 a == 255 ? src
                          : blend565(fb->px[(size_t)ty * fb->width + tx],
-                                    src, a);
+                                    src, a, tx, ty);
         }
     }
 }
@@ -622,20 +648,23 @@ void ogs2_fb_blit_scaled_alpha_key(ogs2_fb *fb, const ogs2_image *img,
             if (src == img->colorkey)
                 continue; /* 无平面：色键区透出下层，不贴黑矩形 */
             *dst = global_alpha == 255 ? src
-                                        : blend565(*dst, src, global_alpha);
+                                        : blend565(*dst, src, global_alpha, tx, ty);
         }
     }
 }
 
-static uint16_t add565(uint16_t dst, uint16_t src, int a)
+static uint16_t add565(uint16_t dst, uint16_t src, int a, int x, int y)
 {
-    int r = ((dst >> 11) & 31) + div255(((src >> 11) & 31) * a);
-    int g = ((dst >> 5) & 63) + div255(((src >> 5) & 63) * a);
-    int b = (dst & 31) + div255((src & 31) * a);
-    if (r > 31) r = 31;
-    if (g > 63) g = 63;
-    if (b > 31) b = 31;
-    return (uint16_t)((r << 11) | (g << 5) | b);
+    int sr, sg, sb, dr, dg, db, r, g, b;
+    expand565(src, &sr, &sg, &sb);
+    expand565(dst, &dr, &dg, &db);
+    r = dr + div255(sr * a);
+    g = dg + div255(sg * a);
+    b = db + div255(sb * a);
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return pack565_dither(r, g, b, x, y);
 }
 
 void ogs2_fb_blit_rect_alpha_key(ogs2_fb *fb, const ogs2_image *img,
@@ -664,7 +693,7 @@ void ogs2_fb_blit_rect_alpha_key(ogs2_fb *fb, const ogs2_image *img,
                 continue;
             dst[xx] = global_alpha == 255
                           ? src[xx]
-                          : blend565(dst[xx], src[xx], global_alpha);
+                          : blend565(dst[xx], src[xx], global_alpha, dx + xx, dy + yy);
         }
     }
 }
@@ -711,7 +740,7 @@ void ogs2_fb_blit_rect_global_alpha(ogs2_fb *fb, const ogs2_image *img,
             continue;
         }
         for (xx = 0; xx < w; xx++)
-            dst[xx] = blend565(dst[xx], src[xx], global_alpha);
+            dst[xx] = blend565(dst[xx], src[xx], global_alpha, dx + xx, dy + yy);
     }
 }
 
@@ -732,7 +761,7 @@ void ogs2_fb_blit_rect_global_add(ogs2_fb *fb, const ogs2_image *img,
         const uint16_t *src = img->px + (size_t)(sy + yy) * img->width + sx;
         uint16_t *dst = fb->px + (size_t)(dy + yy) * fb->width + dx;
         for (xx = 0; xx < w; xx++)
-            dst[xx] = add565(dst[xx], src[xx], global_alpha);
+            dst[xx] = add565(dst[xx], src[xx], global_alpha, dx + xx, dy + yy);
     }
 }
 
@@ -793,7 +822,7 @@ void ogs2_fb_blit_rect_add(ogs2_fb *fb, const ogs2_image *img,
             if (!sa && src[xx] == img->colorkey)
                 continue; /* 无平面：色键透明区不加亮 */
             if (a)
-                dst[xx] = add565(dst[xx], src[xx], a);
+                dst[xx] = add565(dst[xx], src[xx], a, dx + xx, dy + yy);
         }
     }
 }
@@ -831,7 +860,7 @@ void ogs2_fb_blit_scaled_add(ogs2_fb *fb, const ogs2_image *img,
             if (a)
                 fb->px[(size_t)ty * fb->width + tx] =
                     add565(fb->px[(size_t)ty * fb->width + tx],
-                           img->px[si], a);
+                           img->px[si], a, tx, ty);
         }
     }
 }
@@ -877,7 +906,7 @@ void ogs2_fb_blit_rect_mosaic_alpha(ogs2_fb *fb, const ogs2_image *img,
                     dst = &fb->px[(size_t)ty * (size_t)fb->width + tx];
                     *dst = global_alpha == 255
                                ? src
-                               : blend565(*dst, src, global_alpha);
+                               : blend565(*dst, src, global_alpha, tx, ty);
                 }
             }
         }
@@ -899,7 +928,9 @@ void ogs2_fb_add_blend(ogs2_fb *dst, const ogs2_fb *base,
     n = (size_t)dst->width * (size_t)dst->height;
     for (i = 0; i < n; i++)
         dst->px[i] = add565(base->px[i], src->px[i],
-                            alpha > 255 ? 255 : alpha);
+                            alpha > 255 ? 255 : alpha,
+                            (int)(i % (size_t)dst->width),
+                            (int)(i / (size_t)dst->width));
 }
 
 void ogs2_fb_multiply_blend(ogs2_fb *dst, const ogs2_fb *base,
@@ -978,7 +1009,7 @@ void ogs2_fb_radial_blend(ogs2_fb *dst, const ogs2_fb *base,
                      : blend565(*d,
                                 src->px[(size_t)sy * (size_t)src->width +
                                         sx],
-                                alpha);
+                                alpha, x, y);
         }
     }
 }
@@ -1028,7 +1059,9 @@ void ogs2_fb_blend_color(ogs2_fb *dst, const ogs2_fb *src,
         return;
     }
     for (i = 0; i < n; i++)
-        dst->px[i] = blend565(src->px[i], color, alpha);
+        dst->px[i] = blend565(src->px[i], color, alpha,
+                              (int)(i % (size_t)dst->width),
+                              (int)(i / (size_t)dst->width));
 }
 
 void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
@@ -1091,7 +1124,7 @@ void ogs2_fb_mask_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b,
             }
             dst->px[i] = t == 0 ? a->px[i]
                          : t == 255 ? b->px[i]
-                                    : blend565(a->px[i], b->px[i], t);
+                                    : blend565(a->px[i], b->px[i], t, x, y);
         }
     }
 }
@@ -1120,7 +1153,9 @@ void ogs2_fb_blend(ogs2_fb *dst, const ogs2_fb *a, const ogs2_fb *b, int t)
         return;
     }
     for (i = 0; i < n; i++)
-        dst->px[i] = blend565(a->px[i], b->px[i], t);
+        dst->px[i] = blend565(a->px[i], b->px[i], t,
+                              (int)(i % (size_t)dst->width),
+                              (int)(i / (size_t)dst->width));
 }
 
 void ogs2_fade_start(ogs2_fade *fade, const ogs2_fb *from,
