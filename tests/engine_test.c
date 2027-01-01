@@ -6021,8 +6021,303 @@ static void test_cold_audio_save(void)
     ogs2_engine_free(e);
     free(scw_a); free(scw_m); free(wav); free(atlas); free(pak);
 }
+
+/* 冷门 opcode 参数 engine 侧（A 组子任务3）：EFFECT flag 归一化、
+   BG_FADE 空名/长名、CHARA 长名、音频空名登记/pan 饱和/SE chan5、
+   MOVIE dx=dy=0 与 int16 截断、ANIM 极端 p3/p4、MENU 负宽、
+   BOOK 载图失败与清槽名、极端坐标不崩。 */
+static void test_cold_opcode_engine(void)
+{
+    static char longname[80];
+    const char *strs[] = {"BGIMG", "RED", "", "HELLO", "BGMX", "SEX",
+                          "ATLAS", "LABEL", "DESC", "STRIP", longname};
+    uint32_t ops[32];
+    tbuf bodies[32];
+    int n, i, k;
+    uint8_t *scw[16];
+    size_t ls[16];
+    uint8_t *bg, *red, *atlas, *strip, *wav, *pak, *pak_book;
+    uint8_t *sys610, *sys600;
+    size_t lbg, lred, latlas, lstrip, lwav, lpak, lpak_book, l610, l600;
+    pak_entry_in entries[24];
+    static char names[16][8];
+    memset(longname, 'A', 70); longname[70] = 0;
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+#define CO_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
+    bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
+#define CO_BG(si) do { ops[n] = 118; tb_arg_str(&bodies[n], si); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); \
+    tb_arg_omit(&bodies[n]); tb_arg_omit(&bodies[n]); n++; } while (0)
+#define CO_MSG() do { ops[n] = 103; tb32(&bodies[n], 3); \
+    tb32(&bodies[n], 0xFFFFFFFFu); n++; } while (0)
+#define CO_PAUSE() do { ops[n] = 89; n++; } while (0)
+#define CO_END() do { ops[n] = 2; n++; } while (0)
+#define CO_SCRIPT(idx, nm) do { \
+    scw[idx] = make_scw(ops, bodies, n, strs, 11, &ls[idx]); \
+    snprintf(names[idx], 8, "%s", nm); CO_RESET(); } while (0)
+
+    /* 0..3 EFFECT flag: 92/-1 隐藏, 92/2 隐藏, 92/1 显示, 0/1 隐藏 */
+    { static const int ef[4][2] = {{92,-1},{92,2},{92,1},{0,1}};
+      for (k = 0; k < 4; k++) {
+        CO_BG(0); CO_MSG(); CO_PAUSE();
+        ops[n] = 126; tb_arg_int(&bodies[n], ef[k][0]);
+        tb_arg_int(&bodies[n], ef[k][1]); tb_arg_omit(&bodies[n]);
+        tb_arg_omit(&bodies[n]); n++;
+        CO_PAUSE(); CO_MSG(); CO_END();
+        { char nm[8]; snprintf(nm, 8, "E%d", k); CO_SCRIPT(k, nm); }
+      } }
+    /* 4 BG_FADE 空名+空 slot3+BG 非 BLACK: 不起两段转场 */
+    CO_BG(0);
+    ops[n] = 128; tb_arg_str(&bodies[n], 2); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 1); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(4, "F0");
+    /* 5 CHARA 长名清旧脸图 */
+    CO_BG(0);
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_omit(&bodies[n]); n++;
+    CO_PAUSE();
+    ops[n] = 131; tb_arg_str(&bodies[n], 10); tb_arg_omit(&bodies[n]); n++;
+    CO_PAUSE(); CO_END(); CO_SCRIPT(5, "F1");
+    /* 6 音频空名登记 + SE chan5 不触 UI 槽 */
+    ops[n] = 157; tb_arg_str(&bodies[n], 4); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 500);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 160; tb_arg_str(&bodies[n], 5); tb_arg_int(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    CO_PAUSE();
+    ops[n] = 157; tb_arg_str(&bodies[n], 2); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], -300);
+    tb_arg_int(&bodies[n], -100); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 160; tb_arg_str(&bodies[n], 2); tb_arg_int(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 200);
+    tb_arg_int(&bodies[n], -50); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 169; tb_arg_int(&bodies[n], 5); tb_arg_int(&bodies[n], 777);
+    tb_arg_int(&bodies[n], 100); n++; /* SE_VOL_FADE chan5 */
+    CO_MSG(); CO_END(); CO_SCRIPT(6, "A0");
+    /* 7 BGM pan 极端饱和 */
+    ops[n] = 157; tb_arg_str(&bodies[n], 4); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], INT32_MAX);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    CO_PAUSE();
+    ops[n] = 170; tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], INT32_MIN); tb_arg_int(&bodies[n], 100); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(7, "A1");
+    /* 8 MOVIE dx=dy=0 clickSkip 阻塞 */
+    CO_BG(0);
+    ops[n] = 186; tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 10); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(8, "M0");
+    /* 9 MOVIE 坐标 int16 截断: x0=65536->0, x1=65538->2 */
+    CO_BG(9);
+    ops[n] = 186; tb_arg_int(&bodies[n], 65536); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 65536); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 65538); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(9, "M1");
+    /* 10 ANIM 极端 p3/p4 不挂死 */
+    CO_BG(0);
+    ops[n] = 119; tb_arg_int(&bodies[n], 1); tb_arg_str(&bodies[n], 1);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 244; tb_arg_int(&bodies[n], 3); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], INT32_MAX); tb_arg_int(&bodies[n], INT32_MAX); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(10, "N0");
+    /* 11 MENU 负宽 chip 不命中 */
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x10000000); n++;
+    ops[n] = 175; tb_arg_str(&bodies[n], 6); n++;
+    ops[n] = 177; tb_arg_int(&bodies[n], 2); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], -4);
+    tb_arg_int(&bodies[n], 30); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 80);
+    tb_arg_int(&bodies[n], 0); tb_arg_str(&bodies[n], 7);
+    tb_arg_str(&bodies[n], 8); n++;
+    ops[n] = 173; n++;
+    ops[n] = 174; tb_arg_int(&bodies[n], 1); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(11, "U0");
+    /* 12 BOOK: 载图失败不进入 / 成功清槽名 */
+    CO_BG(0);
+    ops[n] = 131; tb_arg_str(&bodies[n], 1); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 212; n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(12, "B0");
+    /* 13 极端坐标 BG/SPRITE/MASK 空名/THUMB */
+    ops[n] = 118; tb_arg_str(&bodies[n], 0);
+    tb_arg_int(&bodies[n], INT32_MAX); tb_arg_int(&bodies[n], INT32_MIN);
+    tb_arg_int(&bodies[n], INT32_MIN); tb_arg_int(&bodies[n], INT32_MAX); n++;
+    ops[n] = 119; tb_arg_int(&bodies[n], 7); tb_arg_str(&bodies[n], 1);
+    tb_arg_int(&bodies[n], INT32_MIN); tb_arg_int(&bodies[n], INT32_MAX);
+    tb_arg_int(&bodies[n], INT32_MAX); tb_arg_int(&bodies[n], INT32_MIN); n++;
+    ops[n] = 120; tb_arg_str(&bodies[n], 2); n++;
+    ops[n] = 172; tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 175; tb_arg_str(&bodies[n], 6); n++;
+    ops[n] = 245; tb_arg_int(&bodies[n], INT32_MAX);
+    tb_arg_int(&bodies[n], INT32_MIN); tb_arg_int(&bodies[n], INT32_MAX);
+    tb_arg_int(&bodies[n], INT32_MAX); tb_arg_int(&bodies[n], INT32_MIN);
+    tb_arg_int(&bodies[n], INT32_MAX); n++;
+    CO_MSG(); CO_END(); CO_SCRIPT(13, "X9");
+
+    bg = make_grp_solid(800, 600, 24, 0, 0, 255, 255, &lbg);
+    red = make_grp_solid(800, 600, 32, 255, 0, 0, 255, &lred);
+    atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    strip = make_grp_solid(7, 1, 24, 0, 0, 255, 255, &lstrip);
+    strip[40 + 2 * 3] = 0; strip[40 + 2 * 3 + 2] = 255;
+    wav = cold_wav(&lwav);
+    sys610 = make_grp_solid(800, 600, 24, 0, 255, 0, 255, &l610);
+    sys600 = make_grp_solid(800, 600, 32, 255, 255, 0, 255, &l600);
+    for (k = 0; k < 14; k++)
+        entries[k] = (pak_entry_in){names[k], scw[k], ls[k]};
+    entries[14] = (pak_entry_in){"BGIMG", bg, lbg};
+    entries[15] = (pak_entry_in){"RED", red, lred};
+    entries[16] = (pak_entry_in){"ATLAS", atlas, latlas};
+    entries[17] = (pak_entry_in){"STRIP", strip, lstrip};
+    entries[18] = (pak_entry_in){"BGMX", wav, lwav};
+    entries[19] = (pak_entry_in){"SEX", wav, lwav};
+    entries[20] = (pak_entry_in){"SYSG610", sys610, l610};
+    pak = make_pak(entries, 21, &lpak); /* 只有 610 无 600 */
+    entries[21] = (pak_entry_in){"SYSG600", sys600, l600};
+    pak_book = make_pak(entries, 22, &lpak_book);
+
+#define CO_ENGINE(nm) ogs2_engine *e = ogs2_engine_new(); \
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK); \
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_BGM, pak, lpak) == OGS2_OK); \
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_SE, pak, lpak) == OGS2_OK); \
+    CHECK(ogs2_engine_start_script(e, nm) == OGS2_OK)
+
+    for (k = 0; k < 4; k++) {
+        CO_ENGINE(names[k]);
+        ogs2_engine_update(e, 16);
+        CHECK(ogs2_engine_msg_active(e));
+        ogs2_engine_tap(e, 400, 300); /* 过 MSG */
+        ogs2_engine_update(e, 16);    /* 停在 PAUSE */
+        ogs2_engine_tap(e, 400, 300); /* 过 PAUSE */
+        ogs2_engine_update(e, 16);    /* EFFECT 后停在 PAUSE */
+        ogs2_engine_tap(e, 400, 300); /* 打字机补全多一次 */
+        ogs2_engine_update(e, 16);
+        if (k == 2)
+            CHECK(ogs2_engine_msg_visible(e));
+        else
+            CHECK(!ogs2_engine_msg_visible(e));
+        ogs2_engine_free(e);
+    }
+    { CO_ENGINE("F0");
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_msg_active(e)); /* 空名不起转场直达 MSG */
+      ogs2_engine_free(e); }
+    { CO_ENGINE("F1");
+      ogs2_engine_update(e, 16);
+      CHECK(px_at(ogs2_engine_frame(e), 400, 100) ==
+            ogs2_rgb565(255, 0, 0));
+      ogs2_engine_tap(e, 400, 100);
+      ogs2_engine_update(e, 16);
+      CHECK(px_at(ogs2_engine_frame(e), 400, 100) ==
+            ogs2_rgb565(0, 0, 255)); /* 长名清脸图 */
+      ogs2_engine_free(e); }
+    { CO_ENGINE("A0");
+      size_t need = 0, written = 0;
+      uint8_t *save;
+      int32_t pan, vol;
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_audio_playing_chan(ogs2_engine_audio(e),
+                                    OGS2_AUDIO_BGM, 0));
+      ogs2_engine_tap(e, 400, 300);
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_msg_active(e));
+      /* 空名登记空槽但不停旧声 */
+      CHECK(ogs2_audio_playing_chan(ogs2_engine_audio(e),
+                                    OGS2_AUDIO_BGM, 0));
+      CHECK(ogs2_audio_chan_vol(ogs2_engine_audio(e),
+                                OGS2_AUDIO_SE, 5) == 0);
+      CHECK(ogs2_engine_save(e, NULL, 0, &need) == OGS2_OK);
+      save = (uint8_t *)malloc(need);
+      CHECK(ogs2_engine_save(e, save, need, &written) == OGS2_OK);
+      CHECK(save[900 + 0x5704] == 0);              /* BGM 名空 */
+      memcpy(&pan, save + 900 + 0x5704 + 0x18, 4);
+      memcpy(&vol, save + 900 + 0x5704 + 0x1C, 4);
+      CHECK(pan == -300 && vol == -100);
+      CHECK(save[900 + 0x57A4 + 2 * 80] == 0);     /* SE 名空 */
+      memcpy(&pan, save + 900 + 0x57A4 + 2 * 80 + 0x18, 4);
+      memcpy(&vol, save + 900 + 0x57A4 + 2 * 80 + 0x1C, 4);
+      CHECK(pan == 200 && vol == -50);
+      free(save);
+      ogs2_engine_free(e); }
+    { CO_ENGINE("A1");
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_audio_chan_pan(ogs2_engine_audio(e),
+                                OGS2_AUDIO_BGM, 0) == 10000);
+      ogs2_engine_tap(e, 400, 300);
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_msg_active(e));
+      CHECK(ogs2_audio_chan_pan(ogs2_engine_audio(e),
+                                OGS2_AUDIO_BGM, 0) == -10000);
+      ogs2_engine_free(e); }
+    { CO_ENGINE("M0");
+      ogs2_engine_update(e, 1000);
+      CHECK(!ogs2_engine_msg_active(e)); /* dx=dy=0 照常阻塞 */
+      ogs2_engine_tap(e, 400, 300);
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_msg_active(e));
+      ogs2_engine_free(e); }
+    { CO_ENGINE("M1");
+      ogs2_engine_update(e, 16);
+      ogs2_engine_update(e, 100);
+      CHECK(ogs2_engine_msg_active(e));
+      CHECK(px_at(ogs2_engine_frame(e), 0, 0) == 0xf800);
+      ogs2_engine_free(e); }
+    { CO_ENGINE("N0");
+      ogs2_engine_update(e, 16);
+      ogs2_engine_update(e, 16); /* 首帧返回即不挂死 */
+      (void)ogs2_engine_frame(e);
+      ogs2_engine_free(e); }
+    { CO_ENGINE("U0");
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_menu_active(e));
+      ogs2_engine_tap(e, 98, 115);
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_menu_active(e)); /* 负宽不命中 */
+      ogs2_engine_free(e); }
+    { CO_ENGINE("B0"); /* SYSG600 缺失: 不进入 BOOK 直达 MSG */
+      size_t need = 0, written = 0;
+      uint8_t *save;
+      ogs2_engine_update(e, 16);
+      CHECK(ogs2_engine_msg_active(e));
+      CHECK(ogs2_engine_save(e, NULL, 0, &need) == OGS2_OK);
+      save = (uint8_t *)malloc(need);
+      CHECK(ogs2_engine_save(e, save, need, &written) == OGS2_OK);
+      CHECK(save[900 + 0x5154] == 0);              /* slot0 名空 */
+      CHECK(save[900 + 0x5154 + 0xCC] == 0);       /* slot1 名空 */
+      CHECK(save[900 + 0x5154 + 3 * 0xCC] == 0);   /* slot3 名空 */
+      free(save);
+      ogs2_engine_free(e); }
+    { ogs2_engine *e = ogs2_engine_new();
+      CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak_book,
+                                lpak_book) == OGS2_OK);
+      CHECK(ogs2_engine_start_script(e, "B0") == OGS2_OK);
+      ogs2_engine_update(e, 16);
+      for (i = 0; i < 60; i++) ogs2_engine_update(e, 16);
+      CHECK(!ogs2_engine_msg_active(e)); /* BOOK 等待中 */
+      ogs2_engine_free(e); }
+    { CO_ENGINE("X9");
+      ogs2_engine_update(e, 16);
+      (void)ogs2_engine_frame(e);
+      CHECK(ogs2_engine_msg_active(e));
+      ogs2_engine_free(e); }
+#undef CO_ENGINE
+#undef CO_SCRIPT
+#undef CO_END
+#undef CO_PAUSE
+#undef CO_MSG
+#undef CO_BG
+#undef CO_RESET
+    for (k = 0; k < 14; k++) free(scw[k]);
+    free(bg); free(red); free(atlas); free(strip); free(wav);
+    free(sys610); free(sys600); free(pak); free(pak_book);
+}
+
 int main(int argc, char **argv)
 {
+    test_cold_opcode_engine();
     test_cold_audio_save();
     test_auto_backlog();
     test_dialog_audit();
