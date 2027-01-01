@@ -456,7 +456,7 @@ static void test_data_write(void)
     CHECK(rd32(buf + 0x338) == 0);
     CHECK(900 + 0x5AC4 + rd32(buf + 0x33C) + rd32(buf + 0x340) == need);
     st = buf + 900;
-    CHECK(rd16(st) == 0xFFFF && rd16(st + 2) == 0xFFFF);
+    CHECK(rd16(st) == 0 && rd16(st + 2) == 0xFFFF); /* BTN_EN 未开 */
     CHECK(rd16(st + 4) >= 2026 && rd16(st + 6) >= 1 && rd16(st + 6) <= 12);
     CHECK((int32_t)rd32(st + 0x10) == 0);       /* 章节 V50 */
     CHECK(rd32(st + 0x94) == 1);                /* 当前帧 ip=MSG 后 */
@@ -503,14 +503,15 @@ static uint8_t *build_data_file(size_t *out_len)
     /* 当前帧: TMAIN ip1（首条 MSG 后），IF 深度 1，GOSUB 单槽 ip2 */
     wr32(st + 0x94 + 0, 1);
     wr32(st + 0x94 + 0x10, 2);
-    wr32(st + 0x94 + 0x14, 1);
-    wr32(st + 0x94 + 0x28, 1);
-    wr32(st + 0x94 + 0x2C, 42);
+    wr32(st + 0x94 + 0x14, 64); /* GOSUB 返回字节偏移（指令2） */
+    wr32(st + 0x94 + 0x28, 2);
+    wr32(st + 0x94 + 0x2C, 1);  /* IF 栈项=taken（外层命中） */
+    wr32(st + 0x94 + 0x30, 0);  /* 内层未命中 */
     memcpy(st + 0x94 + 0x470, "TMAIN", 5);
     wr32(st + 0x561C, 1);                        /* GOSUB 深度 */
     /* 未知区哨兵：帧 +4 字节偏移/+0x480 文本、窗口状态、过期
        GOSUB 槽、字体名——模板保留回写断言 */
-    wr32(st + 0x94 + 4, 1096);
+    wr32(st + 0x94 + 4, 32);     /* ip 字节偏移（指令1） */
     wr32(st + 0x94 + 8, 14);
     wr32(st + 0x94 + 0xC, 1016);
     memcpy(st + 0x94 + 0x480, "FRAMETEXT", 10);
@@ -543,11 +544,11 @@ static uint8_t *build_data_file(size_t *out_len)
     wr32(vs + 50 * 4, 7);
     wr32(vs + 123 * 4, (uint32_t)-999);
     memcpy(vs + 20000 + 3 * 128, "STRVAL", 7);
-    /* backlog：2 条原位槽0/1，环索引=最新槽号 1 */
-    wr32(bl, 1);
-    memcpy(bl + 4, "FIRST", 6);
-    memcpy(bl + 4 + 384, "NAME1", 6);
-    memcpy(bl + 4 + 424, "SECOND", 7);
+    /* backlog：2 条在槽4/5（环=5，前有空洞），读档压实到 0/1 */
+    wr32(bl, 5);
+    memcpy(bl + 4 + 4 * 424, "FIRST", 6);
+    memcpy(bl + 4 + 4 * 424 + 384, "NAME1", 6);
+    memcpy(bl + 4 + 5 * 424, "SECOND", 7);
     vs_seg = enc_seg(vs, 84000, 0, &vs_len);
     bl_seg = enc_seg(bl, 84804, 1, &bl_len);
     file = (uint8_t *)calloc(1, 900 + 0x5AC4 + vs_len + bl_len);
@@ -605,7 +606,8 @@ static void test_data_read(void)
     st = buf + 900;
     CHECK((int32_t)rd32(st + 0x10) == 7);
     CHECK(rd32(st + 0x94) == 1);
-    CHECK(rd32(st + 0x94 + 0x28) == 1 && rd32(st + 0x94 + 0x2C) == 42);
+    CHECK(rd32(st + 0x94 + 0x28) == 2 && rd32(st + 0x94 + 0x2C) == 1 &&
+          rd32(st + 0x94 + 0x30) == 0);
     CHECK((int32_t)rd32(st + 0x561C) == 1);
     CHECK(memcmp(st + 0x554 + 0x470, "TMAIN", 5) == 0);
     CHECK(memcmp(st + 0x5704, "BGMX", 5) == 0);
@@ -616,11 +618,13 @@ static void test_data_read(void)
     CHECK(memcmp(st + 0x57A4, "SEX", 4) == 0);
     CHECK(memcmp(st + 0x5934, "VOX", 4) == 0);
     CHECK(rd32(buf + 0x338) == 0);
-    CHECK(need == len); /* 回写同长 */
-    /* 逐字节一致（日期 12B 除外：回写为当前时间） */
-    CHECK(memcmp(buf, file, 900 + 4) == 0);
-    CHECK(memcmp(buf + 900 + 16, file + 900 + 16, len - 900 - 16) == 0);
-    CHECK(rd32(st + 0x94 + 4) == 1096);          /* 帧字节偏移保留 */
+    /* 头+结构体逐字节一致（标志/日期 16B 除外：读档清 BTN_EN、
+       回写当前时间）；backlog 读档压实后段内容与原文件不同 */
+    CHECK(rd16(st) == 0 && rd16(st + 2) == 0xFFFF);
+    CHECK(memcmp(buf, file, 0x338) == 0 &&
+          memcmp(buf + 0x344, file + 0x344, 900 - 0x344) == 0);
+    CHECK(memcmp(buf + 900 + 16, file + 900 + 16, 0x5AC4 - 16) == 0);
+    CHECK(rd32(st + 0x94 + 4) == 32);            /* 帧字节偏移 */
     CHECK(memcmp(st + 0x94 + 0x480, "FRAMETEXT", 10) == 0);
     CHECK(memcmp(st + 0x5624, "WINSTATE", 9) == 0);
     CHECK(memcmp(st + 0x5154, "BGIMG", 6) == 0); /* 加载失败不丢名 */

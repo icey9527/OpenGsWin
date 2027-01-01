@@ -58,6 +58,17 @@ int ogs2_audio_playing_chan(const ogs2_audio *audio, ogs2_audio_kind kind, int c
 void ogs2_audio_fade_chan(ogs2_audio *audio, ogs2_audio_kind kind, int chan,
                           int is_pan, int target, int dur_ms);
 int ogs2_audio_chan_vol(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
+/* 只登记槽 pan/vol 不改可听值（原版 skip 中淡变 FUN_0040e720/e990：
+   目标入槽、另一字段清零、无 setter 调用）；下一次淡变以槽值为起点。
+   pan 为混音器单位（BGM 已乘 10）。 */
+void ogs2_audio_set_chan_slot(ogs2_audio *audio, ogs2_audio_kind kind,
+                              int chan, int pan, int vol);
+/* 滑杆预览音：占 UI 通道，但增益按 cfg_kind 的 cfg 音量（原版
+   BGM SSE004 判 cfg24/语音 SYSTEM002 判 cfg26/SE SSE004 判 cfg25，
+   FUN_00417c30）；启用开关由引擎按类别判。 */
+ogs2_err ogs2_audio_play_preview(ogs2_audio *audio,
+                                 ogs2_audio_kind cfg_kind,
+                                 const uint8_t *data, size_t size);
 int ogs2_audio_chan_pan(const ogs2_audio *audio, ogs2_audio_kind kind, int chan);
 
 /* 渲染 frames 帧立体声到 out（2*frames 个 int16），无声填 0。 */

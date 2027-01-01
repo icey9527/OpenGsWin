@@ -5896,8 +5896,134 @@ static void test_cold_fx(void)
 #undef CF_EFFECT
 }
 
+/* 冷门审计 D 组：BGM pak 声像 x10、SE_WAIT 完成清登记槽、
+   菜单等待中存档回退 MENU_INIT 读档重演。 */
+static uint8_t *cold_wav(size_t *out)
+{
+    size_t frames = 44100, bytes = frames * 2, i;
+    uint8_t *b = (uint8_t *)calloc(1, 44 + bytes);
+    memcpy(b, "RIFF", 4); memcpy(b + 8, "WAVEfmt ", 8);
+    memcpy(b + 36, "data", 4);
+    b[16] = 16;                         /* fmt size */
+    b[20] = 1; b[22] = 1;               /* PCM mono */
+    b[24] = 0x44; b[25] = 0xAC;         /* 44100 */
+    b[28] = 0x88; b[29] = 0x58; b[30] = 0x01;
+    b[32] = 2; b[34] = 16;
+    b[40] = (uint8_t)bytes; b[41] = (uint8_t)(bytes >> 8);
+    b[42] = (uint8_t)(bytes >> 16);
+    b[4] = (uint8_t)(36 + bytes); b[5] = (uint8_t)((36 + bytes) >> 8);
+    b[6] = (uint8_t)((36 + bytes) >> 16);
+    for (i = 0; i < frames; i++) {
+        int16_t s = (i % 100 < 50) ? 8000 : -8000;
+        b[44 + i * 2] = (uint8_t)s; b[45 + i * 2] = (uint8_t)(s >> 8);
+    }
+    *out = 44 + bytes;
+    return b;
+}
+static void test_cold_audio_save(void)
+{
+    const char *strs[] = {"BGMX", "SEX", "HELLO", "ATLAS", "LABEL", "DESC"};
+    uint32_t ops[16];
+    tbuf bodies[16];
+    int n, i;
+    uint8_t *scw_a, *scw_m, *wav, *pak, *atlas;
+    size_t l_a, l_m, l_wav, lpak, latlas;
+    pak_entry_in entries[5];
+    ogs2_engine *e;
+    size_t need = 0, written = 0;
+    uint8_t *save;
+
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 157; tb_arg_str(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 500);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 160; tb_arg_str(&bodies[n], 1); tb_arg_int(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 1); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0); n++;
+    ops[n] = 159; tb_arg_int(&bodies[n], 2); n++;      /* SE_WAIT 2 */
+    ops[n] = 103; tb32(&bodies[n], 2); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_a = make_scw(ops, bodies, n, strs, 6, &l_a);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL;
+                              bodies[i].len = bodies[i].cap = 0; }
+    memset(bodies, 0, sizeof(bodies)); n = 0;
+    ops[n] = 172; tb_arg_int(&bodies[n], 0x10000000); n++; /* MENU_INIT 矩形命中 */
+    ops[n] = 175; tb_arg_str(&bodies[n], 3); n++;      /* MENU_BG atlas */
+    ops[n] = 177; tb_arg_int(&bodies[n], 2);
+    tb_arg_int(&bodies[n], 100); tb_arg_int(&bodies[n], 100);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 30);
+    tb_arg_int(&bodies[n], 0); tb_arg_int(&bodies[n], 0);
+    tb_arg_int(&bodies[n], 80); tb_arg_int(&bodies[n], 0);
+    tb_arg_str(&bodies[n], 4); tb_arg_str(&bodies[n], 5); n++;
+    ops[n] = 173; n++;                                 /* MENU_FREE */
+    ops[n] = 174; tb_arg_int(&bodies[n], 0); n++;      /* MENU_RUN */
+    ops[n] = 103; tb32(&bodies[n], 2); tb32(&bodies[n], 0xFFFFFFFFu); n++;
+    ops[n] = 2; n++;
+    scw_m = make_scw(ops, bodies, n, strs, 6, &l_m);
+    for (i = 0; i < n; i++) free(bodies[i].d);
+    wav = cold_wav(&l_wav);
+    atlas = make_grp_solid(1000, 600, 32, 255, 0, 255, 255, &latlas);
+    entries[0] = (pak_entry_in){"CAUD", scw_a, l_a};
+    entries[1] = (pak_entry_in){"CMENU", scw_m, l_m};
+    entries[2] = (pak_entry_in){"BGMX", wav, l_wav};
+    entries[3] = (pak_entry_in){"SEX", wav, l_wav};
+    entries[4] = (pak_entry_in){"ATLAS", atlas, latlas};
+    pak = make_pak(entries, 5, &lpak);
+
+    /* BGM 声像 pak 路径 x10；SE_WAIT 点按完成清登记槽 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_BGM, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_SE, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "CAUD") == OGS2_OK);
+    ogs2_engine_update(e, 16);
+    CHECK(ogs2_audio_chan_pan(ogs2_engine_audio(e),
+                              OGS2_AUDIO_BGM, 0) == 5000);
+    CHECK(ogs2_audio_playing_chan(ogs2_engine_audio(e),
+                                  OGS2_AUDIO_SE, 2));
+    ogs2_engine_tap(e, 400, 300);       /* SE_WAIT 点按完成 */
+    ogs2_engine_update(e, 16);
+    CHECK(ogs2_engine_msg_active(e));
+    CHECK(ogs2_engine_save(e, NULL, 0, &need) == OGS2_OK);
+    save = (uint8_t *)malloc(need);
+    CHECK(ogs2_engine_save(e, save, need, &written) == OGS2_OK);
+    /* SE 槽2 登记已清（名空/loop0），BGM 槽0 保留脚本 pan500 */
+    CHECK(save[900 + 0x57A4 + 2 * 80] == 0);
+    CHECK(save[900 + 0x57A4 + 2 * 80 + 0x14] == 0);
+    CHECK(memcmp(save + 900 + 0x5704, "BGMX", 5) == 0);
+    free(save);
+    ogs2_engine_free(e);
+
+    /* 菜单等待中存档 -> 读档重演菜单而非越过 */
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_start_script(e, "CMENU") == OGS2_OK);
+    ogs2_engine_update(e, 16);
+    CHECK(ogs2_engine_menu_active(e));
+    CHECK(ogs2_engine_save(e, NULL, 0, &need) == OGS2_OK);
+    save = (uint8_t *)malloc(need);
+    CHECK(ogs2_engine_save(e, save, need, &written) == OGS2_OK);
+    ogs2_engine_free(e);
+    e = ogs2_engine_new();
+    CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+    CHECK(ogs2_engine_load(e, save, written) == OGS2_OK);
+    ogs2_engine_update(e, 16);
+    CHECK(ogs2_engine_menu_active(e));  /* 回退 INIT 重收集 */
+    { int x, y, w, h;
+      ogs2_engine_menu_chip_rect(e, 0, &x, &y, &w, &h);
+      ogs2_engine_hover(e, x + w / 2, y + h / 2);
+      (void)ogs2_engine_frame(e);
+      ogs2_engine_tap(e, x + w / 2, y + h / 2); }
+    for (i = 0; i < 60; i++) ogs2_engine_update(e, 16);
+    CHECK(!ogs2_engine_menu_active(e));
+    CHECK(ogs2_engine_msg_active(e));
+    free(save);
+    ogs2_engine_free(e);
+    free(scw_a); free(scw_m); free(wav); free(atlas); free(pak);
+}
 int main(int argc, char **argv)
 {
+    test_cold_audio_save();
     test_auto_backlog();
     test_dialog_audit();
     test_secondary_paths();

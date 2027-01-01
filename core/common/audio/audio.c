@@ -365,6 +365,39 @@ void ogs2_audio_fade_chan(ogs2_audio *a, ogs2_audio_kind kind, int chan,
     audio_unlock(a);
 }
 
+void ogs2_audio_set_chan_slot(ogs2_audio *a, ogs2_audio_kind kind,
+                              int chan, int pan, int vol)
+{
+    voice *v;
+    if (!a) return;
+    audio_lock(a);
+    v = chan_voice(a, kind, chan);
+    if (v) {
+        v->slot_pan = (float)(pan < -10000 ? -10000 : pan > 10000 ? 10000 : pan);
+        v->slot_vol = (float)vol;
+        /* 可听值不变，取消进行中的淡变步进（原版 flags 清零） */
+        v->pan_target = v->pan; v->pan_step = 0;
+        v->vol_target = v->vol_atten; v->vol_step = 0;
+    }
+    audio_unlock(a);
+}
+
+ogs2_err ogs2_audio_play_preview(ogs2_audio *a, ogs2_audio_kind cfg_kind,
+                                 const uint8_t *data, size_t size)
+{
+    voice *v; ogs2_err err;
+    if (!a || !data || size == 0) return OGS2_ERR_INVAL;
+    if (cfg_kind < 0 || cfg_kind > 2) return OGS2_ERR_RANGE;
+    audio_lock(a);
+    v = chan_voice(a, OGS2_AUDIO_SE, OGS2_AUDIO_UI_SE_CHAN);
+    if (!v) { audio_unlock(a); return OGS2_ERR_RANGE; }
+    /* voice.kind 决定 cfg 音量组，数组位置仍为 UI 独立通道 */
+    err = voice_start(v, cfg_kind, data, size, 0, 0, ++a->seq_counter,
+                      0, 0, 0);
+    audio_unlock(a);
+    return err;
+}
+
 int ogs2_audio_chan_vol(const ogs2_audio *a, ogs2_audio_kind kind, int chan)
 {
     voice *v; int r = 0;
