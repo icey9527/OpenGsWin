@@ -10,6 +10,8 @@
 
 存档在 exe 同目录 `saves/`，原版格式，与 PC 原版互通。
 
+GsWin5 游戏（DataPack5 包，如外传）同样支持：pak 放法同上（平铺或 `game/<游戏名>/` + `game.ini`，入口脚本缺省 `SysEntry`，编码缺省 CP936，ini 可改），多包按资源根低→高、根内文件名字序加载。存档在 `saves/[游戏存档子目录/]SAVE/`：`data%03d.sav`（快存为 `data127.sav`）+ `SysFlag.dat`/`SysEnv.dat`/`SysMsgFlag.dat`，存档时与退出/切游戏时写，启动时读回。文字靠 `font.atlas` 图集在帧内绘制，无图集时为占位方块（不叠系统字体）。Tab 面板与快捷键（F1/F2/F3/A/K/S/L/T/F7/Ctrl 按住快进）同 GsWin2 编号分发到 GsWin5 后端；当前时机不可用的命令会底部提示，不推进游戏。
+
 文字用系统自带黑体（SimHei，缺失回退微软雅黑/MS Gothic）绘制，不用自备字体。有 `chs.pak` 时编码自动切 CP936，无则 CP932；手动改过后记住你的选择。
 
 命令行（在 cmd/PowerShell 里运行，输出打到控制台）：`--list-games` 列出扫到的游戏，`--game <id>` 直接启动指定游戏，`--game-dir <目录>` 额外指定资源根，`--frames <N>` 跑 N 帧后退出（冒烟测试）。
