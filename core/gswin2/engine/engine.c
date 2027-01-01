@@ -2580,6 +2580,12 @@ static int open_title_a(ogs2_engine *eng, int save_mode)
     }
     has_strip = load_image(eng, &img_strip,
                            (const uint8_t *)SYSG_TITLE_A_STRIP, 7, NULL);
+    if (!has_strip) { /* 原版 100/101/103/102 任一失败不进入 */
+        ogs2_image_free(&img_bg);
+        ogs2_image_free(&img_atlas);
+        ogs2_image_free(&img_strip);
+        return 0;
+    }
     ogs2_image_free(&eng->title_bg); eng->title_bg = img_bg;
     eng->has_title_bg = 1;
     ogs2_image_free(&eng->title_atlas); eng->title_atlas = img_atlas;
@@ -3256,6 +3262,8 @@ static void handle_stub(ogs2_engine *eng, const ogs2_vm_event *ev)
     case 177: { /* MENU_BTN: N,x,y,w,h,(srcX,srcY)*N,标签,[说明文] */
         chip *c;
         int n = ev->args[0], i;
+        if (n < 0 || n > 10)
+            break; /* 原版 FUN_00406d20 越界不登记不占索引 */
         if (eng->chip_count >= MAX_CHIPS || ev->arg_count < 5)
             break;
         c = &eng->chips[eng->chip_count];
@@ -5895,9 +5903,9 @@ int ogs2_engine_backlog_hover(const ogs2_engine *eng)
 
 /* 画一段文本（原版：18pt=24px、步进全角24/半角12、行高26、
 每行21全角、每页4行、阴影(+2,+2)）。shown 只计显示字符。 */
-static int draw_text_run_alpha(ogs2_engine *eng, const uint8_t *text,
+static int draw_text_run_alpha_ex(ogs2_engine *eng, const uint8_t *text,
 size_t len, size_t start, size_t shown, int x0, int y0, uint16_t color,
-int alpha)
+int alpha, int no_shadow, int no_line_cap, int single_line)
 {
 size_t pos = 0, count = 0;
 int cx = 0, cy = 0, units = 0; /* 行寬單位半角1/全角2 */
@@ -5914,6 +5922,7 @@ count++;
 if (count <= start)
 continue; /* 分页：本页之前的字符不清屏不画 */
 if (key == '\n') {
+if (single_line) break; /* MENU 说明文原版单行直画 */
 cx = 0;
 units = 0;
 cy++;
@@ -5929,13 +5938,14 @@ int step = half ? 12 : 24;
 if (units >= 41 &&
     !(units < 43 &&
       (half || ogs2_text_is_kinsoku(eng->settings.encoding, key)))) {
+if (single_line) break;
 cx = 0;
 units = 0;
 cy++;
 }
-if (cy >= 4)
-break; /* 每页 4 行（含名字行） */
-if (eng->settings.text_shadow && alpha >= 255)
+if (cy >= 4 && !no_line_cap)
+break; /* 每页 4 行（含名字行）；backlog 原版无上限 */
+if (!no_shadow && eng->settings.text_shadow && alpha >= 255)
 ogs2_text_draw_glyph(&eng->fb, eng->atlas, key,
 x0 + cx + 2, y0 + cy * 26 + 2,
 step, 24, ogs2_rgb565(32, 32, 32));
@@ -5948,6 +5958,13 @@ units += half ? 1 : 2;
 return cy + 1;
 }
 
+static int draw_text_run_alpha(ogs2_engine *eng, const uint8_t *text,
+size_t len, size_t start, size_t shown, int x0, int y0, uint16_t color,
+int alpha)
+{
+    return draw_text_run_alpha_ex(eng, text, len, start, shown, x0, y0,
+                                  color, alpha, 0, 0, 0);
+}
 static int draw_text_run(ogs2_engine *eng, const uint8_t *text, size_t len,
 size_t start, size_t shown, int x0, int y0, uint16_t color)
 {
@@ -5964,7 +5981,19 @@ static void draw_choice_text(ogs2_engine *eng, const uint8_t *text,
                              int factor, uint16_t color, int alpha)
 {
     int dw = rw * factor / 256, dh = rh * factor / 256;
-    int tx = (rw - 24 * (int)len / 2) / 2; /* 原版居中公式 */
+    /* 原版居中用处理后文本长（控制码已剥除，FUN_004151b0） */
+    size_t vlen = 0, vp = 0;
+    int tx;
+    while (vp < len) {
+        size_t adv = 1;
+        uint32_t k = ogs2_text_decode_next(eng->settings.encoding,
+                                           text + vp, len - vp, &adv);
+        vp += adv ? adv : 1;
+        if (vp < len && ogs2_text_is_control(k, text[vp])) { vp++; continue; }
+        if (k == '\n' || k == '\r') continue;
+        vlen += adv ? adv : 1;
+    }
+    tx = (rw - 24 * (int)vlen / 2) / 2; /* 原版居中公式 */
     int ty = (rh - 24) / 2;
     int cx = rx + (rw - dw) / 2 + tx * factor / 256;
     int cy = ry + (rh - dh) / 2 + ty * factor / 256;
@@ -5981,10 +6010,18 @@ static void draw_choice_text(ogs2_engine *eng, const uint8_t *text,
             pos++;
             continue;
         }
+        if (key == '\n' || key == '\r')
+            continue; /* 原版 FUN_00415280 跳过不推进 */
         {
             int step = (key < 0x80 ? 12 : 24) * factor / 256;
+            int sh = 2 * factor / 256;
             if (step < 1)
                 step = 1;
+            /* 原版 FUN_004153e0 阴影开关9: (+2,+2) 0xff202020 先画 */
+            if (eng->settings.text_shadow && alpha >= 255)
+                ogs2_text_draw_glyph(&eng->fb, eng->atlas, key,
+                                     cx + sh, cy + sh, step, cell_h,
+                                     ogs2_rgb565(32, 32, 32));
             ogs2_text_draw_glyph_alpha(&eng->fb, eng->atlas, key, cx, cy,
                                        step, cell_h, color, alpha);
             cx += step;
@@ -6042,13 +6079,13 @@ static void draw_title_a(ogs2_engine *eng)
         if (!eng->save_info_cb ||
             !eng->save_info_cb(eng->save_user, slot, &info) || !info.exists)
             continue;
-        if (eng->has_title_strip && info.chapter >= 0 && info.chapter < 28)
+        if (eng->has_title_strip) /* 章节钳 0..27 原版必画 */
             /* 章节条 SYSG103 色键（FUN_00418c40 mode 0x10000000），
                旧实现不透明，条外背景色整块盖面板 */
             ogs2_fb_blit_rect_key(&eng->fb, &eng->title_strip,
                                   col ? 456 : 143, 158 + 34 * row,
-                                  chapter_xy[info.chapter][0],
-                                  chapter_xy[info.chapter][1], 116, 26);
+                                  chapter_xy[info.chapter < 0 ? 0 : info.chapter > 27 ? 27 : info.chapter][0],
+                                  chapter_xy[info.chapter < 0 ? 0 : info.chapter > 27 ? 27 : info.chapter][1], 116, 26);
         {
             int bx = col ? 580 : 264, by = 160 + 34 * row;
             int fields[5];
@@ -6390,9 +6427,9 @@ desc = (const uint8_t *)eng->menu_default_desc;
 desc_len = eng->menu_default_desc_len;
 }
 if (desc)
-draw_text_run(eng, desc, desc_len, 0, (size_t)-1,
+draw_text_run_alpha_ex(eng, desc, desc_len, 0, (size_t)-1,
 mode ? 60 : 235, mode ? 525 : 500,
-ogs2_rgb565(250, 250, 250));
+ogs2_rgb565(250, 250, 250), 255, 1, 1, 1); /* 单行无阴影 */
 }
 if (lower && eng->has_menu_atlas && eng->thumb_count > 0 && !eng->waiting_title && !eng->waiting_book && !eng->book_retained) {
 for (i = 0; i < eng->thumb_count; i++)
@@ -6409,7 +6446,8 @@ if (a > 255)
 a = 255;
 /* 状态0普通图 + 状态1悬停图交叉淡化（源坐标见 book_src） */
 blit_rect_alpha_global_or_key(&eng->fb, &eng->book_atlas, r[0], r[1],
-book_src[i][0], book_src[i][1], r[2], r[3], 255 - a);
+book_src[i][0], book_src[i][1], r[2], r[3],
+eng->book_alpha[i] >= 256 ? 0 : 256 - eng->book_alpha[i] > 255 ? 255 : 256 - eng->book_alpha[i]); /* 原版状态0 alpha=256-c */
 if (a > 0)
 blit_rect_alpha_global_or_key(&eng->fb, &eng->book_atlas, r[0], r[1],
 book_src[i][0], book_src[i][1] - r[3], r[2], r[3], a);
@@ -6464,13 +6502,13 @@ if (eng->sysg400_active && eng->has_sysg400) {
 int si;
 ogs2_fb_blit(&eng->fb, &eng->sysg400, 0, 0); /* 鉴赏背景不透明 */
 if (eng->has_sysg401 == 1) {
-/* 已解锁图块 alpha-test 贴；悬停/衰减中再加算贴
+/* 已解锁图块逐像素 alpha 贴（mode 0x20）；悬停/衰减中再加算贴
    （模式 0x122，alpha=脉冲） */
 for (si = 0; si < 20; si++) {
 const int *c = sysg_chips[si];
 if (!eng->sysg_unlocked[si])
 continue;
-blit_rect_alpha_test_or_key(&eng->fb, &eng->sysg401, c[0], c[1],
+blit_rect_alpha_or_key(&eng->fb, &eng->sysg401, c[0], c[1], /* mode0x20逐像素alpha */
 c[4], c[5], c[2], c[3]);
 if (eng->sysg_pulse[si] > 0)
 ogs2_fb_blit_rect_add(&eng->fb, &eng->sysg401, c[0], c[1],
@@ -6801,7 +6839,8 @@ alpha);
 }
 /* glow 压在文字之上加算（原版层序：底图->文字->SYSG003 光晕） */
 if (effect_enabled(eng) && ci < 6 && eng->choice_glow_arr[ci] > 0 &&
-eng->choice_glow_state == 1)
+eng->choice_glow_state == 1 &&
+(!eng->choice_exiting || ci == eng->choice_exit_sel)) /* 退出仅选中肢光晕 */
 ogs2_fb_blit_scaled_add(&eng->fb, &eng->choice_glow, dx, dy, dw, dh,
 eng->choice_glow_arr[ci] > 255 ? 255 : eng->choice_glow_arr[ci]);
 }
@@ -6830,9 +6869,9 @@ if (bi < 0)
 continue;
 col = shown == eng->backlog_hover ? ogs2_rgb565(255, 98, 98)
                                   : ogs2_rgb565(255, 255, 255);
-draw_text_run(eng, (const uint8_t *)eng->backlog[bi].text,
+draw_text_run_alpha_ex(eng, (const uint8_t *)eng->backlog[bi].text,
 strlen(eng->backlog[bi].text), 0, (size_t)-1,
-x0, 64 + shown * 104, col);
+x0, 64 + shown * 104, col, 255, 1, 1, 0); /* 原版无阴影无行数上限 */
 }
 if (eng->backlog_img_state == 1) {
 int up_state = 0, down_state = 0;

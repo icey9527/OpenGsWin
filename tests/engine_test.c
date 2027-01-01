@@ -3521,7 +3521,7 @@ static void test_ui_state_machine(void)
     uint8_t *scw_msg, *scw_menu, *scw_book, *scw_choice, *scw_onkey;
     size_t l_msg, l_menu, l_book, l_choice, l_onkey, lbg, latlas, lpak;
     uint8_t *bg, *atlas, *pak;
-    pak_entry_in entries[16];
+    pak_entry_in entries[17];
 #define UI_RESET() do { for (i = 0; i < n; i++) { free(bodies[i].d); \
     bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; } n = 0; } while (0)
     memset(bodies, 0, sizeof(bodies));
@@ -3607,7 +3607,8 @@ static void test_ui_state_machine(void)
     entries[13] = (pak_entry_in){"SYSG610", bg, lbg};
     entries[14] = (pak_entry_in){"SYSG600", atlas, latlas};
     entries[15] = (pak_entry_in){"SYSG400", bg, lbg};
-    pak = make_pak(entries, 16, &lpak);
+    entries[16] = (pak_entry_in){"SYSG103", atlas, latlas};
+    pak = make_pak(entries, 17, &lpak);
 
     /* TITLE_A/B + SYSG500 互切/光标保留/存后停留/滑杆门控 */
     {
@@ -4184,7 +4185,7 @@ static void test_secondary_paths(void)
     size_t lbg, latlas, lidx;
     uint8_t *pak;
     size_t lpak;
-    pak_entry_in entries[16];
+    pak_entry_in entries[17];
 
     memset(bodies, 0, sizeof(bodies));
     /* TITLE: MSG */
@@ -4271,7 +4272,8 @@ static void test_secondary_paths(void)
     entries[13] = (pak_entry_in){"SYSG610", bg, lbg};
     entries[14] = (pak_entry_in){"SYSG600", atlas, latlas};
     entries[15] = (pak_entry_in){"SYSG400", bg, lbg};
-    pak = make_pak(entries, 16, &lpak);
+    entries[16] = (pak_entry_in){"SYSG103", atlas, latlas};
+    pak = make_pak(entries, 17, &lpak);
 
     /* 无文件冷启动：switches[0]=0、G60=1、G51-55 本地时间范围 */
     {
@@ -4518,7 +4520,7 @@ static void test_lifecycle2(void)
     int n, i;
     uint8_t *scw_title, *scw_main, *scw_other, *bg, *atlas, *pak;
     size_t lt, lmain, lother, lbg, latlas, lpak;
-    pak_entry_in entries[9];
+    pak_entry_in entries[10];
 
     memset(bodies, 0, sizeof(bodies));
     n = 0; /* TITLE: MSG -> JUMP_SCR TITLE（重入） */
@@ -4550,7 +4552,8 @@ static void test_lifecycle2(void)
     entries[6] = (pak_entry_in){"SYSG300", bg, lbg};
     entries[7] = (pak_entry_in){"SYSG301", atlas, latlas};
     entries[8] = (pak_entry_in){"SYSG500", atlas, latlas};
-    pak = make_pak(entries, 9, &lpak);
+    entries[9] = (pak_entry_in){"SYSG103", atlas, latlas};
+    pak = make_pak(entries, 10, &lpak);
 
     /* 冷启动 engine_start 入口 TITLE：cfg13/15 清、G50 不误清 */
     {
