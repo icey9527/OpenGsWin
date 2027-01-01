@@ -37,7 +37,8 @@ import java.util.List;
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("opengswin"); }
 
-    private native void nativeInit(String[] roots, String[] flats, String saveBase);
+    private native void nativeInit(String[] roots, String[] flats,
+                                   String saveBase, String cfgPath);
     private native void nativeRescan();
     private native void nativeUpdate(int dtMs);
     private native int nativeFrame(short[] pixels);
@@ -110,11 +111,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         } catch (Exception ignored) {}
     }
+    /* 只改 menu_language 一行，保留 native 写的编码/速度/
+       缩放/音量等键（旧实现整文件覆盖会把它们全抹掉） */
     private void saveShellCfg() {
         try {
+            StringBuilder sb = new StringBuilder();
+            boolean done = false;
+            try {
+                FileInputStream in = new FileInputStream(cfgFile);
+                byte[] buf = new byte[4096];
+                int n = in.read(buf); in.close();
+                String text = new String(buf, 0, Math.max(0, n), "UTF-8");
+                for (String line : text.split("\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("menu_language=")) {
+                        sb.append("menu_language=")
+                          .append(LANG_CODES[menuLang]).append("\n");
+                        done = true;
+                    } else if (t.length() > 0) {
+                        sb.append(t).append("\n");
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (!done) {
+                if (sb.length() == 0)
+                    sb.append("# OpenGsWin shell settings\n");
+                sb.append("menu_language=")
+                  .append(LANG_CODES[menuLang]).append("\n");
+            }
             FileOutputStream out = new FileOutputStream(cfgFile);
-            out.write(("# OpenGsWin shell settings\nmenu_language="
-                + LANG_CODES[menuLang] + "\n").getBytes("UTF-8"));
+            out.write(sb.toString().getBytes("UTF-8"));
             out.close();
         } catch (Exception ignored) {}
     }
@@ -161,7 +187,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         /* 尽量建好 Documents 目录方便用户拷 pak（无权限时静默） */
         new File(ext + "/Documents/OpenGsWin/game").mkdirs();
         nativeInit(roots.toArray(new String[0]),
-                   flats.toArray(new String[0]), saveBase);
+                   flats.toArray(new String[0]), saveBase,
+                   cfgFile.getAbsolutePath());
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] perms,

@@ -289,6 +289,9 @@ static int system_write_cb(void *user, const uint8_t *data, size_t size)
         return 0;
     }
     fclose(f);
+    /* 原版设置画面改速度/音量走此回调落 System.sav，同步刷新
+       cfg 六项，防 cfg 旧值重启时盖掉原版设置的新值 */
+    shell_settings_save(sh);
     return 1;
 }
 
@@ -541,34 +544,38 @@ static NSString *decode_ini_name(const char *name)
     return s;
 }
 
-/* 移植壳设置持久化：编码/缩放/全屏/菜单语言不在原版
-   System.sav 格式内（原版 config 未定位这几项，硬塞会破坏
-   PC 互通），放存档目录旁 opengswin.cfg；兼容读旧
-   opengswin.ini（逐键兜底，cfg 优先），写一律 cfg。
-   音量/文字速度/阴影走 System.sav 原版字段。
+/* 移植壳设置持久化：六项（编码/速度/缩放/全屏/音量/菜单
+   语言）放每游戏存档目录 opengswin.cfg，重启读回且优先于
+   System.sav；速度/音量另镜像 System.sav config 260/268
+   保 PC 互通（原版设置改动经 system_write_cb 同步 cfg）。
+   兼容读旧 opengswin.ini（逐键兜底，cfg 优先），写一律 cfg。
    返回 bit0=有手动编码记录（优先于 chs 默认 CP936 与 ini 编码）。 */
 static void shell_settings_apply_text(shell *sh, const char *text,
                                       int *have_encoding)
 {
-    char buf[32];
+    ogs_shell_cfg cfg;
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
-    int v;
-    v = ogs_cfg_get_int(text, "encoding", -1);
-    if (v >= 0 && v <= 2) {
-        st->encoding = (ogs2_text_encoding)v;
+    ogs_shell_cfg_init(&cfg);
+    ogs_shell_cfg_parse(text, &cfg);
+    if (cfg.encoding >= 0) {
+        st->encoding = (ogs2_text_encoding)cfg.encoding;
         *have_encoding = 1;
         sh->encoding_manual = 1;
     }
-    v = ogs_cfg_get_int(text, "scale", -1);
-    if (v == OGS2_SCALE_INTEGER || v == OGS2_SCALE_FIT)
-        st->scale = v;
-    v = ogs_cfg_get_int(text, "fullscreen", -1);
-    if (v >= 0) {
-        sh->saved_fullscreen = v != 0;
+    if (cfg.text_speed_level >= 0) {
+        st->text_speed_level = cfg.text_speed_level;
+        st->text_speed = cfg.text_speed_level * 20;
+    }
+    if (cfg.scale >= 0)
+        st->scale = (ogs2_scale_mode)cfg.scale;
+    if (cfg.volume >= 0)
+        st->volume = cfg.volume;
+    if (cfg.fullscreen >= 0) {
+        sh->saved_fullscreen = cfg.fullscreen;
         sh->saved_fullscreen_valid = 1;
     }
-    if (ogs_cfg_get(text, "menu_language", buf, sizeof(buf)))
-        sh->menu_language = ogs_menu_lang_from_code(buf);
+    if (cfg.menu_language >= 0)
+        sh->menu_language = cfg.menu_language;
 }
 
 static int shell_settings_load(shell *sh)
@@ -611,11 +618,22 @@ static void shell_settings_save(shell *sh)
     if (!f)
         return;
     st = ogs2_engine_settings(sh->eng);
-    if (sh->encoding_manual)
-        fprintf(f, "encoding=%d\n", (int)st->encoding);
-    fprintf(f, "scale=%d\nfullscreen=%d\nmenu_language=%s\n",
-            (int)st->scale, sh->fullscreen ? 1 : 0,
-            ogs_menu_lang_code(sh->menu_language));
+    {
+        ogs_shell_cfg cfg;
+        char text[512];
+        int n;
+        ogs_shell_cfg_init(&cfg);
+        if (sh->encoding_manual)
+            cfg.encoding = (int)st->encoding;
+        cfg.text_speed_level = st->text_speed_level;
+        cfg.scale = (int)st->scale;
+        cfg.volume = st->volume;
+        cfg.fullscreen = sh->fullscreen ? 1 : 0;
+        cfg.menu_language = sh->menu_language;
+        n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
+        if (n > 0)
+            fwrite(text, 1, (size_t)n, f);
+    }
     fclose(f);
 }
 
@@ -843,8 +861,9 @@ static void fill_rect(uint16_t *fb, int x, int y, int w, int h,
 }
 
 /* Tab 面板调整：dir=-1/+1；返回 1 表示退出游戏。
-   编码/缩放/全屏/菜单语言持久化 opengswin.cfg，速度/音量写
-   System.sav 原版字段，改完即时生效并落盘。 */
+   六项（编码/速度/缩放/全屏/音量/菜单语言）持久化
+   opengswin.cfg，速度/音量另镜像 System.sav 原版字段，
+   改完即时生效并落盘。 */
 static int menu_adjust(shell *sh, int dir)
 {
     ogs2_settings *st = ogs2_engine_settings(sh->eng);
@@ -1609,8 +1628,8 @@ static void shell_toggle_fullscreen(shell *sh)
 
 static void apply_saved_fullscreen(shell *sh)
 {
-    if (g_window && sh->saved_fullscreen_valid && sh->saved_fullscreen &&
-        !sh->fullscreen)
+    if (g_window && sh->saved_fullscreen_valid &&
+        sh->fullscreen != sh->saved_fullscreen)
         shell_toggle_fullscreen(sh);
 }
 

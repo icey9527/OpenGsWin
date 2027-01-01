@@ -11,12 +11,30 @@
 存档画面、读档画面、回想、隐藏窗口、回标题、鉴赏、原版游戏设置、
 菜单语言、退出。
 
-## 菜单语言（桌面三端已接）
+## 设置存储（六项 opengswin.cfg，各端重启读回）
 
-默认中文，菜单语言项左右切换中文/日文/英文，即时生效，标题/标签/
-值/页脚随语言（字符串表 core/include/ogs_shell_cfg.h）。存存档目录
-旁 opengswin.cfg 的 menu_language=zh|ja|en，与编码/缩放/全屏同文件；
-兼容读旧 opengswin.ini（逐键兜底、cfg 优先），写一律 cfg。
+编码、文字速度、画面缩放、主音量、菜单语言、全屏（桌面）六项
+同存 opengswin.cfg（键 encoding / text_speed_level / scale /
+volume / menu_language / fullscreen，解析与格式化单源
+core/include/ogs_shell_cfg.h）。菜单里改完即时落盘，重启读回
+且优先于 System.sav；速度/音量另镜像原版 System.sav config
+260/268 保 PC 互通，原版设置画面改动经 system_write_cb 同步
+刷新 cfg。编码仅用户手动改过才写键，缺键按 chs.pak 自动
+CP936 > game.ini 编码 > 默认 CP932（GsWin5 默认 CP936）。
+
+- Windows/Mac/Linux：每游戏存档目录 opengswin.cfg（与
+  System.sav 同目录）；兼容读旧 opengswin.ini（逐键兜底、
+  cfg 优先），写一律 cfg。全屏菜单/F5/Alt+Enter（Mac 另
+  Cmd+F 与系统全屏通知）都落盘，启动按 cfg 进/退全屏。
+- iOS：Documents/opengswin.cfg 全局一份（GsWin5 无
+  System.sav，缩放/音量/编码靠它跨重启）；恒全屏不写
+  fullscreen 键，菜单无全屏项。
+- 安卓：外部文件目录 opengswin.cfg 全局一份，native 写
+  编码/速度/缩放/音量、Java 写菜单语言且保留其它键；
+  恒全屏（FLAG_FULLSCREEN）不写 fullscreen 键。
+
+菜单语言默认中文，切换中文/日文/英文即时生效，标题/标签/
+值/页脚随语言（字符串表同上头文件）。
 Linux/PortMaster 无系统字体，菜单中日文用嵌入子集位图字形
 （platform/linux/font_menu_cjk.h，tools/make_menu_font.py 从
 Noto Sans CJK 生成 20x20 1bpp），英文走原 ASCII 字形。
