@@ -50,6 +50,7 @@ jobs:
           cmake -B build/ps2 -S platform/ps2 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE=$PS2DEV/share/ps2dev.cmake
           cmake --build build/ps2 --parallel
+          mips64r5900el-ps2-elf-strip build/ps2/OpenGsWin.elf || true
           ls -la build/ps2/OpenGsWin.elf
           file build/ps2/OpenGsWin.elf || true
       - name: Package zip (ELF + font.atlas + README)
