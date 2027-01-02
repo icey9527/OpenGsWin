@@ -35,7 +35,7 @@
 #define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
 #define OGS2_IOS_SAVE_SLOTS 4
 
-@interface GameViewController () {
+@interface GameViewController () <UIGestureRecognizerDelegate> {
     ogs2_engine *_engine;
     ogs_backend *_backend5;  /* GsWin5 后端（NULL=GsWin2 模式） */
     BOOL _gswin5Active;
@@ -104,6 +104,7 @@
     int _maxTouches;
     NSTimer *_galleryHoldTimer; /* CG鉴赏长按计时（不用手势，见下） */
     BOOL _galleryHoldFired;
+    CGFloat _galleryTouchOffsetY; /* 长按按下时菜单滚动偏移 */
 }
 - (void)startAudio;
 - (void)stopAudio;
@@ -1667,6 +1668,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                                                       action:@selector(onCancel:)];
     [lp setMinimumPressDuration:0.45];
     [lp setCancelsTouchesInView:NO];
+    [lp setDelegate:self]; /* 菜单面板内触摸不参与主画面手势竞争 */
     [[self view] addGestureRecognizer:lp];
     [lp release];
     UITapGestureRecognizer *twoTap =
@@ -1674,6 +1676,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                                                 action:@selector(onCancel:)];
     [twoTap setNumberOfTouchesRequired:2];
     [twoTap setCancelsTouchesInView:NO];
+    [twoTap setDelegate:self];
     [[self view] addGestureRecognizer:twoTap];
     [twoTap release];
     /* 上/下滑在 touchesEnded 按位移判定滚轮 */
@@ -2845,10 +2848,13 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         /* 按钮按下立即送达：默认 delaysContentTouches 会拖住
            TouchDown，长按计时/按住快进都晚一拍 */
         [(UIScrollView *)_menuPanel setDelaysContentTouches:NO];
-        /* 滚动手势不得取消按钮触摸：长按 CG鉴赏时手指微动会让
-           scrollView 接管并给按钮发 TouchCancel，计时器被清、
-           松手只剩短按被未通关挡（真机点不了）。 */
-        [(UIScrollView *)_menuPanel setCanCancelContentTouches:NO];
+        /* canCancel 必须 YES：NO 时按钮几乎铺满面板，从按钮上
+           起手滑动被按钮吞掉、菜单经常滚不动（真机反馈）。
+           长按 CG鉴赏改靠 galleryTouchScrollCancel 保计时器：
+           滚动接管发 TouchCancel 不清计时，触发时核对偏移。 */
+        [(UIScrollView *)_menuPanel setCanCancelContentTouches:YES];
+        [(UIScrollView *)_menuPanel setShowsVerticalScrollIndicator:YES];
+        [(UIScrollView *)_menuPanel setAlwaysBounceVertical:YES];
         [_menuPanel setBackgroundColor:
             [UIColor colorWithRed:0.07 green:0.07 blue:0.11 alpha:0.94]];
         [[_menuPanel layer] setCornerRadius:10];
@@ -2926,8 +2932,10 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                     [cb addTarget:self action:@selector(galleryTouchDown)
                  forControlEvents:UIControlEventTouchDown];
                     [cb addTarget:self action:@selector(galleryTouchCancel)
-                 forControlEvents:UIControlEventTouchUpOutside |
-                                  UIControlEventTouchCancel];
+                 forControlEvents:UIControlEventTouchUpOutside];
+                    [cb addTarget:self
+                           action:@selector(galleryTouchScrollCancel)
+                 forControlEvents:UIControlEventTouchCancel];
                 }
                 [_menuPanel addSubview:cb];
                 [_menuCmdButtons addObject:cb];
@@ -2960,8 +2968,20 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
     }
+    /* 每次打开按当前窗口高重算面板高（旋转/分屏后旧高度会让
+       底部项够不着又滚不动）；内容高固定 670 */
+    {
+        CGFloat panelH = [[self view] bounds].size.height - 50;
+        if (panelH > 670) panelH = 670;
+        if (panelH < 200) panelH = 200;
+        [_menuPanel setFrame:CGRectMake(10, 40, 260, panelH)];
+        [(UIScrollView *)_menuPanel
+            setContentSize:CGSizeMake(260, 670)];
+    }
     /* 首次创建直接显示（新建 view 默认不隐藏，再 toggle 会误藏） */
     [_menuPanel setHidden:created ? NO : ![_menuPanel isHidden]];
+    if (![_menuPanel isHidden])
+        [(UIScrollView *)_menuPanel flashScrollIndicators];
     if ([_menuPanel isHidden])
         [self clearCtrl];
     [self refreshMenuTitles];
@@ -3088,6 +3108,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)galleryTouchDown
 {
     _galleryHoldFired = NO;
+    _galleryTouchOffsetY =
+        [(UIScrollView *)_menuPanel contentOffset].y;
     [_galleryHoldTimer invalidate];
     /* 必须进 CommonModes：按钮在 UIScrollView 里，按住时
        runloop 在 UITrackingRunLoopMode，默认模式定时器不触发，
@@ -3098,9 +3120,39 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     [[NSRunLoop mainRunLoop] addTimer:_galleryHoldTimer
                               forMode:NSRunLoopCommonModes];
 }
+/* 滚动接管发 TouchCancel：不清计时（手指微动长按仍成立），
+   是否真滚动在触发时按偏移核对 */
+- (void)galleryTouchScrollCancel
+{
+}
+/* 主画面长按/双指手势不抢菜单面板内触摸，否则与菜单滚动
+   pan 竞争、菜单经常滚不动 */
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+       shouldReceiveTouch:(UITouch *)touch
+{
+    if (_menuPanel && ![_menuPanel isHidden] &&
+        [touch view] && [[touch view] isDescendantOfView:_menuPanel])
+        return NO;
+    return YES;
+}
 - (void)galleryHoldTimerFired
 {
     _galleryHoldTimer = nil;
+    /* 已真滚动（偏移变 >12）或手指已抬起（pan 已结束且按钮
+       不再 tracking）则不触发，防滚菜单误进鉴赏 */
+    if (fabs([(UIScrollView *)_menuPanel contentOffset].y -
+             _galleryTouchOffsetY) > 12)
+        return;
+    {
+        UIGestureRecognizerState st =
+            [[(UIScrollView *)_menuPanel panGestureRecognizer] state];
+        UIButton *gb = [_menuCmdButtons count] > 10
+            ? [_menuCmdButtons objectAtIndex:10] : nil;
+        if (![gb isTracking] &&
+            st != UIGestureRecognizerStateBegan &&
+            st != UIGestureRecognizerStateChanged)
+            return;
+    }
     _galleryHoldFired = YES; /* 松手 TouchUpInside 不补短按 */
     [self runCommand:16]; /* 长按强制进 CG鉴赏+全解锁（不写存档） */
 }
