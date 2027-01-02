@@ -347,6 +347,7 @@ struct ogs2_engine {
     int choice_exit_progress; /* 0..choice_exit_total */
     int choice_exit_total;  /* 512，skip/字节5关 256 */
     int choice_exit_sel;
+    int choice_exit_step;   /* 8 或 256，退出开始时定死（415050 0x730） */
     int choice_cursor;      /* 键盘 cursor，初值 0（下->1 上->末） */
     char menu_default_desc[256]; /* opcode179 默认说明文 */
     size_t menu_default_desc_len;
@@ -1025,6 +1026,7 @@ static void clear_load_transient(ogs2_engine *eng)
     eng->onkey_start_ms = 0; eng->onkey_idle_ms = 0;
     eng->quick_exists_cache = 0; eng->quick_exists_until = 0;
     eng->choice_progress = 256; eng->choice_exit_total = 512;
+    eng->choice_exit_step = 8;
     eng->anim_type = eng->anim_p2 = eng->anim_p3 = eng->anim_p4 = 0;
     eng->anim_t = eng->anim_step = eng->anim_end = 0;
     eng->anim_accum_ms = 0;
@@ -4949,7 +4951,7 @@ void ogs2_engine_update(ogs2_engine *eng, uint32_t dt_ms)
             int ci, count = (int)ogs2_vm_choice_count(eng->vm);
             eng->choice_accum_ms -= 20;
             if (eng->choice_exiting) {
-                eng->choice_exit_progress += (eng->skip_mode || !effect_enabled(eng)) ? 256 : 8;
+                eng->choice_exit_progress += eng->choice_exit_step ? eng->choice_exit_step : 8;
                 eng->frame_dirty = 1;
                 if (eng->choice_exit_progress >= eng->choice_exit_total) {
                     int sel = eng->choice_exit_sel;
@@ -6740,15 +6742,23 @@ return;
 }
 if (eng->waiting_choice) {
 uint32_t i, count;
-if (eng->choice_progress < 256 || eng->choice_exiting)
+if (eng->choice_progress < 256 || eng->choice_exiting) {
+/* 入场/退出动画期原版等待 opcode 0x88（非 0x93），update
+   前置 confirm 清 skip（402510），无 skip 时清 auto
+   （402920），一次点按只清一个。 */
+if (eng->skip_mode)
+stop_skip_mode(eng);
+else if (eng->auto_mode)
+set_auto_mode(eng, 0);
 return;
+}
 count = ogs2_engine_choice_count(eng);
 for (i = 0; i < count; i++) {
 int rx, ry, rw, rh;
 ogs2_engine_choice_rect(eng, i, &rx, &ry, &rw, &rh);
 if (x > rx + 4 && x < rx + rw - 4 && y > ry + 2 && y < ry + rh - 2) {
 eng->choice_hover = (int)i;
-eng->choice_cursor = (int)i;
+/* 确认不写键盘 cursor（原版 case 0x93 只用 hover） */
 if (eng->pending_choice.vm_buf) { /* 选中提交上一选择肢快照 */
     snap_clear(&eng->prev_choice);
     eng->prev_choice = eng->pending_choice;
@@ -6758,6 +6768,7 @@ if (eng->pending_choice.vm_buf) { /* 选中提交上一选择肢快照 */
 eng->choice_exiting = 1; /* 退出动画 512 步8，VM 阻塞 */
 eng->choice_exit_progress = 0;
 eng->choice_exit_total = 512;
+eng->choice_exit_step = (eng->skip_mode || !effect_enabled(eng)) ? 256 : 8;
 eng->choice_exit_sel = (int)i;
 eng->choice_accum_ms = 0;
 play_ui_se(eng, "SSE001");
@@ -8616,6 +8627,15 @@ const uint8_t **ptr, size_t *len)
 return ogs2_vm_choice_text(eng->vm, index, ptr, len);
 }
 
+uint32_t ogs2_engine_choice_color(const ogs2_engine *eng, uint32_t index)
+{
+    /* SEL_ITEM 颜色（407020：type1 默认 0xa2a2a2、type0 默认
+       0xfafafa、第三参自订），壳层文字叠加与核心同源。 */
+    if (!eng || !eng->vm)
+        return 0xA2A2A2u;
+    return ogs2_vm_choice_color(eng->vm, index);
+}
+
 int ogs2_engine_done(const ogs2_engine *eng)
 {
 return eng->done;
@@ -9520,9 +9540,9 @@ void ogs2_engine_hover(ogs2_engine *eng, int x, int y)
             }
         }
         if (found != eng->choice_hover) {
-            eng->choice_hover = found; /* 未命中清 -1 */
-            if (found >= 0)
-                eng->choice_cursor = found;
+            eng->choice_hover = found; /* 未命中清 -1；hover 不写
+                键盘 cursor（410ac0 type1 只写 +0xc，cursor 只由
+                方向键 410bf0/410c50 修改） */
             /* glow 步长逐肢保留，悬停切换不重置（FUN_00414de0） */
             eng->frame_dirty = 1;
         }
@@ -9931,9 +9951,11 @@ int ogs2_engine_choice_factor(const ogs2_engine *eng, uint32_t index)
         return eng->choice_exit_progress <= half
                    ? 256
                    : 256 - (eng->choice_exit_progress - half) * 256 / half;
-    return eng->choice_exit_progress >= half
-               ? 0
-               : 256 - eng->choice_exit_progress * 256 / half;
+    if (eng->choice_exit_progress >= half)
+        /* case3 fa8=256 帧未选肢不重贴快照，上一帧 factor=8
+           残影保留到退出结束；step256 时未选肢从未画出，无残影 */
+        return eng->choice_exit_step == 8 ? 8 : 0;
+    return 256 - eng->choice_exit_progress * 256 / half;
 }
 
 int ogs2_engine_choice_glow(const ogs2_engine *eng, uint32_t index)

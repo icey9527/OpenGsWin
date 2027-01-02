@@ -208,6 +208,8 @@ uint32_t ogs2_engine_msg_color2(const ogs2_engine *eng);
 uint32_t ogs2_engine_choice_count(const ogs2_engine *eng);
 ogs2_err ogs2_engine_choice_text(const ogs2_engine *eng, uint32_t index,
                                  const uint8_t **ptr, size_t *len);
+/* 选择肢文字颜色 RGB（SEL_ITEM 第三参/type 默认），壳层叠字用。 */
+uint32_t ogs2_engine_choice_color(const ogs2_engine *eng, uint32_t index);
 /* 选择肢矩形（逻辑坐标），壳层画按钮/判定点选用同一布局。 */
 int ogs2_engine_choice_hover(const ogs2_engine *eng);
 void ogs2_engine_choice_move(ogs2_engine *eng, int dir);

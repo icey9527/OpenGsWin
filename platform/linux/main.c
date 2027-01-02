@@ -2308,7 +2308,10 @@ static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
             }
             /* 居中用字体原生量宽，不按字数估 */
             TTF_SizeUTF8(vita_font, utf8, &tw, &th);
-            color.r = color.g = color.b = 242;
+            { uint32_t col = ogs2_engine_choice_color(eng, i);
+              color.r = (col >> 16) & 255;
+              color.g = (col >> 8) & 255;
+              color.b = col & 255; }
             color.a = 255;
             vita_draw_utf8(ren, utf8,
                            dst->x + (int)((rx + rw / 2) * scale) - tw / 2,

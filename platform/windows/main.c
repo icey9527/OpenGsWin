@@ -1917,8 +1917,10 @@ static void draw_game_text_gdi(HDC hdc, const RECT *dst, double scale)
             cell_px = (int)(24 * factor / 256 * scale + 0.5);
             SelectObject(hdc, get_font(hdc, cell_px));
             SetBkMode(hdc, TRANSPARENT);
-            color = RGB(242 * alpha / 255, 242 * alpha / 255,
-                        242 * alpha / 255);
+            { uint32_t col = ogs2_engine_choice_color(eng, i);
+              color = RGB((int)((col >> 16) & 255) * alpha / 255,
+                          (int)((col >> 8) & 255) * alpha / 255,
+                          (int)(col & 255) * alpha / 255); }
             s = decode_wide(ogs2_engine_settings(eng)->encoding,
                             text, len, &n);
             if (!s)

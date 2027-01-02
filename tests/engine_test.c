@@ -1331,13 +1331,13 @@ static void test_button_effects(void)
     uint32_t ops[20];
     tbuf bodies[20];
     int n, i, k;
-    uint8_t *scw_eff[6], *scw_menu, *scw_choice, *scw_skipchoice;
+    uint8_t *scw_eff[6], *scw_menu, *scw_choice, *scw_skipchoice, *scw_autochoice;
     uint8_t *scw_msg, *scw_book, *scw_tb, *scw_title;
-    size_t l_eff[6], l_menu, l_choice, l_skipchoice, l_msg, l_book, l_tb, l_title;
+    size_t l_eff[6], l_menu, l_choice, l_skipchoice, l_autochoice, l_msg, l_book, l_tb, l_title;
     uint8_t *bg, *bg2, *atlas;
     size_t lbg, lbg2, latlas, lpak;
     uint8_t *pak;
-    pak_entry_in entries[16];
+    pak_entry_in entries[17];
     static const int eff_types[6] = {10, 11, 14, 15, 12, 12};
 
     for (k = 0; k < 6; k++) {
@@ -1404,6 +1404,15 @@ static void test_button_effects(void)
     scw_skipchoice = make_scw(ops, bodies, n, strs, 11, &l_skipchoice);
     for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
     n = 0;
+    ops[n] = 85; tb_arg_int(&bodies[n], 1); n++; /* AUTO_SET */
+    ops[n] = 146; n++;
+    ops[n] = 148; tb_arg_str(&bodies[n], 7);
+    tb32(&bodies[n], 1); tb_node(&bodies[n], 32, 9); tb_arg_omit(&bodies[n]); n++;
+    ops[n] = 147; n++;
+    ops[n] = 2; n++;
+    scw_autochoice = make_scw(ops, bodies, n, strs, 11, &l_autochoice);
+    for (i = 0; i < n; i++) { free(bodies[i].d); bodies[i].d = NULL; bodies[i].len = bodies[i].cap = 0; }
+    n = 0;
     ops[n] = 83; tb_arg_int(&bodies[n], 1); n++; /* BTN_EN */
     ops[n] = 103; tb32(&bodies[n], 6); tb32(&bodies[n], 0xFFFFFFFFu); n++;
     ops[n] = 2; n++;
@@ -1445,7 +1454,8 @@ static void test_button_effects(void)
     entries[13] = (pak_entry_in){"BGIMG", bg, lbg};
     entries[14] = (pak_entry_in){"BG2", bg2, lbg2};
     entries[15] = (pak_entry_in){"ATLAS", atlas, latlas};
-    pak = make_pak(entries, 16, &lpak);
+    entries[16] = (pak_entry_in){"BAUTOCH", scw_autochoice, l_autochoice};
+    pak = make_pak(entries, 17, &lpak);
     /* SYSG 借 ATLAS/BG 别名包另加：TITLE_B/BOOK 需系统图，复用同 pak 不行，
        用第二个 pak 追加 */
     {
@@ -1540,18 +1550,33 @@ static void test_button_effects(void)
             settle_sys(e);
             for (k = 0; k < 50; k++) ogs2_engine_update(e, 20);
             CHECK(ogs2_engine_choice_factor(e, 0) == 256);
+            /* D1: 146 默认色 0xa2a2a2 经引擎暴露给壳层，不写死 242 */
+            CHECK(ogs2_engine_choice_color(e, 0) == 0xA2A2A2u);
+            CHECK(ogs2_engine_choice_color(e, 1) == 0xA2A2A2u);
             CHECK(ogs2_engine_choice_confirm(e) == 0);    /* 无 hover 不选 */
-            ogs2_engine_choice_move(e, -1);               /* cursor0 上->末 */
-            CHECK(ogs2_engine_choice_hover(e) == 1);
+            {   /* D2: 鼠标 hover 只写 hover 不写 cursor（410ac0 type1）；
+                   hover 第2肢后按「下」按 cursor 初值0 -> 第2肢 */
+                int rx, ry, rw, rh;
+                ogs2_engine_choice_rect(e, 1, &rx, &ry, &rw, &rh);
+                ogs2_engine_hover(e, rx + rw / 2, ry + rh / 2);
+                CHECK(ogs2_engine_choice_hover(e) == 1);
+                ogs2_engine_choice_move(e, 1);
+                CHECK(ogs2_engine_choice_hover(e) == 1);
+            }
             ogs2_engine_hover(e, 10, 10);                 /* 未命中清 -1 */
             CHECK(ogs2_engine_choice_hover(e) == -1);
-            ogs2_engine_choice_move(e, 1);                /* cursor1 下->0 */
+            ogs2_engine_choice_move(e, -1);               /* cursor1 上->0 */
             CHECK(ogs2_engine_choice_hover(e) == 0);
             CHECK(ogs2_engine_choice_confirm(e) == 1);    /* 进入退出动画 */
             CHECK(ogs2_engine_choice_count(e) == 2);      /* VM 阻塞 */
             for (k = 0; k < 16; k++) ogs2_engine_update(e, 20);
             CHECK(ogs2_engine_choice_factor(e, 0) == 256); /* 前半选中保持 */
             CHECK(ogs2_engine_choice_factor(e, 1) < 256);  /* 未选缩小淡出 */
+            for (k = 0; k < 16; k++) ogs2_engine_update(e, 20);
+            /* D4: 退出中点 fa8=256 帧未选肢不重贴快照，factor=8 残影保留
+               （4120f0 case3），后半程不擦除 */
+            CHECK(ogs2_engine_choice_factor(e, 1) == 8);
+            CHECK(ogs2_engine_choice_factor(e, 0) == 256);
             for (k = 0; k < 80; k++) ogs2_engine_update(e, 20);
             CHECK(ogs2_engine_choice_count(e) == 0);       /* 退出完成 */
             ogs2_engine_free(e);
@@ -1564,6 +1589,31 @@ static void test_button_effects(void)
             CHECK(ogs2_engine_choice_factor(e, 0) == 256); /* skip 入场即时 */
             ogs2_engine_tap(e, 10, 10);                    /* 空白清 skip */
             CHECK(ogs2_engine_skip_mode(e) == 0);
+            ogs2_engine_free(e);
+
+            /* D5: 退出动画期点按清 skip（4041a0 前置，e44=0x88 非 0x93） */
+            e = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "BSKIPCH") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            CHECK(ogs2_engine_skip_mode(e) == 1);
+            { int rx, ry, rw, rh;
+              ogs2_engine_choice_rect(e, 0, &rx, &ry, &rw, &rh);
+              ogs2_engine_tap(e, rx + rw / 2, ry + rh / 2); }
+            ogs2_engine_tap(e, 10, 10);                    /* 退出期空白点按 */
+            CHECK(ogs2_engine_skip_mode(e) == 0);
+            ogs2_engine_free(e);
+
+            /* D5: 入场动画期点按清 auto（同前置分支 402920） */
+            e = ogs2_engine_new();
+            CHECK(ogs2_engine_add_pak(e, OGS2_PAK_OTHER, pak, lpak) == OGS2_OK);
+            CHECK(ogs2_engine_start_script(e, "BAUTOCH") == OGS2_OK);
+            ogs2_engine_update(e, 16);
+            CHECK(ogs2_engine_auto_mode(e) == 1);
+            CHECK(ogs2_engine_choice_factor(e, 0) < 256);  /* 入场未完 */
+            ogs2_engine_tap(e, 10, 10);
+            CHECK(ogs2_engine_auto_mode(e) == 0);
+            CHECK(ogs2_engine_choice_count(e) == 1);       /* 不误选 */
             ogs2_engine_free(e);
         }
         /* 窗口按钮：门控落穿/快存+System/冷却落穿 */
@@ -1807,7 +1857,7 @@ static void test_button_effects(void)
         free(syspak);
     }
     for (k = 0; k < 6; k++) free(scw_eff[k]);
-    free(scw_menu); free(scw_choice); free(scw_skipchoice);
+    free(scw_menu); free(scw_choice); free(scw_skipchoice); free(scw_autochoice);
     free(scw_msg); free(scw_book); free(scw_tb); free(scw_title);
     free(bg); free(bg2); free(atlas); free(pak);
 }
@@ -3990,10 +4040,11 @@ static void test_ui_state_machine(void)
         CHECK(ogs2_engine_command(e, 9) == 1);
         ogs2_engine_hover(e, 400, 314);              /* 肢1 hover */
         CHECK(ogs2_engine_choice_hover(e) == 1);
-        ogs2_engine_hover(e, 400, 60);               /* 移出保留 cursor */
+        ogs2_engine_hover(e, 400, 60);               /* 移出清 hover */
         CHECK(ogs2_engine_choice_hover(e) == -1);
-        ogs2_engine_choice_move(e, 1);               /* cursor1下->0 */
-        CHECK(ogs2_engine_choice_hover(e) == 0);
+        ogs2_engine_choice_move(e, 1);               /* hover 不写 cursor
+            （410ac0 type1）：cursor 初值0 下->1 */
+        CHECK(ogs2_engine_choice_hover(e) == 1);
         ogs2_engine_free(e);
     }
     /* BOOK->鉴赏互切恢复；鉴赏 btn4 区不退出、F7 不 toggle、光标保留 */

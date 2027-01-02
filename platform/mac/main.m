@@ -1953,10 +1953,11 @@ static void draw_game_text(NSRect dst, double scale)
             ty = (rh - 24) / 2;
             cx = rx + (rw - dw) / 2 + tx * factor / 256;
             cell_px = (int)(24 * factor / 256 * scale + 0.5);
-            attrs = text_attrs(cell_px,
-                               rgb_color(242 * alpha / 255,
-                                         242 * alpha / 255,
-                                         242 * alpha / 255));
+            { uint32_t col = ogs2_engine_choice_color(eng, i);
+              attrs = text_attrs(cell_px,
+                                 rgb_color((int)((col >> 16) & 255) * alpha / 255,
+                                           (int)((col >> 8) & 255) * alpha / 255,
+                                           (int)(col & 255) * alpha / 255)); }
             if (shadow && alpha >= 200)
                 shadow_attrs = text_attrs(cell_px, rgb_color(32, 32, 32));
             s = decode_text(ogs2_engine_settings(eng)->encoding,

@@ -2248,7 +2248,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             [l setHidden:YES]; continue;
         }
         [l setFont:[UIFont systemFontOfSize:OGS2_MSG_FONT_PX * scale]];
-        [l setTextColor:[UIColor colorWithWhite:0.95 alpha:1]];
+        { uint32_t col = ogs2_engine_choice_color(_engine, i);
+          [l setTextColor:[UIColor colorWithRed:((col >> 16) & 255) / 255.0
+                                          green:((col >> 8) & 255) / 255.0
+                                           blue:(col & 255) / 255.0
+                                          alpha:1]]; }
         [l setShadowColor:[UIColor colorWithWhite:0.12 alpha:1]];
         [l setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
         [l setText:[self cleanText:[self decodeText:text length:len]]];

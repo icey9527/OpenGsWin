@@ -1122,6 +1122,41 @@ static void cold_opcode_test(void)
         ogs2_vm_free(vm);
         ogs2_scw_free(&scw);
     }
+    /* 脚本3：145 type0 标签/颜色求值失败，颜色停 ctor 0xa2a2a2
+       （407020 标签失败/颜色失败直接 return，不走 type 默认色） */
+    {
+        static synth s;
+        ogs2_scw scw;
+        ogs2_vm *vm;
+        ogs2_vm_status status;
+        uint32_t steps = 0;
+        buf *body;
+        memset(&s, 0, sizeof(s));
+        synth_add(&s, 145);
+        body = synth_add(&s, 148); /* 标签给整数节点 -> 求值失败 */
+        put32(body, 1); put_node(body, 2, 2, synth_str(&s, "A"), 0x1D);
+        put32(body, 1); put_node(body, 1, 1, 7, 0x1D);
+        put32(body, 1); put_node(body, 1, 1, 0x112233, 0x1D);
+        body = synth_add(&s, 148); /* 颜色给字符串节点 -> 求值失败 */
+        put32(body, 1); put_node(body, 2, 2, synth_str(&s, "B"), 0x1D);
+        put32(body, 1); put_node(body, 32, 32, synth_str(&s, "LB"), 0x1D);
+        put32(body, 1); put_node(body, 2, 2, synth_str(&s, "X"), 0x1D);
+        synth_add(&s, 147);
+        s.labels[s.label_count].name = "LB";
+        s.labels[s.label_count++].instr = s.count;
+        synth_add(&s, 2);
+        CHECK(synth_build(&s, &scw) == OGS2_OK);
+        vm = ogs2_vm_new(NULL);
+        CHECK(vm != NULL);
+        CHECK(ogs2_vm_start_scw(vm, &scw) == OGS2_OK);
+        status = ogs2_vm_run(vm, 1000, cold_cb, NULL, &steps);
+        CHECK(status == OGS2_VM_CHOICE);
+        CHECK(ogs2_vm_choice_count(vm) == 2);
+        CHECK(ogs2_vm_choice_color(vm, 0) == 0xA2A2A2u);
+        CHECK(ogs2_vm_choice_color(vm, 1) == 0xA2A2A2u);
+        ogs2_vm_free(vm);
+        ogs2_scw_free(&scw);
+    }
     printf("cold opcode: ok\n");
 }
 

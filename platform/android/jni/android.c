@@ -1473,7 +1473,8 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeOverlay)(JNIEnv *env, jobject thiz)
                             y + (h - OGS2_MSG_FONT_PX) / 2, w, 1,
                             ogs2_engine_choice_factor(sh.eng, i),
                             ogs2_engine_backlog_active(sh.eng) ? 500 : 1000,
-                            0xfff2f2f2u, 0, 0, enc, text, len);
+                            0xff000000u | ogs2_engine_choice_color(sh.eng, i),
+                            0, 0, enc, text, len);
             }
         }
         if (ogs2_engine_backlog_active(sh.eng)) {

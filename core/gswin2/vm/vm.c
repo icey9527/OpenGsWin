@@ -1600,26 +1600,33 @@ ogs2_vm_status ogs2_vm_step(ogs2_vm *vm, ogs2_vm_event *ev)
             choice->text = choice->owned_text;
             choice->text_len = text_len;
         }
+        /* ctor FUN_00410840 颜色初值 0xa2a2a2：标签/颜色求值
+           失败时 FUN_00407020 直接 return，颜色停在此值，
+           不走 type 默认色分支。 */
+        choice->color = 0xA2A2A2u;
         err = arg_label(vm, scw, args[1], counts[1],
                         label, sizeof(label) - 1, &label_len);
         if (err != OGS2_OK) {
-            /* FUN_00407020 文本已入列后标签失败 return 0：
-               项保留、标签为空（ctor 清零）、颜色默认。 */
+            /* 文本已入列后标签失败：项保留、标签为空（ctor
+               清零）、颜色停 ctor 值，后续颜色参不再求值。 */
             err = OGS2_OK;
             label_len = 0;
+            label[0] = '\0';
+            memcpy(choice->label, label, 1);
+            vm->choice_count++;
+            break;
         }
         label[label_len] = '\0';
         memcpy(choice->label, label, label_len + 1);
-        choice->color = frame->sel_type ? 0xA2A2A2u : 0xFAFAFAu;
-        /* FUN_00407020：type0 默认 0xfafafa、type1 默认 0xa2a2a2，
-           第三参是颜色 */
         if (argc >= 3 && counts[2] > 0) {
             int32_t color = 0;
-            /* 颜色求值失败项已入列，颜色保持 ctor 默认
-               0xA2A2A2（FUN_00410840）；省略同理（type0 的
-               0xFAFAFA 由未接的 145 决定，见台账）。 */
+            /* 第三参是颜色；求值失败颜色停 ctor 0xa2a2a2。 */
             if (eval_int(vm, scw, args[2], counts[2], &color) == OGS2_OK)
                 choice->color = (uint32_t)color & 0xFFFFFFu;
+        } else {
+            /* 第三参省略才走 type 默认：type0 0xfafafa、
+               type1 0xa2a2a2（FUN_00407020）。 */
+            choice->color = frame->sel_type ? 0xA2A2A2u : 0xFAFAFAu;
         }
         vm->choice_count++;
         break;
