@@ -35,6 +35,23 @@
 #define OGS2_IOS_AUDIO_FRAMES 1024  /* 每 buffer 帧数，约 23ms */
 #define OGS2_IOS_SAVE_SLOTS 4
 
+/* 菜单/启动列表滚动：canCancelContentTouches=YES 还不够——
+   UIScrollView 默认 touchesShouldCancelInContentView: 对
+   UIControl 返回 NO，按钮几乎铺满面板，从按钮上起手滑动
+   被按钮吞掉滚不动、只有边缘非按钮区能滚（真机反馈）。
+   重写为一律 YES：拖动时滚动接管并发 TouchCancel 给按钮
+   （点按 TouchUpInside 不误触、按住快进 TouchCancel 停、
+   CG鉴赏长按靠偏移核对防误触）；静止点按/长按不受影响。 */
+@interface OGSMenuScrollView : UIScrollView
+@end
+@implementation OGSMenuScrollView
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view
+{
+    (void)view;
+    return YES;
+}
+@end
+
 @interface GameViewController () <UIGestureRecognizerDelegate> {
     ogs2_engine *_engine;
     ogs_backend *_backend5;  /* GsWin5 后端（NULL=GsWin2 模式） */
@@ -1407,7 +1424,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (_launcherReason)
         [_launcherStatus setText:_launcherReason];
     [_launcherView addSubview:_launcherStatus];
-    _launcherScroll = [[UIScrollView alloc]
+    _launcherScroll = [[OGSMenuScrollView alloc]
         initWithFrame:CGRectMake(0, 110, bounds.size.width,
                                  bounds.size.height - 110)];
     [_launcherScroll setAutoresizingMask:
@@ -2846,16 +2863,18 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         CGFloat panelH = [[self view] bounds].size.height - 50;
         if (panelH > 670) panelH = 670;
         if (panelH < 200) panelH = 200;
-        _menuPanel = [[UIScrollView alloc]
+        _menuPanel = [[OGSMenuScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 260, panelH)];
         [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 670)];
         /* 按钮按下立即送达：默认 delaysContentTouches 会拖住
            TouchDown，长按计时/按住快进都晚一拍 */
         [(UIScrollView *)_menuPanel setDelaysContentTouches:NO];
-        /* canCancel 必须 YES：NO 时按钮几乎铺满面板，从按钮上
-           起手滑动被按钮吞掉、菜单经常滚不动（真机反馈）。
-           长按 CG鉴赏改靠 galleryTouchScrollCancel 保计时器：
-           滚动接管发 TouchCancel 不清计时，触发时核对偏移。 */
+        /* canCancel 必须 YES 且用 OGSMenuScrollView：默认
+           touchesShouldCancelInContentView: 对 UIControl 返回
+           NO，只开 canCancel 从按钮上起手仍滚不动（真机反馈，
+           边缘能滚按钮上不能）。长按 CG鉴赏靠
+           galleryTouchScrollCancel 保计时器：滚动接管发
+           TouchCancel 不清计时，触发时核对偏移防误触。 */
         [(UIScrollView *)_menuPanel setCanCancelContentTouches:YES];
         [(UIScrollView *)_menuPanel setShowsVerticalScrollIndicator:YES];
         [(UIScrollView *)_menuPanel setAlwaysBounceVertical:YES];
