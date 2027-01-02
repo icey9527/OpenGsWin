@@ -2943,7 +2943,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             UIButton *hold = [UIButton buttonWithType:UIButtonTypeCustom];
             [hold setTitle:@"按住快进" forState:UIControlStateNormal];
             _menuHoldBtn = hold;
-            [hold setFrame:CGRectMake(10, 508, 240, 36)];
+            /* y550：508 是命令网格末行（CG鉴赏），此前按住快进
+               整行盖住鉴赏钮，看不见也长按不到（真机反馈） */
+            [hold setFrame:CGRectMake(10, 550, 240, 36)];
             [self styleShellButton:hold];
             [hold addTarget:self action:@selector(ctrlDown)
            forControlEvents:UIControlEventTouchDown];
