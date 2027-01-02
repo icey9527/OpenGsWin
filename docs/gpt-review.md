@@ -326,3 +326,85 @@ alpha（SYSG013 alpha 全零，旧逻辑真包光标不可见）；半角
 43 字/行换行。仍待裁决：满页 auto 定时表、满页续显青色/
 x 复位、#N/#M/#D/#S/#W 展开、skip2 名字残留、confirm 缺图
 压暗不一致、速度等级表 .rdata 值（等 IDA 9.1）。
+
+## 9. 選擇肢（2027-01-02，GPT 未取得）
+
+本輪 GPT 交叉檢查未取得結論，如實記錄：星馳模型列表僅
+`gpt-6.1-sol`（astra 不在列表，與當日稍早結果一致）；
+連接器 `/v1/responses`（model=gpt-6.1-sol、reasoning effort
+max）回 403 `client_not_allowed`（本站 OpenAI 模型僅支持
+最新官方交互式編程客戶端），`/v1/chat/completions` 回 400
+`chat_completions_disabled`；Codex 路徑缺 `XINGCHI_KEY`
+環境變量。未偽造客戶端繞過。19 項公開代碼清單已備
+（VM 側 V1–V10、引擎側 E1–E9，見下），待有 key 環境
+重跑逐項打勾，並請 GPT 指出遺漏檢查點
+（hover/cursor、顏色、清列表時機、存檔、控制碼、動畫、
+音效、觸屏）。
+
+清單來源：當日逐函數審計台賬（VM 側 18 個原版函數、
+引擎側 14 處移植函數/分支對原版 20 個函數）。背景事實：
+145=SEL_START type0、146=type1（本作實包只用 146）、
+147=SEL_END、148=SEL_ITEM（文本、標籤、可選顏色）、
+149=跳回 SEL_START；上限 6 項，無禁用/超時/默認選項，
+第三參是顏色；原版清列表 `FUN_004108c0` 僅 SEL_START 與
+析構兩處調用；ctor 顏色初值 0xa2a2a2，type0 默認色
+0xfafafa、type1 默認色 0xa2a2a2。
+
+VM 側待 GPT 判定（成立/不成立/證據不足）：
+
+- [ ] V1 選完/跳腳本清列表，原版不清（移植 choose 成功、
+  JUMP_SCR、CALL TITLE、reset/load/import 清；原版僅
+  SEL_START 清）。無 SEL_START 直接 SEL_ITEM/SEL_END 時
+  原版舊項+新項/重呈現舊組，移植只新項/0 項等待；
+  編譯器腳本恆 SEL_START 開塊，正常遊玩不可達。
+- [ ] V2 type0 標籤/顏色求值失敗顏色應為 ctor 0xa2a2a2，
+  移植預置 type 默認色得 0xfafafa；146 下兩值相同不可達。
+- [ ] V3 SEL_ITEM 超 6 項/參數不足原版報錯停調度
+  （e34=0），移植靜默推進；屬既有報錯降級家族未標註。
+- [ ] V4 求值順序：移植先查上限/參數個數，原版先求值
+  文本（副作用節點超限時原版執行、移植跳過）。
+- [ ] V5 146 窗口已開時原版推進等待光標一幀，移植無
+  事件（純 cosmetic）。
+- [ ] V6 sel_type 按幀存 vs 原版全局：跨 CALL 收集默認色
+  不同；CALL 棧滿頂替分支未重置 sel_ip/sel_type。
+- [ ] V7 文本/標籤 128 字節截斷 NUL 語義：原版 strncpy
+  無 NUL 保證會連讀標籤區，移植截斷不連讀。
+- [ ] V8 choose 標籤缺失：原版報錯後落到 SEL_END 之後
+  繼續，移植停機；空標籤項被選中必走此路。
+- [ ] V9 自定義存檔不存 sel_ip/sel_type，讀檔後
+  collecting 默認色/149 目標丟失（移植內部格式自洽問題）。
+- [ ] V10 原版存檔導出回退用線性掃描找最近 145/146 而非
+  已記錄 sel_ip；塊內夾 MSG/WAIT 或 GOTO 跳入中段時
+  回退錯誤。
+
+引擎側待 GPT 判定：
+
+- [ ] E1 殼層文字疊加顏色寫死 242 灰，不用 VM 選擇肢
+  顏色（原版 146 默認 162 灰 0xa2a2a2，自定義色丟失）；
+  引擎未暴露 choice color 給殼層，五殼皆然。
+- [ ] E2 鼠標 hover 同步 cursor 與原版不符：原版 type1
+  hover 只寫 hover 不寫 cursor，cursor 僅方向鍵改；
+  移植 hover/tap 同步 cursor，影響隨後方向鍵落點。
+- [ ] E3 145 type0 被當圖形選擇肢：原版 type0 不畫文字
+  表面/無入場動畫/無退出動畫/另一套命中/hover 同步
+  cursor；移植 145/146 一律圖形肢。本作未用 145。
+- [ ] E4 退出動畫中點幀：原版未選肢留 factor=8 殘影到
+  結束，移植中點擦除（8/256 極淡）。
+- [ ] E5 入場/退出動畫期空白點按不清 skip/auto，原版
+  動畫期點按清 skip（及 auto）。
+- [ ] E6 config 字節 6 鼠標 warp 未接：原版 SEL_END warp
+  到第 0 肢右下內縮點、方向鍵亦 warp；移植無 warp，
+  入場 hover=-1 直到鼠標移動。
+- [ ] E7 文字陰影動畫期消失且殼層門檻不一致：原版陰影
+  烘入表面隨 alpha 淡入淡出；移植核心 alpha>=255 才畫，
+  Windows/Mac >=200，Android/iOS 恆有且不查設定。
+- [ ] E8 控制碼/換行居中原版 bug 未照抄：原版 #B 後
+  文本不顯示、#F/#W 計入居中長度致左移、#N/#M/#D/#S
+  展開；移植剝除全部控制碼不展開、#B 後繼續畫。
+- [ ] E9 殼層文字縮放不一致：Linux/Android 只淡不縮
+  （底圖縮放文字全尺寸），居中公式不同；Android 無鍵盤
+  方向/確認接線。
+
+待 GPT 另行指出遺漏檢查點：hover/cursor、顏色、清列表
+時機、存檔、控制碼、動畫、音效、觸屏。GPT 意見取得後
+逐條與台賬核實，不全聽。
