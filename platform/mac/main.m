@@ -107,7 +107,8 @@ typedef struct {
     int saved_fullscreen;       /* opengswin.cfg 持久化的全屏偏好 */
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
-    int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
+    int menu_language;
+    int long_press_cancel; /* cfg 保键，桌面右键不受影响 */          /* 系统菜单语言 zh/ja/en，默认中文 */
     double scroll_acc;          /* 触控板精确滚动累计，攒够一步才发滚轮 */
     char flash[128];            /* 命令被挡下等瞬时提示（帧内 ASCII） */
     uint64_t flash_until_ms;
@@ -754,6 +755,8 @@ static void shell_settings_apply_text(shell *sh, const char *text,
     }
     if (cfg.menu_language >= 0)
         sh->menu_language = cfg.menu_language;
+    if (cfg.long_press_cancel >= 0)
+        sh->long_press_cancel = cfg.long_press_cancel;
 }
 
 /* 系统推断编码：首选语言 zh->CP936/ja->CP932 */
@@ -819,6 +822,7 @@ static void shell_settings_save(shell *sh)
         cfg.volume = st->volume;
         cfg.fullscreen = sh->fullscreen ? 1 : 0;
         cfg.menu_language = sh->menu_language;
+        cfg.long_press_cancel = sh->long_press_cancel;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
         /* 每游戏目录 + base 目录双写：布局切换/换包不丢设置 */
         for (d = 0; d < 2 && n > 0; d++) {

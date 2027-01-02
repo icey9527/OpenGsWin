@@ -24,7 +24,7 @@ enum {
     OGS_MI_BACKLOG, OGS_MI_HIDE, OGS_MI_TITLE, OGS_MI_GALLERY,
     OGS_MI_GAME_SETTINGS, OGS_MI_LANGUAGE, OGS_MI_QUIT,
     OGS_MI_HOLD_FF, OGS_MI_QUICK_SAVE, OGS_MI_QUICK_LOAD,
-    OGS_MI_GAME_LIST, OGS_MI_COUNT
+    OGS_MI_GAME_LIST, OGS_MI_LONG_PRESS_CANCEL, OGS_MI_COUNT
 };
 
 static const char *const ogs_menu_strings[3][OGS_MI_COUNT] = {
@@ -32,7 +32,8 @@ static const char *const ogs_menu_strings[3][OGS_MI_COUNT] = {
         "文字编码", "文字速度", "画面缩放", "全屏", "主音量",
         "自动阅读（A）", "跳过（K）", "存档画面", "读档画面", "回想",
         "隐藏窗口", "回标题", "CG鉴赏", "原版游戏设置", "菜单语言",
-        "退出游戏", "按住快进", "快存", "快读", "返回游戏列表"
+        "退出游戏", "按住快进", "快存", "快读", "返回游戏列表",
+        "长按返回上级"
     },
     { /* ja */
         "文字コード", "文字速度", "画面スケール", "フルスクリーン",
@@ -40,14 +41,14 @@ static const char *const ogs_menu_strings[3][OGS_MI_COUNT] = {
         "ロード画面", "バックログ", "ウィンドウ非表示", "タイトルへ",
         "CG鑑賞", "原版ゲーム設定", "メニュー言語", "ゲーム終了",
         "長押し早送り", "クイックセーブ", "クイックロード",
-        "ゲーム一覧へ"
+        "ゲーム一覧へ", "長押しで戻る"
     },
     { /* en */
         "Encoding", "Text speed", "Scale", "Fullscreen", "Volume",
         "Auto (A)", "Skip (K)", "Save", "Load", "Backlog",
         "Hide window", "Title", "CG Gallery", "Game settings",
         "Menu language", "Quit", "Hold fast-forward", "Quick save",
-        "Quick load", "Game list"
+        "Quick load", "Game list", "Long-press back"
     }
 };
 static const char *const ogs_menu_title[3] = {
@@ -168,12 +169,15 @@ typedef struct {
     int volume;           /* 0..100 */
     int fullscreen;       /* 0/1，手机恒全屏为 -1 不写 */
     int menu_language;    /* OGS_MENU_LANG_* */
+    int long_press_cancel; /* 触屏长按=取消/返回上级 0/1，缺键默认开；
+                              backlog 长按回跳与 CG鉴赏长按不受此开关 */
 } ogs_shell_cfg;
 
 static void ogs_shell_cfg_init(ogs_shell_cfg *cfg)
 {
     cfg->encoding = cfg->text_speed_level = cfg->scale = -1;
     cfg->volume = cfg->fullscreen = cfg->menu_language = -1;
+    cfg->long_press_cancel = -1;
 }
 /* 逐键合并解析（桌面 ini 先读 cfg 覆盖靠多次调用）；无效值丢弃 */
 static void ogs_shell_cfg_parse(const char *text, ogs_shell_cfg *cfg)
@@ -193,6 +197,8 @@ static void ogs_shell_cfg_parse(const char *text, ogs_shell_cfg *cfg)
     if (v >= 0) cfg->fullscreen = v != 0;
     if (ogs_cfg_get(text, "menu_language", buf, sizeof(buf)))
         cfg->menu_language = ogs_menu_lang_from_code(buf);
+    v = ogs_cfg_get_int(text, "long_press_cancel", -1);
+    if (v >= 0) cfg->long_press_cancel = v != 0;
 }
 /* 写出全部已设键（-1 跳过）；返回字节数，缓冲不足返回 -1 */
 static int ogs_shell_cfg_format(const ogs_shell_cfg *cfg,
@@ -220,6 +226,9 @@ static int ogs_shell_cfg_format(const ogs_shell_cfg *cfg,
     if (cfg->menu_language >= 0)
         OGS_CFG_PUT("menu_language=%s\n",
                     ogs_menu_lang_code(cfg->menu_language));
+    if (cfg->long_press_cancel >= 0)
+        OGS_CFG_PUT("long_press_cancel=%d\n",
+                    cfg->long_press_cancel ? 1 : 0);
 #undef OGS_CFG_PUT
     return n;
 }

@@ -83,20 +83,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private long menuDownMs;
     /* 壳菜单语言 zh/ja/en，默认中文，存 opengswin.cfg */
     private int menuLang = 0;
+    private boolean longPressCancel = true; /* 长按返回上级开关，cfg */
     private File cfgFile;
     private static final String[][] MENU_LABELS = {
         { "文字编码", "文字速度", "画面缩放", "主音量", "自动阅读",
           "跳过", "存档画面", "读档画面", "原版游戏设置", "回想",
           "隐藏窗口", "回标题", "CG鉴赏", "游戏列表/重新扫描", "菜单语言",
-          "关闭菜单" },
+          "长按返回上级", "关闭菜单" },
         { "文字コード", "文字速度", "画面スケール", "主音量", "オート",
           "スキップ", "セーブ画面", "ロード画面", "原版ゲーム設定",
           "バックログ", "ウィンドウ非表示", "タイトルへ", "鑑賞",
-          "ゲーム一覧/再スキャン", "メニュー言語", "閉じる" },
+          "ゲーム一覧/再スキャン", "メニュー言語", "長押しで戻る",
+          "閉じる" },
         { "Encoding", "Text speed", "Scale", "Volume", "Auto",
           "Skip", "Save", "Load", "Game settings", "Backlog",
           "Hide window", "Title", "Gallery", "Game list / rescan",
-          "Menu language", "Close" }
+          "Menu language", "Long-press back", "Close" }
     };
     private static final String[] LANG_NAMES = {"中文", "日本語", "English"};
     private static final String[] LANG_CODES = {"zh", "ja", "en"};
@@ -113,6 +115,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     for (int i = 0; i < 3; i++)
                         if (LANG_CODES[i].equals(v)) menuLang = i;
                 }
+                if (t.startsWith("long_press_cancel="))
+                    longPressCancel =
+                        !"0".equals(t.substring(18).trim());
             }
         } catch (Exception ignored) {}
     }
@@ -121,7 +126,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void saveShellCfg() {
         try {
             StringBuilder sb = new StringBuilder();
-            boolean done = false;
+            boolean done = false, doneLp = false;
             try {
                 FileInputStream in = new FileInputStream(cfgFile);
                 byte[] buf = new byte[4096];
@@ -133,6 +138,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         sb.append("menu_language=")
                           .append(LANG_CODES[menuLang]).append("\n");
                         done = true;
+                    } else if (t.startsWith("long_press_cancel=")) {
+                        sb.append("long_press_cancel=")
+                          .append(longPressCancel ? "1" : "0")
+                          .append("\n");
+                        doneLp = true;
                     } else if (t.length() > 0) {
                         sb.append(t).append("\n");
                     }
@@ -144,6 +154,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 sb.append("menu_language=")
                   .append(LANG_CODES[menuLang]).append("\n");
             }
+            if (!doneLp)
+                sb.append("long_press_cancel=")
+                  .append(longPressCancel ? "1" : "0").append("\n");
             FileOutputStream out = new FileOutputStream(cfgFile);
             out.write(sb.toString().getBytes("UTF-8"));
             out.close();
@@ -478,6 +491,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         for (int i = 0; i < MENU_LABELS[menuLang].length; i++) {
             String label = MENU_LABELS[menuLang][i];
             if (i == 14) label += ": " + LANG_NAMES[menuLang];
+            if (i == 15) label += ": " + (menuLang == 2
+                ? (longPressCancel ? "On" : "Off")
+                : menuLang == 1
+                ? (longPressCancel ? "オン" : "オフ")
+                : (longPressCancel ? "开" : "关"));
             if (state.length >= 6) {
                 if (i == 0) label += "：" + state[0];
                 else if (i == 1) label += "：" + state[1];
@@ -504,6 +522,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (idx == MENU_LABELS[menuLang].length - 1) menuOpen = false;
         else if (idx == 14) { /* 菜单语言：Java 侧切换存 cfg */
             menuLang = (menuLang + 1) % 3;
+            saveShellCfg();
+        } else if (idx == 15) { /* 长按返回上级开关 */
+            longPressCancel = !longPressCancel;
             saveShellCfg();
         } else {
             nativeMenu(idx);
@@ -579,9 +600,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             boolean inside = lx >= 0 && lx < W && ly >= 0 && ly < H;
             /* 滑出黑边松手：下滑/长按仍结算（钳制坐标），点按不结算 */
             int cx = clampX(lx), cy = clampY(ly);
-            if (maxPointers >= 2 ||
-                (dur >= 450 && Math.abs(dx) < 40 && Math.abs(dy) < 40))
-                nativeCancel(cx, cy);            /* 长按/双指=取消 */
+            if (maxPointers >= 2)
+                nativeCancel(cx, cy);            /* 双指=取消 */
+            else if (dur >= 450 && Math.abs(dx) < 40 &&
+                     Math.abs(dy) < 40) {
+                /* 长按=取消；开关关时不返回，backlog 长按回跳保留 */
+                if (longPressCancel || (nativeState() & 32) != 0)
+                    nativeCancel(cx, cy);
+            }
             else if (dy > 40 && logicalY(downY) <= 48 &&
                      nativeTopMenu(1) != 0)
                 ; /* 顶部下拉调出原版顶部菜单，不推进 */

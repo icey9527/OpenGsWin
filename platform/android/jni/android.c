@@ -530,6 +530,8 @@ static void shell_cfg_save(void)
             ogs_shell_cfg_parse(old, &cur);
             if (cur.menu_language >= 0)
                 sh.shell_cfg.menu_language = cur.menu_language;
+            if (cur.long_press_cancel >= 0)
+                sh.shell_cfg.long_press_cancel = cur.long_press_cancel;
             free(old);
         }
         free(data);

@@ -128,11 +128,12 @@ int main(void)
         ogs_shell_cfg_init(&cfg);
         ogs_shell_cfg_parse(" encoding = 2 \r\ntext_speed_level=3\n"
                             "scale=1\nvolume=25\nfullscreen=0\n"
-                            "menu_language=zh\n", &cfg);
+                            "menu_language=zh\nlong_press_cancel=0\n", &cfg);
         CHECK(cfg.encoding == 2 && cfg.text_speed_level == 3 &&
               cfg.scale == 1 && cfg.volume == 25 &&
               cfg.fullscreen == 0 &&
-              cfg.menu_language == OGS_MENU_LANG_ZH);
+              cfg.menu_language == OGS_MENU_LANG_ZH &&
+              cfg.long_press_cancel == 0);
         ogs_shell_cfg_parse("encoding=9\ntext_speed_level=4\n"
                             "scale=2\nvolume=101\n", &cfg);
         CHECK(cfg.encoding == 2 && cfg.text_speed_level == 3 &&
@@ -151,7 +152,8 @@ int main(void)
               back.text_speed_level == cfg.text_speed_level &&
               back.scale == cfg.scale && back.volume == cfg.volume &&
               back.fullscreen == cfg.fullscreen &&
-              back.menu_language == cfg.menu_language);
+              back.menu_language == cfg.menu_language &&
+              back.long_press_cancel == 0);
         cfg.encoding = -1;
         cfg.fullscreen = -1;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));

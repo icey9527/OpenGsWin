@@ -102,7 +102,8 @@ typedef struct {
     char flash[160]; /* 命令失败等短提示（ASCII，帧内底部叠加） */
     DWORD flash_until;
     int flash_drawn;
-    int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
+    int menu_language;
+    int long_press_cancel; /* cfg 保键，桌面右键不受影响 */          /* 系统菜单语言 zh/ja/en，默认中文 */
 } shell;
 
 /* waveOut 双缓冲（见文件后部）：launch 换引擎时暂停并持锁，
@@ -881,6 +882,8 @@ static void shell_settings_apply_text(shell *sh, const char *text,
     }
     if (cfg.menu_language >= 0)
         sh->menu_language = cfg.menu_language;
+    if (cfg.long_press_cancel >= 0)
+        sh->long_press_cancel = cfg.long_press_cancel;
 }
 
 /* 系统推断编码：Windows 代码页 936/932 优先，其余看 locale 环境 */
@@ -951,6 +954,7 @@ static void shell_settings_save(shell *sh)
         cfg.volume = st->volume;
         cfg.fullscreen = sh->fullscreen ? 1 : 0;
         cfg.menu_language = sh->menu_language;
+        cfg.long_press_cancel = sh->long_press_cancel;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
         /* 每游戏目录 + base 目录双写：布局切换/换包不丢设置 */
         for (d = 0; d < 2 && n > 0; d++) {

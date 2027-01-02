@@ -6622,11 +6622,6 @@ return;
 }
 for (shown = 0; shown < 3; shown++) {
 int bi = backlog_shown(eng, shown);
-if (bi >= 0 && x >= 695 && x < 759 &&
-    y >= 64 + shown * 104 + 68 && y < 64 + shown * 104 + 98) {
-backlog_rollback(eng, bi); /* 回跳按钮：跳回该句 */
-return;
-}
 if (bi >= 0 && x > x0 && x < x0 + 528 &&
     y >= 64 + shown * 104 && y < 64 + (shown + 1) * 104 &&
     eng->backlog[bi].voice[0]) {
@@ -8505,16 +8500,7 @@ col = shown == eng->backlog_hover ? ogs2_rgb565(255, 98, 98)
 draw_text_run_alpha_ex(eng, (const uint8_t *)eng->backlog[bi].text,
 strlen(eng->backlog[bi].text), 0, (size_t)-1,
 x0, 64 + shown * 104, col, 255, 1, 1, 0); /* 原版无阴影无行数上限 */
-if (eng->backlog_snap[bi].vm_buf) { /* 回跳按钮（移植附加） */
-int by = 64 + shown * 104 + 68;
-ogs2_fb_fill_rect(&eng->fb, 695, by, 64, 30,
-                  ogs2_rgb565(58, 50, 38));
-ogs2_fb_fill_rect(&eng->fb, 695, by, 64, 1,
-                  ogs2_rgb565(201, 162, 39));
-draw_text_run_alpha_ex(eng, (const uint8_t *)"JUMP",
-                       4, 0, (size_t)-1, 703, by + 3,
-                       ogs2_rgb565(255, 255, 255), 255, 1, 1, 0);
-}
+/* 回跳只走长按条目（cancel 点条目），无按钮（用户定） */
 }
 if (eng->backlog_img_state == 1) {
 int up_state = eng->backlog_arrow_state[0];

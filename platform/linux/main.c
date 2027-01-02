@@ -155,6 +155,7 @@ typedef struct {
     int saved_fullscreen_valid;
     int encoding_manual;        /* 用户手动改过编码（持久化优先） */
     int menu_language;          /* 系统菜单语言 zh/ja/en，默认中文 */
+    int long_press_cancel;      /* 触屏长按返回上级开关，默认开 */
     SDL_Window *win; /* 菜单全屏切换用 */
 } shell;
 
@@ -773,6 +774,8 @@ static void shell_settings_apply_text(shell *sh, const char *text,
     }
     if (cfg.menu_language >= 0)
         sh->menu_language = cfg.menu_language;
+    if (cfg.long_press_cancel >= 0)
+        sh->long_press_cancel = cfg.long_press_cancel;
 }
 
 /* 系统推断编码：locale 环境 zh->CP936/ja->CP932（PSV/PS2 无
@@ -841,6 +844,7 @@ static void shell_settings_save(shell *sh)
         cfg.volume = st->volume;
         cfg.fullscreen = sh->fullscreen ? 1 : 0;
         cfg.menu_language = sh->menu_language;
+        cfg.long_press_cancel = sh->long_press_cancel;
         n = ogs_shell_cfg_format(&cfg, text, sizeof(text));
         /* 每游戏目录 + base 目录双写：布局切换/换包不丢设置 */
         for (d = 0; d < 2 && n > 0; d++) {
@@ -1562,7 +1566,7 @@ static void draw_menu_text(uint16_t *fb, int x, int y, const char *s,
     }
 }
 
-#define MENU_ITEMS 16
+#define MENU_ITEMS 17
 /* 壳系统菜单（与 Win/Mac Tab 同项同序同配色：深色底 #12121C、
    细金边、奶油字、选中暖高亮；游戏内原版菜单不动。语言默认
    中文，14=菜单语言左右切换即时生效，15=退出。面板宽 440
@@ -1642,6 +1646,10 @@ static void draw_menu(shell *sh, uint16_t *fb)
         case 13: snprintf(val, sizeof(val), "F3"); break;
         case 14: snprintf(val, sizeof(val), "< %s >",
                           ogs_menu_lang_name[lang]); break;
+        case 15: snprintf(val, sizeof(val), "< %s >",
+                          sh->long_press_cancel ? ogs_menu_on[lang]
+                                                : ogs_menu_off[lang]);
+                 break;
         default: val[0] = '\0'; break;
         }
         if (i == sh->menu_sel) {
@@ -1652,7 +1660,10 @@ static void draw_menu(shell *sh, uint16_t *fb)
             fill_rect(fb, x + 10, ly + 27, w - 20, 1,
                       ogs2_rgb565(120, 104, 70));
         }
-        draw_menu_text(fb, x + 24, ly + 3, ogs_menu_str(lang, i),
+        draw_menu_text(fb, x + 24, ly + 3,
+                       ogs_menu_str(lang, i == 15
+                           ? OGS_MI_LONG_PRESS_CANCEL
+                           : i == 16 ? OGS_MI_QUIT : i),
                        col, 2);
         if (val[0])
             draw_menu_text(fb, x + w - 24 - menu_text_width(val, 2),
@@ -1720,7 +1731,10 @@ static int menu_adjust(shell *sh, int dir)
         sh->menu_language =
             (ogs_menu_lang_clamp(sh->menu_language) + dir + 3) % 3;
         break;
-    default: /* 15=退出 */
+    case 15: /* 长按返回上级开关 */
+        sh->long_press_cancel = !sh->long_press_cancel;
+        break;
+    default: /* 16=退出 */
         if (dir != 0)
             return 1;
         break;
@@ -2442,6 +2456,7 @@ int main(int argc, char **argv)
     Uint32 last;
 
     memset(&sh, 0, sizeof(sh));
+    sh.long_press_cancel = 1; /* 默认开，cfg 可关 */
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc)
             game_dir_arg = argv[++i];
@@ -3203,10 +3218,16 @@ int main(int argc, char **argv)
                     if (!sh.menu_open &&
                         lx >= 0 && lx < OGS2_LOGICAL_W &&
                         ly >= 0 && ly < OGS2_LOGICAL_H) {
-                        if (sh.finger_max >= 2 ||
-                            (dur >= 450 && dx > -40 && dx < 40 &&
-                             dy > -40 && dy < 40))
+                        if (sh.finger_max >= 2)
                             shell_cancel(&sh, lx, ly);
+                        else if (dur >= 450 && dx > -40 && dx < 40 &&
+                                 dy > -40 && dy < 40) {
+                            /* 长按取消开关；backlog 长按回跳保留 */
+                            if (sh.long_press_cancel ||
+                                (sh.eng &&
+                                 ogs2_engine_backlog_active(sh.eng)))
+                                shell_cancel(&sh, lx, ly);
+                        }
                         else if (dy > 40 && sh.finger_y <= 48 &&
                                  sh.gswin5_active) {
                             sh.menu_open = 1; /* GsWin5 顶部下拉=壳菜单 */

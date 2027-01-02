@@ -66,6 +66,7 @@
     int _menuLang; /* 壳菜单语言 zh/ja/en，存 Documents/opengswin.cfg */
     ogs_shell_cfg _shellCfg; /* 六项壳设置（编码/速度/缩放/音量/
                                 菜单语言；全屏恒开不存），同 cfg 全局 */
+    BOOL _longPressCancel; /* 长按=取消/返回上级开关，cfg 持久化，默认开 */
     BOOL _encodingManual; /* cfg 有 encoding 键=用户手动改过，优先
                              于 chs 自动 CP936 与 game.ini 编码 */
     BOOL _hasChs;         /* 本游戏有 chs.pak（编码自动 CP936） */
@@ -2418,6 +2419,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         if ([g state] != UIGestureRecognizerStateBegan) return;
         if ([g numberOfTouches] != 1) return; /* 双指走 twoTap */
         _longPressed = YES; /* 松手不补点按 */
+        /* 开关关：长按不再取消/返回上级；backlog 内长按条目
+           回跳是专用长按，保留（核心 cancel 点条目回跳） */
+        if (!_longPressCancel &&
+            !(_engine && ogs2_engine_backlog_active(_engine)))
+            return;
     }
     p = [g locationInView:[self view]];
     if (![self gamePoint:p x:&x y:&y])
@@ -2624,6 +2630,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         ogs_shell_cfg_parse([text UTF8String], &_shellCfg);
     _menuLang = _shellCfg.menu_language >= 0
         ? _shellCfg.menu_language : OGS_MENU_LANG_ZH;
+    _longPressCancel = _shellCfg.long_press_cancel != 0;
     _encodingManual = _shellCfg.encoding >= 0;
     if (_shellCfg.scale >= 0)
         _gswin5Scale = _shellCfg.scale;
@@ -2647,6 +2654,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     }
     _shellCfg.fullscreen = -1;
     _shellCfg.menu_language = _menuLang;
+    _shellCfg.long_press_cancel = _longPressCancel ? 1 : 0;
     n = ogs_shell_cfg_format(&_shellCfg, text, sizeof(text));
     if (n > 0)
         [[NSString stringWithUTF8String:text] writeToFile:path
@@ -2655,6 +2663,13 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)menuLanguage
 {
     _menuLang = (_menuLang + 1) % 3;
+    [self saveShellCfg];
+    [self refreshMenuTitles];
+}
+
+- (void)menuLongPressCancel
+{
+    _longPressCancel = !_longPressCancel;
     [self saveShellCfg];
     [self refreshMenuTitles];
 }
@@ -2683,6 +2698,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
             [self menuStr:OGS_MI_LANGUAGE],
             [NSString stringWithUTF8String:
                 ogs_menu_lang_name[_menuLang]]],
+        [NSString stringWithFormat:@"%@: %@",
+            [self menuStr:OGS_MI_LONG_PRESS_CANCEL],
+            [NSString stringWithUTF8String:
+                _longPressCancel ? ogs_menu_on[_menuLang]
+                                 : ogs_menu_off[_menuLang]]],
         _menuLang == OGS_MENU_LANG_JA ? @"閉じる" :
         _menuLang == OGS_MENU_LANG_EN ? @"Close" : @"关闭", nil];
     NSUInteger i;
@@ -2737,11 +2757,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (created) {
         UIButton *btn;
         CGFloat panelH = [[self view] bounds].size.height - 50;
-        if (panelH > 628) panelH = 628;
+        if (panelH > 670) panelH = 670;
         if (panelH < 200) panelH = 200;
         _menuPanel = [[UIScrollView alloc]
             initWithFrame:CGRectMake(10, 40, 260, panelH)];
-        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 628)];
+        [(UIScrollView *)_menuPanel setContentSize:CGSizeMake(260, 670)];
         /* 按钮按下立即送达：默认 delaysContentTouches 会拖住
            TouchDown，长按计时/按住快进都晚一拍 */
         [(UIScrollView *)_menuPanel setDelaysContentTouches:NO];
@@ -2789,6 +2809,9 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
         btn = [self menuButton:@"" y:208 action:@selector(menuLanguage)];
         [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
+        btn = [self menuButton:@"" y:250
+                        action:@selector(menuLongPressCancel)];
+        [_menuPanel addSubview:btn]; [_menuButtons addObject:btn];
         /* 常用命令两列：只留有用项。删：重播logo/首运行重置
            （诊断）、上一选择肢、4 槽存读按钮（与存档画面重复）。 */
         {
@@ -2810,7 +2833,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                 [cb setTitle:[cmds objectAtIndex:ci]
                     forState:UIControlStateNormal];
                 [cb setFrame:CGRectMake(10 + (ci % 2) * 125,
-                                        256 + (ci / 2) * 42, 115, 36)];
+                                        298 + (ci / 2) * 42, 115, 36)];
                 [self styleShellButton:cb];
                 [cb addTarget:self action:acts[ci]
              forControlEvents:UIControlEventTouchUpInside];
@@ -2842,17 +2865,17 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
                             UIControlEventTouchCancel];
             [_menuPanel addSubview:hold];
         }
-        btn = [self menuButton:@"" y:550
+        btn = [self menuButton:@"" y:592
                         action:@selector(returnToLauncher)];
         _menuListBtn = btn;
-        [btn setFrame:CGRectMake(10, 550, 115, 36)];
+        [btn setFrame:CGRectMake(10, 592, 115, 36)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"" y:550
+        btn = [self menuButton:@"" y:592
                         action:@selector(cmdExit)];
         _menuExitBtn = btn;
-        [btn setFrame:CGRectMake(135, 550, 115, 36)];
+        [btn setFrame:CGRectMake(135, 592, 115, 36)];
         [_menuPanel addSubview:btn];
-        btn = [self menuButton:@"" y:592 action:@selector(toggleMenu)];
+        btn = [self menuButton:@"" y:634 action:@selector(toggleMenu)];
         [_menuPanel addSubview:btn];
         [_menuButtons addObject:btn];
         [[self view] addSubview:_menuPanel];
