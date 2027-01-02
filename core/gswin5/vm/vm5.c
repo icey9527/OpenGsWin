@@ -378,6 +378,29 @@ static void pop_script(ogs5_vm *vm)
     vm->done = vm->depth == 0;
 }
 
+/* label 跳转同步 IF 深度（原版 FUN_00419834→FUN_0041a10c：
+   深度设为目标块深度、taken 全置 1）。不做则 IF 内 GOTO
+   深度 0 标签每轮泄漏 +1，存档/翻页循环约 31 轮后分支错乱。 */
+static void jump_to(ogs5_vm *vm, ogs5_frame *fr, int at)
+{
+    int i, depth = 0;
+    for (i = 0; i < at && i < (int)fr->scw.inst_count; i++) {
+        ogs5_inst in;
+        if (ogs5_scw_inst(&fr->scw, (uint32_t)i, &in) != OGS2_OK)
+            break;
+        if (in.opcode == 0x01BF) /* IF */
+            depth++;
+        else if (in.opcode == 0x01C2 && depth > 0) /* ENDIF */
+            depth--;
+    }
+    if (depth > 31)
+        depth = 31;
+    vm->if_depth = depth;
+    for (i = 0; i < depth; i++)
+        vm->if_stack[i] = 1;
+    fr->ip = (uint32_t)at;
+}
+
 ogs2_err ogs5_vm_step(ogs5_vm *vm, ogs5_event *ev)
 {
     ogs5_frame *fr;
@@ -432,14 +455,14 @@ next_instruction:
         if (ev->args[0].s) {
             int at = ogs5_scw_label(&fr->scw, ev->args[0].s);
             if (at < 0) return OGS2_ERR_FORMAT;
-            fr->ip = (uint32_t)at;
+            jump_to(vm, fr, at);
         }
         goto next_instruction;
     case 0x01BE: /* GOTO_IF cond, @label */
         if (ev->arg_count >= 2 && ev->args[0].i != 0 && ev->args[1].s) {
             int at = ogs5_scw_label(&fr->scw, ev->args[1].s);
             if (at < 0) return OGS2_ERR_FORMAT;
-            fr->ip = (uint32_t)at;
+            jump_to(vm, fr, at);
         }
         goto next_instruction;
     case 0x01BF: /* IF：压栈记录分支是否已执行（原版 sub_41A082/41A16B） */
@@ -614,7 +637,7 @@ ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index)
     at = ogs5_scw_label(&fr->scw, vm->sel_label[index]);
     if (at < 0)
         return OGS2_ERR_FORMAT;
-    fr->ip = (uint32_t)at;
+    jump_to(vm, fr, at);
     vm->sel_waiting = 0;
     vm->sel_count = 0;
     return OGS2_OK;
@@ -657,6 +680,6 @@ ogs2_err ogs5_vm_jump_label(ogs5_vm *vm, const char *label)
     at = ogs5_scw_label(&fr->scw, label);
     if (at < 0)
         return OGS2_ERR_FORMAT;
-    fr->ip = (uint32_t)at;
+    jump_to(vm, fr, at);
     return OGS2_OK;
 }

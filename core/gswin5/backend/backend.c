@@ -733,6 +733,26 @@ static int snapshot_load(impl5 *im, int slot)
     return 1;
 }
 
+/* SYS_SET/CFG_SET 功能号 -> SysEnv config[] 下标
+   （FUN_004235a0 字段偏移，索引=(偏移-0xDC)/4）。
+   此前直用功能号当下标：消息速度读到 0、auto 速度恒 0、
+   CFG_SET 27 污染音量字段。未映射返回 -1。 */
+static int cfg_index(int fn)
+{
+    static const struct { int fn, idx; } map[] = {
+        {10,4},{11,5},{12,6},{13,8},{14,17},{15,18},{16,22},
+        {17,27},{18,28},{19,29},{20,31},{21,30},{22,23},{23,25},
+        {24,24},{25,16},{26,15},{27,32},{30,21},{31,13},{35,14},
+        {60,36},{61,35},{67,34},{68,39},{69,33},{70,41},{71,40},
+        {76,42}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+        if (map[i].fn == fn)
+            return map[i].idx;
+    return -1;
+}
+
 /* 处理一个 VM 事件；返回 1 表示进入等待（本轮 update 停）。 */
 static int handle_event(impl5 *im, const ogs5_event *ev)
 {
@@ -750,23 +770,30 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                 s0 ? s0 : "", s1 ? s1 : "", im->vm.depth, im->wait_kind);
     switch (ev->opcode) {
     /* ---- 系统 ---- */
-    case 0x00CE: /* CFG_SET idx,val,... */
-        if (a0 >= 0 && a0 < 128)
-            im->config[a0] = a1;
-        break;
-    case 0x00D0: /* SYS_SET cfg_idx,var_idx：配置值载入 kind4 变量 */
-        if (a0 >= 0 && a0 < 128 && a1 >= 0 && a1 < OGS5_VAR_COUNT)
-            im->vm.var4[a1] = im->config[a0];
-        break;
-    case 0x00D2: { /* CG_FLAG 0：剧情以 var2[3000+cg_id]=1 解锁，
-                      鉴赏脚本判 var4[2000+var4[1000+k]]，此处同步
-                      （此前空转，已解锁槽靠残留 var4 偶然显示） */
-        int i;
-        for (i = 0; i < 1000; i++)
-            im->vm.var4[2000 + i] = im->vm.var2[3000 + i];
+    case 0x00CE: { /* CFG_SET fn,val,...：功能号映射 config 下标
+                      （FUN_00423a86）；音量 fn17/19/20/21 的 val
+                      为 0..241，存衰减 val-241 */
+        int idx = cfg_index(a0);
+        if (idx >= 0)
+            im->config[idx] = (a0 == 17 || a0 == 19 || a0 == 20 ||
+                               a0 == 21) ? a1 - 241 : a1;
         break;
     }
-    case 0x00D3: /* SYS_RESET 0 */
+    case 0x00D0: { /* SYS_SET fn,var_idx：配置值载入 kind4 变量 */
+        int idx = cfg_index(a0);
+        if (idx >= 0 && a1 >= 0 && a1 < OGS5_VAR_COUNT)
+            im->vm.var4[a1] = im->config[idx];
+        break;
+    }
+    case 0x00D2: /* CG_FLAG 0：原版清 skip flag+复位光标
+                    （FUN_0041922e）；CG 解锁判定 var4[2000+]
+                    由 SysCGModeFlag 脚本自己同步 */
+        im->skip_mode = 0;
+        im->ctrl_skip = 0;
+        break;
+    case 0x00D3: /* SYS_RESET 0：原版清 auto flag（FUN_0041925c） */
+        im->auto_mode = 0;
+        im->auto_timer_ms = 0;
         break;
     case 0x00D4: /* ROOT_SET flag：主线进行中标志 */
         im->root_flag = a0;
@@ -786,16 +813,9 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     case 0x00DD: /* TITLE_EXIT */
         im->vm.done = 1;
         break;
-    case 0x00DE: /* CFG_APPLY 0/1：音量等配置生效 */
-        if (im->audio) {
-            int v;
-            v = clampi(im->vm.var4[50] * 100 / 241, 0, 100);
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_BGM, v);
-            v = clampi(im->vm.var4[51] * 100 / 241, 0, 100);
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_SE, v);
-            v = clampi(im->vm.var4[53] * 100 / 241, 0, 100);
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_VOICE, v);
-        }
+    case 0x00DE: /* CFG_APPLY 0/1：原版全屏/窗口切换
+                    （FUN_00402034），壳层无全屏概念时无操作；
+                    此前当音量生效且量纲错，点全屏清零三路音量 */
         break;
     case 0x00DF: /* WAIT ms */
         if (a0 > 0) {
@@ -1213,8 +1233,15 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         break;
     case 0x01F3: /* SAVE_INIT 0 */
         break;
-    case 0x01F4: /* CG_INIT a,0 */
-        break;
+    case 0x01F4: /* CG_INIT a,0：原版菜单选择等待点（dense
+                     case 150 清 running flag，update 以 opcode
+                     500 为等待）。MENU_SEL 只准备按钮不阻塞，
+                     中间 FADE/SET/MENU_SCROLL 须先执行。 */
+        im->last_menu_inst = ev->inst_index;
+        im->last_menu_depth = im->vm.depth;
+        im->menu_visible = 1;
+        im->wait_kind = OGS5_WAIT_MENU;
+        return 1;
     case 0x01F5: { /* MENU_ONKEY id,kind,@label */
         btn5 *b = btn_get(im, a0, 1);
         if (b) {
@@ -1278,12 +1305,10 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         }
         break;
     }
-    case 0x0202: /* MENU_SEL a,b,0 */
-        im->last_menu_inst = ev->inst_index;
-        im->last_menu_depth = im->vm.depth;
+    case 0x0202: /* MENU_SEL a,b,0：只准备/排序按钮不阻塞
+                     （原版 dense case 160），等待在 CG_INIT */
         im->menu_visible = 1;
-        im->wait_kind = OGS5_WAIT_MENU;
-        return 1;
+        break;
     case 0x0206: /* MENU_CANCEL @label */
         strncpy(im->menu_cancel, s0 ? s0 : "",
                 sizeof(im->menu_cancel) - 1);
@@ -1312,16 +1337,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     case 0x028D: /* CFG_UI ~：SysConfigMode SELECT_NEXT 标签落点，
                      开关 handler 改完按钮后 GOTO 此处再次等待
                      菜单选择（同 MENU_SEL）；此前当配置生效直接
-                     穿过到 ID_OK/EXIT 段，CONFIG 一进就退/循环。
-                     等待前顺带配置音量生效（同 CFG_APPLY）。 */
-        if (im->audio) {
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_BGM,
-                clampi(im->vm.var4[50] * 100 / 241, 0, 100));
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_SE,
-                clampi(im->vm.var4[51] * 100 / 241, 0, 100));
-            ogs2_audio_set_volume(im->audio, OGS2_AUDIO_VOICE,
-                clampi(im->vm.var4[53] * 100 / 241, 0, 100));
-        }
+                     穿过到 ID_OK/EXIT 段，CONFIG 一进就退/循环。 */
         im->last_menu_inst = ev->inst_index;
         im->last_menu_depth = im->vm.depth;
         im->menu_visible = 1;

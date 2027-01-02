@@ -1042,8 +1042,10 @@ int main(int argc, char **argv)
         sb_int(&b, 40); sb_end(&b);
         sb_begin(&b, 0x01F6, 0); sb_end(&b); /* MENU_END */
         sb_begin(&b, 0x0206, 0); sb_lblarg(&b, "OK"); sb_end(&b);
-        sb_begin(&b, 0x0202, 0); /* MENU_SEL */
+        sb_begin(&b, 0x0202, 0); /* MENU_SEL 只准备不阻塞 */
         sb_int(&b, 1); sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
+        sb_begin(&b, 0x01F4, 0); /* CG_INIT 菜单等待点 */
+        sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
         sb_begin(&b, 0x01BD, 0); sb_lblarg(&b, "FIN"); sb_end(&b);
         sb_label(&b, "OK");
         sb_begin(&b, 0x01A8, 0); sb_int(&b, 3);
@@ -1239,6 +1241,8 @@ int main(int argc, char **argv)
         sb_int(&b, 0); sb_end(&b);
         sb_begin(&b, 0x0202, 0);
         sb_int(&b, 1); sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
+        sb_begin(&b, 0x01F4, 0);
+        sb_int(&b, 0); sb_int(&b, 0); sb_end(&b);
         sb_label(&b, "OK");
         sb_begin(&b, 0x01A8, 0); sb_int(&b, 7);
         sb_strarg(&b, "after-menu"); sb_omit(&b); sb_end(&b);
