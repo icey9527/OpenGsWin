@@ -408,6 +408,22 @@ void ogs2_textbox_draw(ogs2_fb *fb, const ogs2_textbox *box,
         cols = 1;
     cx = 0;
     cy = 0;
+    /* 说话人名字行瞬显【名字】（此前剥掉不画，GsWin5 正文
+       无名字）；正文下移一行 */
+    if (box->name && box->name_len) {
+        size_t npos = 0;
+        int ncx = 0;
+        while (npos < box->name_len) {
+            size_t adv = 1;
+            uint32_t key = ogs2_text_decode_next(
+                box->enc, box->name + npos, box->name_len - npos, &adv);
+            npos += adv ? adv : 1;
+            ogs2_text_draw_glyph(fb, atlas, key, x + 12 + ncx * cell,
+                                 y + 10, cell - 2, cell - 2, 0xFFE0);
+            ncx++;
+        }
+        cy = 1;
+    }
     while (pos < box->text_len && shown < box->shown_chars) {
         size_t adv = 1;
         uint32_t key = ogs2_text_decode_next(box->enc, box->text + pos,
