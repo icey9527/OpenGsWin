@@ -113,7 +113,7 @@ static void test_text(void)
 
     /* 名字解析 #F【名前】#F\n正文（CP932） */
     {
-        const uint8_t m[] = {'#','F',0x81,0x79,0x96,0xBC,0x81,0x7A,
+        static const uint8_t m[] = {'#','F',0x81,0x79,0x96,0xBC,0x81,0x7A,
                              '#','F','\n','A','B'};
         const uint8_t *name, *body;
         size_t name_len, body_len;
