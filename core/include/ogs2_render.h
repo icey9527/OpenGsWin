@@ -23,6 +23,8 @@ typedef struct ogs2_image {
     uint16_t colorkey; /* 左上角像素，色键贴图/命中用 */
     int src_bpp;       /* 源 GRP 位深 8/24/32，0=合成图 */
     uint8_t *index;    /* 8bpp 原始索引平面（SYSG001M/402 像素命中），或 NULL */
+    int off_x, off_y;  /* GsWin5 IMG 头放置偏移（flag15 时有效，
+                          立绘/OBG 默认坐标），GsWin2 为 0 */
 } ogs2_image;
 
 /* GRP 解码（8/24/32bpp，载荷可 LZSS 压缩）。坏数据返回错误码，不崩溃。

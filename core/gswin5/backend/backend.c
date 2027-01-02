@@ -248,6 +248,12 @@ static void layer_load_image(impl5 *im, layer5 *l, const char *name)
             l->w = img.width;
         if (l->h == 0)
             l->h = img.height;
+        /* IMG 头放置偏移为默认坐标（立绘/OBG），脚本
+           SPR_INIT 显式坐标随后覆盖 */
+        if (img.off_x || img.off_y) {
+            l->x = img.off_x;
+            l->y = img.off_y;
+        }
         return;
     }
     im->missing_res++;
@@ -1018,7 +1024,10 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         l = layer_get(im, a0);
         if (l) {
             l->x = 0; l->y = 0; l->w = 800; l->h = 600;
-            l->solid = a1 == -65536 ? 0xFFFF : 0x0000;
+            /* a1 是 ARGB 颜色：-1 白闪、-65536(0xFFFF0000) 红闪
+               （此前反了，白闪做成黑闪、红闪做成白闪） */
+            l->solid = ogs2_rgb565((a1 >> 16) & 0xFF, (a1 >> 8) & 0xFF,
+                                   a1 & 0xFF);
             l->visible = 1;
             layer_anim(l, 2, a4, 256, 0);
         }
@@ -1072,13 +1081,9 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             l->x = 0; l->y = 0; l->w = 0; l->h = 0;
             l->sx = l->sy = l->sw = l->sh = 0;
             layer_load_image(im, l, s1);
-            /* slot5=OBG 横幅叠层：真包 OBG* 全为 800x347 且
-               alpha 上下羽化，叠在全屏 BG 上；贴 y=0 会成
-               上半室内/下半旧 BG 的硬分割（实测投诉），
-               羽化边表明横幅应垂直居中露出上下底图。
-               居中偏移为推断（原版 dispatch 未确证）。 */
-            if (a0 == 5 && l->has_img && l->img.height < 600)
-                l->y = (600 - l->img.height) / 2;
+            /* slot5=OBG 横幅：IMG 头偏移 (0,64) 已由
+               layer_load_image 设为默认坐标（此前推断居中
+               y=126 偏下 62px） */
             l->visible = 1;
             l->param[11] = 80000;
             layer_anim(l, 1, a4, 0, 256);

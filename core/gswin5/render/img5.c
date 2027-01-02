@@ -123,6 +123,12 @@ ogs2_err ogs5_img_decode(const uint8_t *data, size_t size, ogs2_image *img)
 
     img->width = (int)w;
     img->height = (int)h;
+    /* 头 @0x20 flag=15 时 @0x24/@0x28 为放置坐标（立绘/OBG，
+       真包 117 张）；此前丢弃，立绘全贴左上角偏 97-245px */
+    if (ogs2_rd32(data + 0x20) == 15) {
+        img->off_x = (int32_t)ogs2_rd32(data + 0x24);
+        img->off_y = (int32_t)ogs2_rd32(data + 0x28);
+    }
     img->has_alpha = has_alpha;
     img->px = px;
     img->alpha = alpha;
