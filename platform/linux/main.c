@@ -160,7 +160,10 @@ typedef struct {
 } shell;
 
 static void shell_settings_save(shell *sh);
-#ifdef __vita__
+/* TTF 叠字：PSV 内置思源黑体；Linux/PortMaster 无图集时动态
+   加载系统 SDL2_ttf + 系统黑体（不加链接依赖，缺库退回图集）。 */
+#if defined(__vita__) || (defined(__linux__) && !defined(__PS2__))
+#define OGS_TTF_OVERLAY 1
 static int vita_font_open(int px); /* 定义见贴帧前 TTF 叠字段 */
 #endif
 
@@ -1196,6 +1199,10 @@ static int launch_gswin2(void *user, const ogs_launcher_entry *entry)
 #else
     if (sh->atlas.data)
         ogs2_engine_set_atlas(sh->eng, &sh->atlas);
+#ifdef OGS_TTF_OVERLAY
+    else
+        (void)vita_font_open(22); /* 无图集：系统 TTF 叠字 */
+#endif
 #endif
     system_load(sh);
     if (entry->has_encoding) /* ini 编码优先于 System.sav 旧设置 */
@@ -1325,6 +1332,10 @@ static int launch_gswin5(void *user, const ogs_launcher_entry *entry)
 #else
     if (sh->atlas.data)
         ogs5_backend_set_atlas(sh->be5->impl, &sh->atlas);
+#ifdef OGS_TTF_OVERLAY
+    else
+        (void)vita_font_open(22); /* GsWin5 无图集正文靠系统 TTF */
+#endif
 #endif
     ogs2_engine_settings(sh->eng)->encoding = entry->has_encoding
         ? entry->encoding : OGS2_ENCODING_CP936;
@@ -1940,15 +1951,55 @@ static void draw_launcher(shell *sh)
                   ogs2_rgb565(150, 150, 170), 1);
 }
 
-#ifdef __vita__
+#ifdef OGS_TTF_OVERLAY
 /* PSV 正文直接用 TTF：vpk 内置全量思源黑体（Noto Sans CJK SC，
    OFL，随包附 OFL.txt），不生成字库图集文件。整行交给
    SDL2_ttf/FreeType 原生排版渲染（TTF_RenderUTF8_Blended）：
    【】（）等符号的轴承、字宽、基线全用字体原生度量，不逐字
    手动偏移（旧逐字 minx/miny 叠加会裁符号、错基线）。
    壳只决定行首坐标与换行（游戏逻辑几何），行内排版归字体。 */
-#include <SDL_ttf.h>
 #include "../psv/codepage_map.h"
+#ifdef __vita__
+#include <SDL_ttf.h>
+#else
+/* Linux/PortMaster：dlopen 系统 SDL2_ttf，函数签名自声明，
+   不加链接/头文件依赖（交叉编译与掌机系统库差异都兜得住）。 */
+#include <dlfcn.h>
+typedef struct TTF_Font TTF_Font;
+static int (*pTTF_Init)(void);
+static TTF_Font *(*pTTF_OpenFontIndex)(const char *, int, long);
+static void (*pTTF_CloseFont)(TTF_Font *);
+static SDL_Surface *(*pTTF_RenderUTF8_Blended)(TTF_Font *, const char *,
+                                               SDL_Color);
+static int (*pTTF_SizeUTF8)(TTF_Font *, const char *, int *, int *);
+#define TTF_Init pTTF_Init
+#define TTF_OpenFontIndex pTTF_OpenFontIndex
+#define TTF_CloseFont pTTF_CloseFont
+#define TTF_RenderUTF8_Blended pTTF_RenderUTF8_Blended
+#define TTF_SizeUTF8 pTTF_SizeUTF8
+static int ttf_load(void)
+{
+    void *h;
+    if (pTTF_Init)
+        return 1;
+    h = dlopen("libSDL2_ttf-2.0.so.0", RTLD_NOW);
+    if (!h)
+        h = dlopen("libSDL2_ttf.so", RTLD_NOW);
+    if (!h)
+        return 0;
+    pTTF_Init = (int (*)(void))dlsym(h, "TTF_Init");
+    pTTF_OpenFontIndex = (TTF_Font * (*)(const char *, int, long))
+        dlsym(h, "TTF_OpenFontIndex");
+    pTTF_CloseFont = (void (*)(TTF_Font *))dlsym(h, "TTF_CloseFont");
+    pTTF_RenderUTF8_Blended =
+        (SDL_Surface * (*)(TTF_Font *, const char *, SDL_Color))
+        dlsym(h, "TTF_RenderUTF8_Blended");
+    pTTF_SizeUTF8 = (int (*)(TTF_Font *, const char *, int *, int *))
+        dlsym(h, "TTF_SizeUTF8");
+    return pTTF_Init && pTTF_OpenFontIndex && pTTF_CloseFont &&
+           pTTF_RenderUTF8_Blended && pTTF_SizeUTF8;
+}
+#endif
 
 static TTF_Font *vita_font;
 static int vita_font_tried;
@@ -1960,17 +2011,46 @@ static int vita_font_open(int px)
         return 1;
     if (!vita_font_tried) {
         vita_font_tried = 1;
+#ifndef __vita__
+        if (!ttf_load())
+            return 0;
+#endif
         if (TTF_Init() != 0)
             return 0;
     }
+    if (!TTF_Init)
+        return 0;
     if (vita_font) {
         TTF_CloseFont(vita_font);
         vita_font = NULL;
     }
+#ifdef __vita__
     /* app0:font.ttc 为 NotoSansCJK-Regular.ttc，索引 2 = SC */
     vita_font = TTF_OpenFontIndex("app0:font.ttc", px, 2);
     if (!vita_font)
-        vita_font = TTF_OpenFont("app0:font.ttf", px);
+        vita_font = TTF_OpenFontIndex("app0:font.ttf", px, 0);
+#else
+    {
+        static const struct { const char *path; long idx; } fonts[] = {
+            { "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2 },
+            { "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2 },
+            { "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0 },
+            { "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0 },
+            { "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0 },
+        };
+        const char *env = getenv("OGS_FONT");
+        size_t i;
+        if (env && env[0])
+            vita_font = TTF_OpenFontIndex(env, px, 0);
+        for (i = 0; !vita_font && i < sizeof(fonts) / sizeof(fonts[0]); i++)
+            vita_font = TTF_OpenFontIndex(fonts[i].path, px, fonts[i].idx);
+        if (vita_font)
+            fprintf(stderr, "TTF overlay font px=%d\n", px);
+        else
+            fprintf(stderr, "TTF overlay: no system font/SDL2_ttf, "
+                            "text needs font.atlas\n");
+    }
+#endif
     vita_font_px = px;
     return vita_font != NULL;
 }
@@ -2152,8 +2232,9 @@ static SDL_Color vita_argb_dim(uint32_t argb, int keep)
 
 static int vita_overlay_active(shell *sh)
 {
-    return vita_font != NULL && sh->started && !sh->menu_open &&
-           !sh->launcher_active;
+    /* 有图集时核心已画字，叠字只在无图集时启用防双写（PSV 无图集） */
+    return vita_font != NULL && !sh->atlas.data && sh->started &&
+           !sh->menu_open && !sh->launcher_active;
 }
 
 static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
@@ -2354,7 +2435,7 @@ static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
         }
     }
 }
-#endif /* __vita__ */
+#endif /* OGS_TTF_OVERLAY */
 
 /* 贴一帧：PS2 GS 纹理只认 ABGR1555/8888，RGB565 先逐像素
    转 1555（R5G5B5+A1，绿丢 1 位）；其余平台直贴。 */
@@ -2380,7 +2461,7 @@ static void present_frame(shell *sh, SDL_Renderer *ren, SDL_Texture *tex,
     SDL_RenderClear(ren);
     SDL_UpdateTexture(tex, NULL, src, OGS2_LOGICAL_W * 2);
     SDL_RenderCopy(ren, tex, NULL, dst);
-#ifdef __vita__
+#ifdef OGS_TTF_OVERLAY
     if (vita_overlay_active(sh))
         vita_draw_game_text(sh, ren, dst);
 #endif
