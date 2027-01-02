@@ -30,7 +30,9 @@ void ogs5_backend_set_atlas(void *impl, const ogs2_atlas *atlas);
 void ogs5_backend_set_encoding(void *impl, int encoding);
 /* 音频拉取：44100Hz 16-bit 立体声，frames 帧写入 out（2*frames 个）。 */
 void ogs5_backend_audio_render(void *impl, int16_t *out, size_t frames);
-/* 存读回调（壳层落盘用）：is_load=0 存档、1 读档，slot 为槽号。
+/* 存读回调（壳层落盘用）：is_load=0 存档、1 读档、2 探测
+   槽位文件是否存在（LOAD_RUN 填 var4[20+k] 启用判定，
+   返回 1=有档），slot 为槽号。
    SAVE_SLOT 时后端先做进程内快照再回调，壳层在回调里调
    ogs5_backend_save_bytes 取 data%03d.sav 字节落盘；
    LOAD_SLOT 时先回调，壳层读文件调 ogs5_backend_load_bytes

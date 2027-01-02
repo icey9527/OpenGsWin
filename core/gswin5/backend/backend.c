@@ -539,17 +539,20 @@ static int sys_push(impl5 *im, const char *script)
         return 0;
     im->sys_msg_waiting = im->wait_kind == OGS5_WAIT_MSG;
     im->sys_menu_waiting = im->wait_kind == OGS5_WAIT_MENU;
-    if (im->sys_menu_waiting) {
-        memcpy(im->sys_btns, im->btns, sizeof(im->btns));
-        im->sys_menu_base = im->menu_base;
-        im->sys_menu_chip = im->menu_chip_layer;
-        im->sys_menu_z = im->menu_z;
-        im->sys_menu_hover = im->menu_hover;
-        im->sys_menu_scroll = im->menu_scroll;
-        memcpy(im->sys_menu_cancel, im->menu_cancel,
-               sizeof(im->sys_menu_cancel));
-        /* 系统脚本（鉴赏等）会清/覆盖图层，退出后标题背景没了：
-           原图层整表隔离，系统画面用新表，返回时换回 */
+    {
+        if (im->sys_menu_waiting) {
+            memcpy(im->sys_btns, im->btns, sizeof(im->btns));
+            im->sys_menu_base = im->menu_base;
+            im->sys_menu_chip = im->menu_chip_layer;
+            im->sys_menu_z = im->menu_z;
+            im->sys_menu_hover = im->menu_hover;
+            im->sys_menu_scroll = im->menu_scroll;
+            memcpy(im->sys_menu_cancel, im->menu_cancel,
+                   sizeof(im->sys_menu_cancel));
+        }
+        /* 系统脚本（鉴赏等）会清/覆盖图层：原图层整表隔离，
+           系统画面用新表，返回时换回。MSG 等待进入同样隔离，
+           否则鉴赏退出后正文背景变成鉴赏图。 */
         im->sys_layers = im->layers;
         im->layers = (layer5 *)calloc(LAYER_MAX, sizeof(layer5));
         if (!im->layers) {
@@ -842,7 +845,26 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                      606 后跟 END（弹栈后 END 不再执行，无害）；
                      605 在 Query 的 YES 路径后 GOTO EXIT 再 606，
                      本身不返回。此处 606=藏系统层 624/625+弹栈
-                     回调用方（标题 GOTO ENTRY / 正文重演当前句）。 */
+                     回调用方（标题 GOTO ENTRY / 正文重演当前句）。
+                     605 按 cfg_opt 模式（SysQuery* 入口 CFG_OPT
+                     0,5 回标题/0,6 退出，decomp FUN_0041bad9）：
+                     5=reset+压 SysRetTitle，6=退出；此前空转，
+                     点「是」等于「否」弹回正文。 */
+        if (a0 == 605 && im->cfg_opt[0] == 5) {
+            reset_backend_state(im, 0, 1);
+            reset_var4_418c67(im);
+            /* 截断到根帧再压 SysRetTitle，其 RET_MAIN/CALL_SCR
+               Main 正常回标题流程 */
+            while (im->vm.depth > 1)
+                ogs5_vm_pop_script(&im->vm);
+            im->sys_depth = 0;
+            ogs5_vm_push_script(&im->vm, "SysRetTitle");
+            return 1;
+        }
+        if (a0 == 605 && im->cfg_opt[0] == 6) {
+            im->vm.done = 1;
+            return 1;
+        }
         if (a0 == 606) {
             l = layer_get(im, 624);
             if (l)
@@ -1343,8 +1365,23 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         im->menu_visible = 1;
         im->wait_kind = OGS5_WAIT_MENU;
         return 1;
-    case 0x028E: /* LOAD_RUN ~：存档槽列表绘制（按钮已由脚本定义） */
+    case 0x028E: { /* LOAD_RUN ~：按当前页 var2[11] 扫描 20 槽，
+                      置 var4[20+k] 启用判定（SysLoadMode IF
+                      var4[20+k]!=0）；此前空转，LOAD 槽全禁用
+                      点不了。探测经 save_cb is_load=2，进程内
+                      快照也算有档。日期/标题绘制未做。 */
+        int k, page = im->vm.var2[11];
+        if (page < 0) page = 0;
+        if (page > 4) page = 4;
+        for (k = 0; k < 20; k++) {
+            int slot = page * 20 + k;
+            int has = slot < SNAP_MAX && im->snaps[slot].var4 != NULL;
+            if (!has && im->save_cb)
+                has = im->save_cb(im->save_user, slot, 2);
+            im->vm.var4[20 + k] = has ? 1 : 0;
+        }
         break;
+    }
     case 0x0292: /* BGM_UI ~：SysBGMMode SELECT_NEXT 标签落点，
                      同 CFG_UI 再次等待菜单选择 */
         im->last_menu_inst = ev->inst_index;
@@ -1519,8 +1556,9 @@ static void render(impl5 *im)
        中间半透明黑底。选择肢等待时不画（原版选择窗独立）。
        名字在正文首行【】内，不另画名字牌。 */
     if (im->win_visible && im->box.visible && !im->ui_hidden &&
+        !im->sys_depth &&
         im->wait_kind != OGS5_WAIT_SEL &&
-        im->wait_kind != OGS5_WAIT_MENU) { /* 系统菜单画面不叠消息窗 */
+        im->wait_kind != OGS5_WAIT_MENU) { /* 系统画面不叠消息窗 */
         ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 16, 443,
                           768, 142);
         ui_images_load(im);
@@ -1813,15 +1851,15 @@ static void update(void *p, uint32_t dt_ms)
                 memcpy(im->menu_cancel, im->sys_menu_cancel,
                        sizeof(im->menu_cancel));
                 im->sys_menu_waiting = 0;
-                if (im->sys_layers) {
-                    int i;
-                    for (i = 0; i < LAYER_MAX; i++)
-                        if (im->layers[i].has_img)
-                            ogs2_image_free(&im->layers[i].img);
-                    free(im->layers);
-                    im->layers = im->sys_layers;
-                    im->sys_layers = NULL;
-                }
+            }
+            if (im->sys_layers) {
+                int i;
+                for (i = 0; i < LAYER_MAX; i++)
+                    if (im->layers[i].has_img)
+                        ogs2_image_free(&im->layers[i].img);
+                free(im->layers);
+                im->layers = im->sys_layers;
+                im->sys_layers = NULL;
             }
             im->sys_msg_waiting = 0;
             /* 返回的下层若是 SysTitle 不是新进标题：别让边沿
@@ -2244,7 +2282,10 @@ static int command(void *p, int cmd)
         if (im->skip_mode)
             im->auto_mode = 0;
         return 1;
-    case 13:
+    case 13: /* 快存：菜单/系统画面等待时快照不含按钮状态，
+                快读会卡死/自动确认，拒绝并由壳提示 */
+        if (im->wait_kind == OGS5_WAIT_MENU || im->sys_depth)
+            return 0;
         snapshot_save(im, SNAP_MAX - 1);
         if (!im->snaps[SNAP_MAX - 1].used)
             return 0;
@@ -2252,6 +2293,8 @@ static int command(void *p, int cmd)
             im->save_cb(im->save_user, SNAP_MAX - 1, 0);
         return 1;
     case 14:
+        if (im->wait_kind == OGS5_WAIT_MENU || im->sys_depth)
+            return 0;
         if (im->save_cb)
             im->save_cb(im->save_user, SNAP_MAX - 1, 1);
         if (!snapshot_load(im, SNAP_MAX - 1))

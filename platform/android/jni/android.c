@@ -418,6 +418,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     if (!sh.be5 || slot < 0 || slot >= 128) return 0;
     gswin5_save_dir(dir, sizeof(dir));
     snprintf(path, sizeof(path), "%s/data%03d.sav", dir, slot);
+    if (is_load == 2) {
+        FILE *f = fopen(path, "rb");
+        if (f) fclose(f);
+        return f != NULL;
+    }
     if (is_load) {
         size_t size = 0;
         uint8_t *data = read_file(path, &size);

@@ -889,6 +889,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         return 0;
     path = [[self gswin5SaveDir] stringByAppendingPathComponent:
         [NSString stringWithFormat:@"data%03d.sav", slot]];
+    if (isLoad == 2) /* LOAD_RUN 探测槽位存在 */
+        return [[NSFileManager defaultManager] fileExistsAtPath:path];
     if (!isLoad) {
         uint8_t *buf = NULL;
         size_t len = 0;

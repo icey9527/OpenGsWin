@@ -1055,6 +1055,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
     }
     snprintf(path, sizeof(path), "%s/SAVE/data%03d.sav",
              sh->save_dir, slot);
+    if (is_load == 2) { /* LOAD_RUN 探测槽位存在 */
+        FILE *f = fopen(path, "rb");
+        if (f) fclose(f);
+        return f != NULL;
+    }
     if (!is_load) {
         uint8_t *buf = NULL;
         size_t len = 0;
