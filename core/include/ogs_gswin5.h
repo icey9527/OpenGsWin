@@ -401,6 +401,9 @@ ogs2_err ogs5_vm_choose(ogs5_vm *vm, int index);
 ogs2_err ogs5_vm_push_script(ogs5_vm *vm, const char *script);
 /* 当前脚本内跳标签（菜单 ONKEY/CANCEL 用）。 */
 ogs2_err ogs5_vm_jump_label(ogs5_vm *vm, const char *label);
+/* 弹栈返回调用方脚本（CFG_LAYER 606 系统画面结束用）；
+   depth<=1 时不弹根帧，返回 OGS2_ERR_RANGE。 */
+ogs2_err ogs5_vm_pop_script(ogs5_vm *vm);
 /* 求值一个参数（供测试/壳层）；省略参返回 type=0。 */
 ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
                       const ogs5_inst *inst, int arg, ogs5_value *out);

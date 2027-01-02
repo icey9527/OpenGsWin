@@ -74,14 +74,41 @@ config<->var4 搬运、TITLE_OPT/SAVE_DRAW/LOAD_UI 压栈系统脚本。
 tap 命中，hover 悬停源矩形+TITLE_SE，cancel 走 MENU_CANCEL 标签。
 引擎 UI 图（原版 FUN_00412516 写死加载，2027-01-02 真包实测）：
 对话框 SYSMSGWND 部件左角 src(0,504,94x142)->(16,443)、右角
-src(94,504)->(688,443)、按钮条首行 src(188,536,568x32)->
+src(94,504)->(688,443)、按钮条首行 src(188,536,568x24)->
 (114,562)，中间半透明黑底 16,443,768x142，名字在正文【】内
-不另画牌；选择肢底板 SYSSELWND1/2（常态深紫/悬停白）543x36
+不另画牌。按钮条按 alpha 列段实测接线（dst y562 h24）：
+▶x115、>>x137、<<x159、LOADx181 w36、SAVEx219 w36、▲x258、
+▼x282、●x306（其余 w20）；LOAD/SAVE 压栈 SysLoadMode/
+SysSaveMode，▶/>> 切 auto/skip，<< /▲ 开回想，● 隐藏 UI
+（LOAD/SAVE 外图标语义为推断），悬停取第二行 src y558 蓝切片。
+选择肢底板 SYSSELWND1/2（常态深紫/悬停白）543x36
 居中 x128、bh36 间隔8，悬停白板文字深色（各壳叠字同口径，
 iOS/安卓选择肢与回想叠字同日补齐，此前只有 MSG）。资源缺失
 回退纯色板。Linux 无 WM 全屏窗口尺寸兜底、resize 重绘、
 renderer 输出尺寸 dst 与事件坐标换算同日修复（Xvfb 1024 真跑
 logo->标题->START->正文->选择肢截图验证）。
+系统画面（2027-01-02 真包脚本结构确证）：SysConfigMode/
+SysLoadMode/SysSaveMode 把 800x600 全屏图载入层 46、chip 载入
+层 47，再以 SPR_PARAM 625,6,46 让层 625 引用背景图；param6
+引用即显示，否则只剩标题背景与按钮金色圆点。CONFIG/BGM 的
+SELECT_NEXT 分别落在 CFG_UI/BGM_UI，二者是再次等待菜单而非
+直接穿过。系统画面 EXIT 段以 CFG_LAYER 606 收尾；CONFIG 的
+606 后直接接开关 handler、无 END/RET，故 606 必须藏 624/625
+并弹栈，否则落入 handler 与 SELECT_NEXT/EXIT 死循环，Esc/
+右键退不出。返回正文时恢复压栈前 ui_hidden/win_visible，
+避免退出脚本 UI_MODE 藏起对话框后回不来。CG 已解锁槽以
+MENU_GROUP field9=8 指定 SysCGModeThumb 为图源层；忽略它会
+从 chip 图按缩略图矩形取图而花屏。CONFIG 音量 knob/增减钮
+带 MENU_FLAG flag3=32 且标签落点与 OK/END 重合，点按不跳
+标签以免误退出；拖动调音量尚未接线。消息速度 var4[54]：
+0=NOWAIT/1=速い/2=普通/3=遅い；auto 速度 var4[63]：
+0=速い/1=普通/2=遅い（具体 ms 为移植缺省）。Linux 壳
+TTF 叠字不在后端 fb 内，贴屏不能只比 fb：auto 同 BG 推进
+下一句时 fb 可不变，只比 fb 会停在旧句（A 键看似不推进，
+trace 实际 msg 已前进），叠字激活且 gen 变化必须 present。
+标题終了先黑屏
+再 SE_WAIT_ALL、TITLE_EXIT；音频不渲染时 SE 等待加 15s
+超时兜底，避免黑屏卡死。
 存读：进程内快照（调用栈脚本+ip、var4/str40/if/sel/entry、场景、BG 名；var2 不回滚）保证
 无壳层回调也可存/读，回调 ogs5_save_cb 供壳层落盘。
 回归：合成脚本（IF/ELIF/ELSE、菜单禁用按钮、选择肢、存读重放）
@@ -91,7 +118,7 @@ opening MSG，unknown opcode=0（tests/gswin5_test.c）。
 推断/近似（无图音包与原版实测，未确证）：BG 落 591 层、
 BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 归类（6/25/33 入、7/16/23/24/27/32 出）、588 黑/白闪烁、
-菜单滚动、CFG_LAYER/UI_MODE 细节、
+菜单滚动、UI_MODE 细节、CFG_LAYER 605、OBG 横幅 y 偏移、
 同层多动画槽及 STAFF 滚动细节（KEY_WAIT 之后的 STAFF_WAIT 不再等待）。
 
 | opcode | 名称 | 类 | 阻塞 | 接线 |
@@ -102,7 +129,7 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 | 0x00CC | STR_FILL | SYSTEM |  | VM 内部：字符串槽清空 |
 | 0x00CE | CFG_SET | SYSTEM |  | config[idx]=val |
 | 0x00D0 | SYS_SET | SYSTEM |  | var4[var]=config[cfg] |
-| 0x00D2 | CG_FLAG | SYSTEM |  | 记录（CG 标志在 var2） |
+| 0x00D2 | CG_FLAG | SYSTEM |  | var2[3000+i] 同步到 var4[2000+i]（鉴赏判定） |
 | 0x00D3 | SYS_RESET | SYSTEM |  | 记录 |
 | 0x00D4 | ROOT_SET | SYSTEM |  | 主线标志 |
 | 0x00D5 | SAVE_SLOT | SYSTEM |  | 进程内快照+回调 |
@@ -113,12 +140,12 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 | 0x00E1 | KEY_WAIT | SYSTEM | 是 | 按键/tap 等待 |
 | 0x00E3 | STAFF_START | SYSTEM |  | 记录退出标签 |
 | 0x00E4 | STAFF_WAIT | SYSTEM |  | 清 STAFF 登记 |
-| 0x00EB | CFG_LAYER | SYSTEM |  | UI 层组切换 |
+| 0x00EB | CFG_LAYER | SYSTEM |  | 606=藏系统层 624/625 并弹栈回调用方；605 不返回 |
 | 0x0130 | SPR_INIT | SPRITE |  | 层位置 |
 | 0x0133 | SPR_SIZE | SPRITE |  | 层尺寸 |
 | 0x0134 | SPR_CLIP | SPRITE |  | 层裁剪宽 |
 | 0x013A | SPR_RECT | SPRITE |  | 层源矩形 |
-| 0x013F | SPR_PARAM | SPRITE |  | 层参数 1..42（1=显隐 6=引用图 11=优先级 17=alpha） |
+| 0x013F | SPR_PARAM | SPRITE |  | 层参数 1..42（1=显隐 6=引用图并显示 11=优先级 17=alpha） |
 | 0x0148 | SPR_POS | SPRITE |  | 对话框滑入/出动画 |
 | 0x0154 | LAYER_ANIM | SPRITE |  | 层淡入/出动画 |
 | 0x0156 | SPR_HIDE | SPRITE | 是 | 等待动画，不强制隐藏 |
@@ -133,7 +160,7 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 | 0x017F | SPR_LOAD | SPRITE |  | 资源图载入层 |
 | 0x0184 | LOGO_LOAD | SPRITE |  | 图载入 591 |
 | 0x0186 | BG | SPRITE | 是 | 背景载入 591 淡入（阻塞） |
-| 0x0191 | BG_FADE | SPRITE | 是 | BG 槽图淡入（阻塞） |
+| 0x0191 | BG_FADE | SPRITE | 是 | BG 槽图淡入（阻塞）；slot5 OBG 800x347 羽化横幅垂直居中（偏移推断） |
 | 0x019B | BG_WAIT | SPRITE | 是 | 定时等待 |
 | 0x01A1 | CHR_POS | MSG |  | 立绘层号 390+slot 写 var4 |
 | 0x01A4 | DLG_RECT | MSG |  | 对话框部件矩形 |
@@ -175,7 +202,7 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 | 0x01F4 | CG_INIT | MENU |  | 未接，原版有等待路径 |
 | 0x01F5 | MENU_ONKEY | MENU |  | 按钮启用+跳转标签 |
 | 0x01F6 | MENU_END | MENU |  | 定义结束，未接 |
-| 0x01F7 | MENU_GROUP | MENU |  | 按钮组状态 |
+| 0x01F7 | MENU_GROUP | MENU |  | field1=启用，field9=按钮图源层（CG 缩略图层 8） |
 | 0x01F8 | MENU_FLAG | MENU |  | 按钮标志 |
 | 0x01F9 | MENU_BTN | MENU |  | 按钮矩形+chip 源（常态/悬停） |
 | 0x01FE | MENU_BTN_EX | MENU |  | 按钮附加矩形 |
@@ -191,9 +218,9 @@ BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 | 0x022A | TITLE_OPT | SYSTEM |  | 1=SysLoadMode 2=SysConfigMode 压栈 |
 | 0x028B | SAVE_DRAW | UI | 是 | 压栈 SysQuerySave 确认 |
 | 0x028C | LOAD_UI | UI | 是 | 压栈 SysQueryLoad 确认 |
-| 0x028D | CFG_UI | UI |  | 配置生效 |
+| 0x028D | CFG_UI | UI | 是 | SysConfigMode SELECT_NEXT：音量生效后再次等待菜单 |
 | 0x028E | LOAD_RUN | UI |  | 槽列表（脚本按钮） |
-| 0x0292 | BGM_UI | UI |  | BGM 列表（脚本按钮） |
+| 0x0292 | BGM_UI | UI | 是 | SysBGMMode SELECT_NEXT：再次等待菜单 |
 | 0x029A | SND_STOP_FADE | UI |  | 组 5 未接，不操作普通 SE |
 
 ## 未做

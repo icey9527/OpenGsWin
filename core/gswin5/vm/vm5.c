@@ -633,6 +633,14 @@ ogs2_err ogs5_vm_push_script(ogs5_vm *vm, const char *script)
     return OGS2_OK;
 }
 
+ogs2_err ogs5_vm_pop_script(ogs5_vm *vm)
+{
+    if (!vm || vm->depth <= 1)
+        return OGS2_ERR_RANGE;
+    pop_script(vm);
+    return OGS2_OK;
+}
+
 ogs2_err ogs5_vm_jump_label(ogs5_vm *vm, const char *label)
 {
     ogs5_frame *fr;

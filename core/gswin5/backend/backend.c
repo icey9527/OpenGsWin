@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -64,6 +65,7 @@ typedef struct {
     char label[64];
     int flag3, flag11;       /* MENU_FLAG */
     int group, group_val;    /* MENU_GROUP */
+    int img_layer;           /* MENU_GROUP 9,val：按钮图源层，-1=菜单 chip 层 */
     int ex_used, ex_x, ex_y, ex_w, ex_h, ex_sx, ex_sy;
     int img_sub, img_alpha, img_z; /* MENU_BTN_IMG */
 } btn5;
@@ -116,7 +118,7 @@ typedef struct {
     char menu_cancel[64];
     char title_se[65];
     int wait_kind;
-    int wait_ms;             /* TIMER 剩余 */
+    int wait_ms;             /* TIMER 剩余 / SE 等待已耗（超时兜底） */
     int wait_chan;
     ogs2_textbox box;
     char msg_buf[512];
@@ -147,7 +149,8 @@ typedef struct {
        被打断的 MSG 等待，避免丢当前句。 */
     int sys_depth;          /* 压栈前 VM 深度，0=不在系统画面 */
     char sys_msg_buf[512];
-    int sys_msg_id, sys_msg_waiting, sys_win_visible;
+    int sys_msg_id, sys_msg_waiting, sys_win_visible, sys_ui_hidden;
+    int hover_x, hover_y;   /* 最近悬停坐标（对话框按钮条 hover 行用） */
     uint32_t last_msg_inst; /* 当前 MSG 指令序号（系统画面返回重演） */
     int last_msg_depth;
     int last_load_partial;
@@ -324,6 +327,7 @@ static btn5 *btn_get(impl5 *im, int id, int create)
             im->btns[i].used = 1;
             im->btns[i].id = id;
             im->btns[i].enabled = 1;
+            im->btns[i].img_layer = -1;
             return &im->btns[i];
         }
     return NULL;
@@ -482,6 +486,7 @@ static int sys_push(impl5 *im, const char *script)
     memcpy(im->sys_msg_buf, im->msg_buf, sizeof(im->sys_msg_buf));
     im->sys_msg_id = im->msg_id;
     im->sys_win_visible = im->win_visible;
+    im->sys_ui_hidden = im->ui_hidden;
     {
         int depth_before = im->vm.depth;
         if (ogs5_vm_push_script(&im->vm, script) != OGS2_OK) {
@@ -647,6 +652,11 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
 
     im->events++;
     im->dirty = 1;
+    if (getenv("OGS5_TRACE"))
+        fprintf(stderr, "[gs5] %s:%u %04X %s args %d %d %d %d %d %d %s %s depth=%d wait=%d\n",
+                ev->script, ev->inst_index, ev->opcode,
+                ev->name ? ev->name : "?", a0, a1, a2, a3, a4, a5,
+                s0 ? s0 : "", s1 ? s1 : "", im->vm.depth, im->wait_kind);
     switch (ev->opcode) {
     /* ---- 系统 ---- */
     case 0x00CE: /* CFG_SET idx,val,... */
@@ -657,7 +667,14 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         if (a0 >= 0 && a0 < 128 && a1 >= 0 && a1 < OGS5_VAR_COUNT)
             im->vm.var4[a1] = im->config[a0];
         break;
-    case 0x00D2: /* CG_FLAG 0：CG 鉴赏标志同步（进程内已在 var2） */
+    case 0x00D2: { /* CG_FLAG 0：剧情以 var2[3000+cg_id]=1 解锁，
+                      鉴赏脚本判 var4[2000+var4[1000+k]]，此处同步
+                      （此前空转，已解锁槽靠残留 var4 偶然显示） */
+        int i;
+        for (i = 0; i < 1000; i++)
+            im->vm.var4[2000 + i] = im->vm.var2[3000 + i];
+        break;
+    }
     case 0x00D3: /* SYS_RESET 0 */
         break;
     case 0x00D4: /* ROOT_SET flag：主线进行中标志 */
@@ -706,10 +723,25 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     case 0x00E4: /* STAFF_WAIT */
         im->staff_label[0] = 0;
         break;
-    case 0x00EB: /* CFG_LAYER 605/606：UI 图层组切换（记录+显隐对话框层） */
-        l = layer_get(im, 624);
-        if (l && a0 == 606)
-            l->visible = 0;
+    case 0x00EB: /* CFG_LAYER 605/606：系统画面结束。真包结构确证：
+                     SysConfigMode EXIT 段以 606 收尾且其后直接是
+                     ID_MSGSPEED3 handler（无 END/RET），不弹栈就会
+                     落入 handler 循环（SELECT_NEXT->EXIT 死循环，
+                     Esc 退不出/点击无反应）；SysLoad/Save/Query
+                     606 后跟 END（弹栈后 END 不再执行，无害）；
+                     605 在 Query 的 YES 路径后 GOTO EXIT 再 606，
+                     本身不返回。此处 606=藏系统层 624/625+弹栈
+                     回调用方（标题 GOTO ENTRY / 正文重演当前句）。 */
+        if (a0 == 606) {
+            l = layer_get(im, 624);
+            if (l)
+                l->visible = 0;
+            l = layer_get(im, 625);
+            if (l)
+                l->visible = 0;
+            im->menu_visible = 0;
+            ogs5_vm_pop_script(&im->vm);
+        }
         break;
     case 0x0224: /* CFG_OPT 0,val */
         im->cfg_opt[a0 == 1] = a1;
@@ -750,12 +782,20 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                 l->visible = a2 != 0;
             if (a1 == 17) /* param17=alpha，与 SPR_ALPHA 同义 */
                 l->alpha = a2 < 0 ? 256 : clampi(a2, 0, 256);
-            if (a1 == 6) { /* 引用另一图层的图（625->46 背景图） */
+            if (a1 == 6) { /* 引用另一图层的图（625->46 系统画面背景：
+                              SysConfig/SysLoad/SysSave 全屏图，脚本只
+                              设 param3/6/11/2 不设 param1，原版此引用
+                              即显示；此前不可见导致 CONFIG/读档只剩
+                              标题背景+金色圆点按钮） */
                 layer5 *src = layer_get(im, a2);
-                if (src && src->has_img && !l->has_img) {
-                    layer_load_image(im, l, src->name);
-                    if (l->w == 0) l->w = 800;
-                    if (l->h == 0) l->h = 600;
+                if (src && src->has_img) {
+                    if (!l->has_img || strcmp(l->name, src->name) != 0)
+                        layer_load_image(im, l, src->name);
+                    l->x = 0; l->y = 0; l->w = 0; l->h = 0;
+                    l->sx = l->sy = l->sw = l->sh = 0;
+                    l->alpha = 256;
+                    l->anim_type = 0;
+                    l->visible = 1;
                 }
             }
         }
@@ -900,6 +940,13 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             l->x = 0; l->y = 0; l->w = 0; l->h = 0;
             l->sx = l->sy = l->sw = l->sh = 0;
             layer_load_image(im, l, s1);
+            /* slot5=OBG 横幅叠层：真包 OBG* 全为 800x347 且
+               alpha 上下羽化，叠在全屏 BG 上；贴 y=0 会成
+               上半室内/下半旧 BG 的硬分割（实测投诉），
+               羽化边表明横幅应垂直居中露出上下底图。
+               居中偏移为推断（原版 dispatch 未确证）。 */
+            if (a0 == 5 && l->has_img && l->img.height < 600)
+                l->y = (600 - l->img.height) / 2;
             l->visible = 1;
             l->param[11] = 80000;
             layer_anim(l, 1, a4, 0, 256);
@@ -1060,6 +1107,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         if (!im->audio || im->wait_chan < 0)
             break;
         im->wait_kind = OGS5_WAIT_SE;
+        im->wait_ms = 0;
         return 1;
 
     /* ---- 菜单 ---- */
@@ -1087,9 +1135,22 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     }
     case 0x01F6: /* MENU_END */
         break;
-    case 0x01F7: { /* MENU_GROUP id,group,val */
+    case 0x01F7: { /* MENU_GROUP id,field,val：真包用法确证
+                      field1=启用状态（CONFIG 开关 handler 只改
+                      此值+按钮矩形，不重发 MENU_ONKEY）；
+                      field9=按钮图源层（CG 鉴赏已解锁槽 9,8=
+                      SysCGModeThumb 层8，此前忽略导致缩略图
+                      从 chip 图取 rect 花屏绿块）；
+                      field2=刷新/重装、4=类型（滑杆/播放）、
+                      5/6=BGM 播放态，仅记录。 */
         btn5 *b = btn_get(im, a0, 1);
-        if (b) { b->group = a1; b->group_val = a2; }
+        if (b) {
+            b->group = a1; b->group_val = a2;
+            if (a1 == 1)
+                b->enabled = a2 != 0;
+            else if (a1 == 9)
+                b->img_layer = a2;
+        }
         break;
     }
     case 0x01F8: { /* MENU_FLAG id,0,param,val */
@@ -1155,7 +1216,11 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         if (ogs5_vm_push_script(&im->vm, "SysQueryLoad") != OGS2_OK)
             im->vm.var2[13] = 1;
         break;
-    case 0x028D: /* CFG_UI ~：配置生效（同 CFG_APPLY） */
+    case 0x028D: /* CFG_UI ~：SysConfigMode SELECT_NEXT 标签落点，
+                     开关 handler 改完按钮后 GOTO 此处再次等待
+                     菜单选择（同 MENU_SEL）；此前当配置生效直接
+                     穿过到 ID_OK/EXIT 段，CONFIG 一进就退/循环。
+                     等待前顺带配置音量生效（同 CFG_APPLY）。 */
         if (im->audio) {
             ogs2_audio_set_volume(im->audio, OGS2_AUDIO_BGM,
                 clampi(im->vm.var4[50] * 100 / 241, 0, 100));
@@ -1164,11 +1229,16 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             ogs2_audio_set_volume(im->audio, OGS2_AUDIO_VOICE,
                 clampi(im->vm.var4[53] * 100 / 241, 0, 100));
         }
-        break;
+        im->menu_visible = 1;
+        im->wait_kind = OGS5_WAIT_MENU;
+        return 1;
     case 0x028E: /* LOAD_RUN ~：存档槽列表绘制（按钮已由脚本定义） */
         break;
-    case 0x0292: /* BGM_UI ~：BGM 列表绘制（按钮已由脚本定义） */
-        break;
+    case 0x0292: /* BGM_UI ~：SysBGMMode SELECT_NEXT 标签落点，
+                     同 CFG_UI 再次等待菜单选择 */
+        im->menu_visible = 1;
+        im->wait_kind = OGS5_WAIT_MENU;
+        return 1;
     default:
         if (!ev->name)
             im->unknown_ops++;
@@ -1278,6 +1348,13 @@ static void render(impl5 *im)
             if (!b->used || b->w <= 0 || b->h <= 0)
                 continue;
             hover = (i == im->menu_hover);
+            if (b->img_layer >= 0 && b->img_layer < LAYER_MAX &&
+                im->layers[b->img_layer].has_img)
+                chip = &im->layers[b->img_layer];
+            else
+                chip = (im->menu_chip_layer >= 0 &&
+                        im->menu_chip_layer < LAYER_MAX)
+                           ? &im->layers[im->menu_chip_layer] : NULL;
             if (b->ex_used && chip && chip->has_img && hover)
                 ogs2_fb_blit_rect_alpha(&im->fb, &chip->img,
                                         b->ex_x, b->ex_y + im->menu_scroll,
@@ -1329,7 +1406,8 @@ static void render(impl5 *im)
        中间半透明黑底。选择肢等待时不画（原版选择窗独立）。
        名字在正文首行【】内，不另画名字牌。 */
     if (im->win_visible && im->box.visible && !im->ui_hidden &&
-        im->wait_kind != OGS5_WAIT_SEL) {
+        im->wait_kind != OGS5_WAIT_SEL &&
+        im->wait_kind != OGS5_WAIT_MENU) { /* 系统菜单画面不叠消息窗 */
         ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 16, 443,
                           768, 142);
         ui_images_load(im);
@@ -1338,10 +1416,25 @@ static void render(impl5 *im)
                                     16, 443, 0, 504, 94, 142, 255);
             ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
                                     688, 443, 94, 504, 94, 142, 255);
-            /* 按钮条只取首行（第二行是悬停态） */
+            /* 按钮条首行常态（金），悬停按钮取第二行（蓝）切片。
+               按钮 dst 坐标由 SYSMSGWND alpha 列段实测：
+               ▶115 >>137 <<159 LOAD181 SAVE219 ▲258 ▼282 ●306，
+               y562 h24（src 188,536 起，行距 32）。接线见 tap。 */
             ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
                                     114, 562, 188, 536, 568, 24,
                                     255);
+            {
+                static const int bx[8] = {115,137,159,181,219,258,282,306};
+                static const int bw[8] = {20,20,20,36,36,20,20,20};
+                int bi;
+                for (bi = 0; bi < 8; bi++)
+                    if (im->hover_y >= 562 && im->hover_y < 586 &&
+                        im->hover_x >= bx[bi] &&
+                        im->hover_x < bx[bi] + bw[bi])
+                        ogs2_fb_blit_rect_alpha(
+                            &im->fb, &im->ui_msgwnd, bx[bi], 562,
+                            188 + (bx[bi] - 114), 558, bw[bi], 24, 255);
+            }
         }
     }
     /* 回想覆盖层：整帧压暗 + 面板 + 每页 5 条（最新在下）。
@@ -1505,12 +1598,15 @@ static void update(void *p, uint32_t dt_ms)
             else
                 im->wait_ms -= (int)dt_ms;
         } else if (im->wait_kind == OGS5_WAIT_MSG) {
+            /* var4[54] 消息速度（CONFIG 按钮确证）：0=NOWAIT
+               瞬间全显（默认 config12=0）/1=速い/2=普通/3=遅い。
+               此前映射反了，默认最慢打字，auto 也被拖住。 */
             int speed = 30;
             int cfg = im->vm.var4[54];
-            if (cfg == 0) speed = 50;
-            else if (cfg == 1) speed = 30;
-            else if (cfg == 2) speed = 15;
-            else if (cfg >= 3) speed = 0;
+            if (cfg <= 0) speed = 0;
+            else if (cfg == 1) speed = 15;
+            else if (cfg == 2) speed = 30;
+            else speed = 50;
             if (skipping) {
                 ogs2_textbox_tap(&im->box);
                 if (ogs2_textbox_tap(&im->box))
@@ -1521,9 +1617,14 @@ static void update(void *p, uint32_t dt_ms)
                 if (im->box.shown_chars != before)
                     im->dirty = 1;
                 if (im->auto_mode && ogs2_textbox_done(&im->box)) {
-                    /* 自动间隔：基础 900ms + 每字 35ms，上限 4s；
-                       原版配置项未确证，此为移植缺省。 */
-                    int delay = 900 + (int)im->box.shown_chars * 35;
+                    /* 自动间隔按 var4[63] オートモード速度：
+                       0=速い（默认）/1=普通/2=遅い（CONFIG
+                       ID_AUTOWAIT1/2/3 确证）；具体 ms 为移植
+                       缺省，速い档一句约 0.4~1s 内推进。 */
+                    int aw = im->vm.var4[63];
+                    int delay = (aw <= 0 ? 400 : aw == 1 ? 800 : 1400) +
+                                (int)im->box.shown_chars *
+                                    (aw <= 0 ? 15 : aw == 1 ? 25 : 40);
                     if (delay > 4000)
                         delay = 4000;
                     im->auto_timer_ms += (int)dt_ms;
@@ -1537,8 +1638,12 @@ static void update(void *p, uint32_t dt_ms)
         } else if (im->wait_kind == OGS5_WAIT_KEY && skipping) {
             im->wait_kind = OGS5_WAIT_NONE;
         } else if (im->wait_kind == OGS5_WAIT_SE && im->audio) {
+            /* 超时兜底：壳层音频不渲染（无声卡/暂停）时 SE 永不
+               结束，标题終了会黑屏卡死；15s 后放行。 */
+            im->wait_ms += (int)dt_ms;
             if (!ogs2_audio_playing_chan(im->audio, OGS2_AUDIO_SE,
-                                         im->wait_chan))
+                                         im->wait_chan) ||
+                im->wait_ms > 15000)
                 im->wait_kind = OGS5_WAIT_NONE;
         }
         if (im->wait_kind != OGS5_WAIT_NONE || im->vm.done)
@@ -1561,10 +1666,16 @@ static void update(void *p, uint32_t dt_ms)
             if (handle_event(im, &ev))
                 break;
         }
-        /* 系统画面返回原深度：清标记（当前句已由 ip 回退重演） */
+        /* 系统画面返回原深度：清标记（当前句已由 ip 回退重演）；
+           退出脚本 UI_MODE 0x10000000 藏起的 UI 恢复压栈前状态，
+           否则正文对话框/按钮条回不来（F3 设置退出卡死根源之一） */
         if (im->sys_depth && im->vm.depth <= im->sys_depth) {
             im->sys_depth = 0;
             im->sys_msg_waiting = 0;
+            im->ui_hidden = im->sys_ui_hidden;
+            im->win_visible = im->sys_win_visible;
+            im->menu_visible = 0;
+            im->dirty = 1;
         }
         if (!skipping && !im->auto_mode)
             break;
@@ -1630,6 +1741,61 @@ static void tap(void *p, int x, int y)
         render(im);
         return;
     }
+    if (im->ui_hidden && im->wait_kind == OGS5_WAIT_MSG) {
+        /* UI 隐藏中点按先恢复对话框，不推进文本 */
+        im->ui_hidden = 0;
+        im->box.visible = 1;
+        im->dirty = 1;
+        render(im);
+        return;
+    }
+    /* 对话框按钮条（SYSMSGWND，坐标见 render）：正文等待时
+       点击不推进文本，分别接自动/快进/回想/读档/存档/
+       回想上翻/下翻/隐藏 UI。此前静态贴图，点 LOAD/SAVE
+       只推进一句。LOAD/SAVE 走 sys_push 系统脚本，返回
+       重演当前句。 */
+    if (im->wait_kind == OGS5_WAIT_MSG && im->win_visible &&
+        im->box.visible && !im->ui_hidden && !im->sys_depth &&
+        y >= 562 && y < 586) {
+        static const int bx[8] = {115,137,159,181,219,258,282,306};
+        static const int bw[8] = {20,20,20,36,36,20,20,20};
+        int bi;
+        for (bi = 0; bi < 8; bi++) {
+            if (x < bx[bi] || x >= bx[bi] + bw[bi])
+                continue;
+            switch (bi) {
+            case 0: /* ▶ 自动 */
+                im->auto_mode = !im->auto_mode;
+                if (im->auto_mode)
+                    im->skip_mode = 0;
+                im->auto_timer_ms = 0;
+                break;
+            case 1: /* >> 快进 */
+                im->skip_mode = !im->skip_mode;
+                if (im->skip_mode)
+                    im->auto_mode = 0;
+                break;
+            case 2: /* << 回想 */
+            case 5: /* ▲ 回想上翻 */
+                if (im->backlog_count > 0) {
+                    im->backlog_active = 1;
+                    im->backlog_page = 0;
+                }
+                break;
+            case 3: sys_push(im, "SysLoadMode"); break;
+            case 4: sys_push(im, "SysSaveMode"); break;
+            case 6: /* ▼ 下翻：回想未开时无动作（不推进） */
+                break;
+            case 7: /* ● 隐藏 UI（右键/壳菜单可恢复） */
+                im->ui_hidden = 1;
+                im->box.visible = 0;
+                break;
+            }
+            im->dirty = 1;
+            render(im);
+            return;
+        }
+    }
     switch (im->wait_kind) {
     case OGS5_WAIT_MSG:
         if (ogs2_textbox_tap(&im->box))
@@ -1669,6 +1835,14 @@ static void tap(void *p, int x, int y)
         if (idx >= 0) {
             btn5 *b = &im->btns[idx];
             im->menu_hover = idx;
+            /* CONFIG 音量滑杆 knob/增减钮（flag3=32）：原版引擎
+               内拖动处理，ONKEY 标签 ID_VOL 与 ID_OK 同落点、
+               ID_*VOLUMEMIN/MAX 落 END，点按跳标签会直接退出
+               设置；拖动接线未做前点按不动作（不退出）。 */
+            if (b->flag3 == 32 &&
+                (strcmp(b->label, "ID_VOL") == 0 ||
+                 strstr(b->label, "VOLUME") != NULL))
+                break;
             if (b->enabled && b->label[0]) {
                 if (im->title_se[0])
                     play_sound(im, OGS2_AUDIO_SE, UI_SE_CHAN,
@@ -1699,7 +1873,10 @@ static void cancel(void *p, int x, int y)
         render(im);
         return;
     }
-    if (im->wait_kind == OGS5_WAIT_MENU && im->menu_cancel[0]) {
+    if (im->ui_hidden && im->wait_kind == OGS5_WAIT_MSG) {
+        im->ui_hidden = 0;
+        im->box.visible = 1;
+    } else if (im->wait_kind == OGS5_WAIT_MENU && im->menu_cancel[0]) {
         if (ogs5_vm_jump_label(&im->vm, im->menu_cancel) == OGS2_OK) {
             im->wait_kind = OGS5_WAIT_NONE;
             im->menu_visible = 0;
@@ -1787,6 +1964,15 @@ static void hover(void *p, int x, int y)
 {
     impl5 *im = (impl5 *)p;
     int idx;
+    if (x >= 0 && y >= 0 &&
+        (im->hover_x != x || im->hover_y != y)) {
+        im->hover_x = x;
+        im->hover_y = y;
+        if (im->wait_kind == OGS5_WAIT_MSG && y >= 562 && y < 586) {
+            im->dirty = 1;
+            render(im);
+        }
+    }
     if (x == -2 || x == -3) { /* 手柄左右：移菜单/选择肢光标 */
         wheel(p, x == -2 ? -1 : 1, 400, 300);
         return;

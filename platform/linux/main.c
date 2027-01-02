@@ -3466,8 +3466,16 @@ int main(int argc, char **argv)
             if (sh.menu_open)
                 draw_menu(&sh, sh.fb_copy);
 
-            /* 只在画面变化时重绘贴屏 */
+            /* 只在画面变化时重绘贴屏。GsWin5 无图集正文/选择肢/
+               回想文字是 TTF 叠字、不在后端 fb 内：auto 推进到
+               下一句时 BG/对话框 fb 可完全相同，只比 fb 会不
+               present，画面停在旧句（A 键 auto 看似不推进，
+               trace 实际 msg 已前进）。叠字激活且后端 gen 已
+               变化（走到此处即 gen/force/menu 有变化）必须贴。 */
             if (sh.force_draw ||
+#ifdef OGS_TTF_OVERLAY
+                vita_overlay_active(&sh) ||
+#endif
                 memcmp(sh.fb_copy, sh.fb_prev,
                        OGS2_LOGICAL_W * OGS2_LOGICAL_H * 2) != 0) {
                 present_frame(&sh, ren, tex, &dst);
