@@ -544,8 +544,9 @@ next_instruction:
         vm->sel_waiting = 0; /* 二次收集不带旧等待 */
         vm->sel_count = 0;
         goto next_instruction;
-    case 0x01CE: /* SEL_ITEM "text", @label, ~ */
-        if (vm->sel_active && vm->sel_count < OGS5_SEL_MAX) {
+    case 0x01CE: /* SEL_ITEM "text", @label, ~：原版上限 10 项
+                     （FUN_00416801 count<10），超出不收集 */
+        if (vm->sel_active && vm->sel_count < 10) {
             int i = vm->sel_count++;
             strncpy(vm->sel_text[i], ev->args[0].s ? ev->args[0].s : "", 127);
             strncpy(vm->sel_label[i],
@@ -553,8 +554,10 @@ next_instruction:
                     127);
         }
         goto next_instruction;
-    case 0x01CD: /* SEL_END：等待选择 */
+    case 0x01CD: /* SEL_END：等待选择；0 项直接放行不卡死 */
         vm->sel_active = 0;
+        if (vm->sel_count == 0)
+            goto next_instruction;
         vm->sel_waiting = 1;
         return OGS2_OK;
     case 0x00C9: { /* FLAG_FILL kind,start,count,val（dispatch 201） */

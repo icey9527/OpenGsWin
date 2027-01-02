@@ -755,14 +755,14 @@ static void playable5_test(void)
     CHECK(st.backlog_count == 2 && !st.last_load_partial);
     ogs_backend_free(be);
 
-    /* skip 连推到结束 */
+    /* skip：SKIPLOCK 默认开（config14=0=ON），未读句停 skip */
     be = ogs_backend_new(&ogs_gswin5_ops);
     CHECK(ogs5_backend_attach(be->impl, data, pak_len, "entry") == OGS2_OK);
     be->ops->update(be->impl, 16);
     CHECK(be->ops->command(be->impl, 9) == 1);
     be->ops->update(be->impl, 16);
     ogs5_backend_get_state(be->impl, &st);
-    CHECK(st.done == 1 && st.backlog_count == 3);
+    CHECK(st.done == 0 && st.backlog_count == 1 && !st.skip_mode);
     ogs_backend_free(be);
 
     /* auto 推进 */

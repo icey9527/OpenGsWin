@@ -922,6 +922,8 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 {
     if (_ctrlHeld) {
         _ctrlHeld = NO;
+        if (_gswin5Active && _backend5)
+            ogs5_backend_set_ctrl_skip(_backend5->impl, 0);
         if (_engine)
             ogs2_engine_set_ctrl_skip(_engine, 0);
     }
@@ -3167,7 +3169,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 - (void)cmdHide { [self runCommand:6]; }
 - (void)cmdAuto
 {
-    if (_gswin5Active) { [self unavailable5:@"自动"]; return; }
+    if (_gswin5Active) { [self runCommand:8]; return; }
     if (ogs2_engine_toggle_auto(_engine))
         [self hideMenuPanel];
     else
@@ -3175,7 +3177,7 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 }
 - (void)cmdSkip
 {
-    if (_gswin5Active) { [self unavailable5:@"快进"]; return; }
+    if (_gswin5Active) { [self runCommand:9]; return; }
     if (ogs2_engine_toggle_skip(_engine))
         [self hideMenuPanel];
     else
@@ -3183,9 +3185,11 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
 }
 - (void)ctrlDown
 {
-    if (_gswin5Active) { [self unavailable5:@"按住快进"]; return; }
     _ctrlHeld = YES;
-    ogs2_engine_set_ctrl_skip(_engine, 1);
+    if (_gswin5Active && _backend5)
+        ogs5_backend_set_ctrl_skip(_backend5->impl, 1);
+    else if (_engine)
+        ogs2_engine_set_ctrl_skip(_engine, 1);
 }
 - (void)ctrlUp { [self clearCtrl]; }
 - (void)menuEncoding

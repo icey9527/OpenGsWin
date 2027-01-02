@@ -145,6 +145,7 @@ typedef struct {
     int backlog_page;       /* 0=最新页，越大越旧 */
     int auto_mode, skip_mode, ctrl_skip;
     int auto_timer_ms;
+    int msg_was_read;       /* 当前句进入前是否已读（skip 锁判定） */
     /* 系统画面（存/读/设置/鉴赏脚本压栈）：返回原深度时恢复
        被打断的 MSG 等待，避免丢当前句。 */
     int sys_depth;          /* 压栈前 VM 深度，0=不在系统画面 */
@@ -498,6 +499,17 @@ static void read_mark(impl5 *im, const char *script, int msg_id)
         r->bits_len = need;
     }
     r->bits[msg_id / 8] |= (uint8_t)(1u << (msg_id % 8));
+}
+
+static int read_is(impl5 *im, const char *script, int msg_id)
+{
+    read5 *r;
+    if (!script || msg_id < 0 || msg_id >= READ_BITS_MAX * 8)
+        return 0;
+    r = read_get(im, script, 0);
+    if (!r || (uint32_t)msg_id / 8 >= r->bits_len)
+        return 0;
+    return (r->bits[msg_id / 8] >> (msg_id % 8)) & 1;
 }
 
 /* 长按鉴赏作弊结束：恢复原解锁集并重同步 var4[2000..]，
@@ -919,10 +931,9 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             layer_anim(l, 1, a2, 0, 256);
         }
         break;
-    case 0x0169: /* UI_MODE 0 / 0x10000000 */
+    case 0x0169: /* UI_MODE 0 / 0x10000000：恢复时同步 box.visible */
         im->ui_hidden = a0 != 0;
-        if (im->ui_hidden)
-            im->box.visible = 0;
+        im->box.visible = im->win_visible && !im->ui_hidden;
         break;
     case 0x016C: /* SPR_GRID slot,32,64,8：BG 网格转场（近似淡入） */
         l = layer_get(im, a0 == 5 ? 589 : 590);
@@ -1085,6 +1096,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                 backlog_push(im, im->msg_buf,
                              ev->opcode == 0x01A9 ? arg_s(ev, 2) : NULL,
                              a0);
+            im->msg_was_read = read_is(im, ev->script, a0);
             read_mark(im, ev->script, a0);
             im->auto_timer_ms = 0;
             im->last_msg_inst = ev->inst_index;
@@ -1103,10 +1115,10 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         if (l)
             l->visible = 0;
         break;
-    case 0x01B0: /* WIN_MODE 0,show */
+    case 0x01B0: /* WIN_MODE 0,show：恢复时同步 box.visible，
+                     否则 KEY 等待压栈返回后对话框不回来 */
         im->win_visible = a1 != 0;
-        if (!im->win_visible)
-            im->box.visible = 0;
+        im->box.visible = im->win_visible && !im->ui_hidden;
         break;
     case 0x01B2: /* RESET_CLR */
     case 0x01B3: /* LOAD_CLR：清全部图层/菜单/消息 */
@@ -1679,7 +1691,17 @@ static void update(void *p, uint32_t dt_ms)
     /* skip/auto 连推多轮：每轮处理一个等待点，512 轮上限防死循环；
        skip 在选择肢/菜单停，auto 只推 MSG。 */
     for (round = 0; round < 512; round++) {
-        int skipping = im->skip_mode || im->ctrl_skip;
+        /* UI 隐藏期间 auto/skip 暂停推进；skip 总开关
+           var4[56]←config15、SKIPLOCK var4[57]←config14，
+           均为 0=ON（SysConfigMode 按钮选中态确证，默认
+           config14/15=0 即 skip 开+未读锁开） */
+        int skipping = (im->skip_mode || im->ctrl_skip) &&
+                       !im->ui_hidden && im->vm.var4[56] == 0;
+        if (skipping && im->wait_kind == OGS5_WAIT_MSG &&
+            im->vm.var4[57] == 0 && !im->msg_was_read) {
+            im->skip_mode = 0;
+            skipping = 0;
+        }
         if (im->wait_kind == OGS5_WAIT_TIMER) {
             if (skipping) {
                 advance_anims(im, UINT32_MAX);
@@ -1707,17 +1729,19 @@ static void update(void *p, uint32_t dt_ms)
                 ogs2_textbox_update(&im->box, dt_ms, speed);
                 if (im->box.shown_chars != before)
                     im->dirty = 1;
-                if (im->auto_mode && ogs2_textbox_done(&im->box)) {
-                    /* 自动间隔按 var4[63] オートモード速度：
-                       0=速い（默认）/1=普通/2=遅い（CONFIG
-                       ID_AUTOWAIT1/2/3 确证）；具体 ms 为移植
-                       缺省，速い档一句约 0.4~1s 内推进。 */
-                    int aw = im->vm.var4[63];
-                    int delay = (aw <= 0 ? 400 : aw == 1 ? 800 : 1400) +
-                                (int)im->box.shown_chars *
-                                    (aw <= 0 ? 15 : aw == 1 ? 25 : 40);
-                    if (delay > 4000)
-                        delay = 4000;
+                if (im->auto_mode && !im->ui_hidden &&
+                    ogs2_textbox_done(&im->box)) {
+                    /* 原版 auto 延迟（伪C FUN_00412516）：
+                       ((config13*200)/241)*字数+(config39*4000)/2；
+                       config13 默认 60、config39 默认 1。
+                       VOICEWAIT var4[58]←config26 开时等语音播完。 */
+                    int delay = ((im->config[13] * 200) / 241) *
+                                    (int)im->box.shown_chars +
+                                (im->config[39] * 4000) / 2;
+                    if (im->vm.var4[58] != 0 && im->audio &&
+                        ogs2_audio_playing_chan(im->audio,
+                                                OGS2_AUDIO_VOICE, 0))
+                        delay += 60000; /* 语音未完不推进（超时兜底） */
                     im->auto_timer_ms += (int)dt_ms;
                     if (im->auto_timer_ms >= delay &&
                         ogs2_textbox_tap(&im->box)) {
@@ -1834,7 +1858,9 @@ static void tap(void *p, int x, int y)
     if (!im->vm_ready)
         return;
     if (im->backlog_active) {
-        /* 点语音钮重播，点其余任意处退出（单指可退） */
+        /* 点语音钮重播；上半屏翻旧页、下半屏翻新页（最新页
+           下半屏退出），触屏无滚轮也能翻（此前点任意处退出，
+           iOS/Android 只能看最新 5 条） */
         int per = 5, pages, page, start, k, hit = 0;
         pages = (im->backlog_count + per - 1) / per;
         if (pages < 1)
@@ -1854,9 +1880,14 @@ static void tap(void *p, int x, int y)
                 hit = 1;
             }
         }
-        (void)hit;
-        if (!hit)
-            im->backlog_active = 0;
+        if (!hit) {
+            if (y < 260 && page < pages - 1)
+                im->backlog_page = page + 1;
+            else if (y >= 420 && page > 0)
+                im->backlog_page = page - 1;
+            else
+                im->backlog_active = 0;
+        }
         im->dirty = 1;
         render(im);
         return;
@@ -1921,8 +1952,14 @@ static void tap(void *p, int x, int y)
         if (ogs2_textbox_tap(&im->box))
             im->wait_kind = OGS5_WAIT_NONE;
         break;
-    case OGS5_WAIT_TIMER:
     case OGS5_WAIT_KEY:
+        /* KEY_WAIT 确认：结果 var4[0]=0（取消=1，SysCGModeView
+           据此判 ID_PAGECANCEL） */
+        im->vm.var4[0] = 0;
+        advance_anims(im, UINT32_MAX);
+        im->wait_kind = OGS5_WAIT_NONE;
+        break;
+    case OGS5_WAIT_TIMER:
     case OGS5_WAIT_STAFF:
     case OGS5_WAIT_SE:
         advance_anims(im, UINT32_MAX);
@@ -2002,9 +2039,9 @@ static void cancel(void *p, int x, int y)
             im->menu_visible = 0;
         }
     } else if (im->wait_kind == OGS5_WAIT_KEY) {
-        /* KEY_WAIT 取消是独立结果（原版 arg=1），VM 无结果变量，
-           只结束等待。MSG/TIMER 右键原版开系统菜单（opcode
-           0x259），未实现前不推进正文。 */
+        /* KEY_WAIT 取消：结果 var4[0]=1（确认=0），
+           SysCGModeView 据此走 ID_PAGECANCEL。 */
+        im->vm.var4[0] = 1;
         im->wait_kind = OGS5_WAIT_NONE;
     }
     im->dirty = 1;
