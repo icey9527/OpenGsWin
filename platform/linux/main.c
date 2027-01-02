@@ -2001,11 +2001,13 @@ static void (*pTTF_CloseFont)(TTF_Font *);
 static SDL_Surface *(*pTTF_RenderUTF8_Blended)(TTF_Font *, const char *,
                                                SDL_Color);
 static int (*pTTF_SizeUTF8)(TTF_Font *, const char *, int *, int *);
+static void (*pTTF_SetFontHinting)(TTF_Font *, int);
 #define TTF_Init pTTF_Init
 #define TTF_OpenFontIndex pTTF_OpenFontIndex
 #define TTF_CloseFont pTTF_CloseFont
 #define TTF_RenderUTF8_Blended pTTF_RenderUTF8_Blended
 #define TTF_SizeUTF8 pTTF_SizeUTF8
+#define TTF_SetFontHinting pTTF_SetFontHinting
 static int ttf_load(void)
 {
     void *h;
@@ -2025,6 +2027,8 @@ static int ttf_load(void)
         dlsym(h, "TTF_RenderUTF8_Blended");
     pTTF_SizeUTF8 = (int (*)(TTF_Font *, const char *, int *, int *))
         dlsym(h, "TTF_SizeUTF8");
+    pTTF_SetFontHinting = (void (*)(TTF_Font *, int))
+        dlsym(h, "TTF_SetFontHinting"); /* 可选，缺失不挡叠字 */
     return pTTF_Init && pTTF_OpenFontIndex && pTTF_CloseFont &&
            pTTF_RenderUTF8_Blended && pTTF_SizeUTF8;
 }
@@ -2091,6 +2095,8 @@ static int vita_font_open(int px)
                             "text needs font.atlas\n");
     }
 #endif
+    if (vita_font && TTF_SetFontHinting)
+        TTF_SetFontHinting(vita_font, 1); /* LIGHT：小字号保形不糊 */
     vita_font_px = px;
     return vita_font != NULL;
 }
@@ -2169,10 +2175,11 @@ static void vita_draw_utf8(SDL_Renderer *ren, const char *utf8,
     if (!utf8[0])
         return;
     if (shadow && alpha >= 255) {
-        SDL_Color sh = {32, 32, 32, 255};
-        int off = (int)(2 * scale + 0.5);
-        if (off < 1) off = 1;
-        vita_draw_utf8(ren, utf8, x + off, y + off, sh, 255, 0, scale);
+        /* 阴影偏移 1px+半透明：旧 2px 实心灰在 PSV 22px 字号
+           下糊成一团（截图文字发糊主因之一） */
+        SDL_Color sh = {0, 0, 0, 255};
+        int off = scale >= 1.5 ? 2 : 1;
+        vita_draw_utf8(ren, utf8, x + off, y + off, sh, 170, 0, scale);
     }
     surf = TTF_RenderUTF8_Blended(vita_font, utf8, color);
     if (!surf)
@@ -2695,9 +2702,17 @@ int main(int argc, char **argv)
         {
             int ww = 0, wh = 0;
             SDL_GetWindowSize(win, &ww, &wh);
+#ifdef __vita__
+            /* PSV 800x600->725x544 只缩 0.907：双线性整帧发糊
+               （用户真机/Vita3K 反馈「还是糊」），改最近邻保
+               像素锐度；正文是原生分辨率 TTF 叠字不受影响。 */
+            SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+            (void)ww; (void)wh;
+#else
             SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
                         (ww < OGS2_LOGICAL_W || wh < OGS2_LOGICAL_H)
                             ? "1" : "0");
+#endif
         }
         ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED |
                                               SDL_RENDERER_PRESENTVSYNC);
