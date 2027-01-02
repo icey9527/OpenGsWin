@@ -254,8 +254,11 @@ static void expr5_test(void)
     /* S40[0] + 12 = "AB12" */
     TOKS({1,0},{0x40,0},{1,12},{0x1000,20});
     CHECK(out.type == 2 && out.s && strcmp(out.s, "AB12") == 0);
-    /* S40[0] < S40[1] = 1（strcmp） */
+    /* 45=> 47=<（与直觉相反，鉴赏 NEXT/PREV 脚本确证）：
+       S40[0] > S40[1] = 0，S40[0] < S40[1] = 1（strcmp） */
     TOKS({1,0},{0x40,0},{1,1},{0x40,0},{0x1000,45});
+    CHECK(out.type == 1 && out.i == 0);
+    TOKS({1,0},{0x40,0},{1,1},{0x40,0},{0x1000,47});
     CHECK(out.type == 1 && out.i == 1);
     /* "AB" && 0 = 0；"AB" || 0 = 1 */
     TOKS({1,0},{0x40,0},{1,0},{0x1000,62});
@@ -507,7 +510,7 @@ static void control_loop5_test(void)
     uint8_t scw[2048], data[2560];
     const uint32_t kinds[] = {1, 4, 1, 0x1000};
     const int32_t increment[] = {0, 0, 1, 53};
-    const int32_t repeat[] = {0, 0, 3000, 45};
+    const int32_t repeat[] = {0, 0, 3000, 47}; /* var4[0] < 3000（47=<） */
     ogs5_pak pak;
     ogs5_vm vm;
     ogs5_event event;

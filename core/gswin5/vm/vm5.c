@@ -213,8 +213,11 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
                 lbuf[sizeof(lbuf) - 1] = 0;
                 rs = value_str(vm, &rhs, tmp, sizeof(tmp));
                 cmp = strcmp(lbuf, rs);
-                r = val == 45 ? cmp < 0 : val == 46 ? cmp <= 0 :
-                    val == 47 ? cmp > 0 : val == 48 ? cmp >= 0 :
+                /* 45> 46>= 47< 48<=：伪C 比较 helper 以栈顶(rhs)
+                   为 ESI 做 rhs<lhs 等，脚本 NEXT/PREV 回绕逻辑
+                   亦确证（此前大小号反，CG 鉴赏 NEXT 翻不了页） */
+                r = val == 45 ? cmp > 0 : val == 46 ? cmp >= 0 :
+                    val == 47 ? cmp < 0 : val == 48 ? cmp <= 0 :
                     val == 49 ? cmp != 0 : cmp == 0;
                 memset(&stack[sp - 1], 0, sizeof(stack[sp - 1]));
                 stack[sp - 1].type = 1;
@@ -246,10 +249,10 @@ ogs2_err ogs5_vm_eval(ogs5_vm *vm, const ogs5_scw *scw,
             case 27: r = a ^ b; break;
             case 43: r = b == 0 ? a : (a == INT32_MIN && b == -1)
                                          ? 0 : a % b; break;
-            case 45: r = a < b; break;
-            case 46: r = a <= b; break;
-            case 47: r = a > b; break;
-            case 48: r = a >= b; break;
+            case 45: r = a > b; break;
+            case 46: r = a >= b; break;
+            case 47: r = a < b; break;
+            case 48: r = a <= b; break;
             case 49: r = a != b; break;
             case 50: r = a == b; break;
             case 51: r = a >> (b & 31); break;
