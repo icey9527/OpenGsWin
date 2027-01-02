@@ -148,11 +148,20 @@ typedef struct {
     /* 系统画面（存/读/设置/鉴赏脚本压栈）：返回原深度时恢复
        被打断的 MSG 等待，避免丢当前句。 */
     int sys_depth;          /* 压栈前 VM 深度，0=不在系统画面 */
+    int cg_cheat_active;    /* 长按鉴赏作弊全解锁（状态内，不写存档） */
+    int32_t cg_cheat_saved[1000]; /* var2[3000..3999] 原解锁集 */
     char sys_msg_buf[512];
     int sys_msg_id, sys_msg_waiting, sys_win_visible, sys_ui_hidden;
     int hover_x, hover_y;   /* 最近悬停坐标（对话框按钮条 hover 行用） */
     uint32_t last_msg_inst; /* 当前 MSG 指令序号（系统画面返回重演） */
     int last_msg_depth;
+    uint32_t last_menu_inst; /* 当前 MENU_SEL 指令（同上，菜单等待） */
+    int last_menu_depth;
+    btn5 sys_btns[BTN_MAX]; /* 压栈前菜单按钮快照（鉴赏等覆盖 btns） */
+    int sys_menu_waiting, sys_menu_base, sys_menu_chip, sys_menu_z;
+    int sys_menu_hover, sys_menu_scroll;
+    char sys_menu_cancel[64];
+    layer5 *sys_layers; /* 菜单等待压栈时隔离的原图层（系统脚本会清层） */
     int last_load_partial;
     read5 reads[READ_SCRIPTS_MAX];
     int read_count;
@@ -337,6 +346,7 @@ static btn5 *btn_get(impl5 *im, int id, int create)
    ui/root/cfg_opt/staff，var4 只清指定下标 90/93/107/108/109，
    不清 var2/str20/config/res 包。clear_snaps 时连快照一并清
    （attach 二次全复位）；读档/回标题保留快照。 */
+static void cg_cheat_restore(impl5 *im);
 static void reset_var4_418c67(impl5 *im)
 {
     static const int idx[] = {90, 93, 107, 108, 109};
@@ -394,7 +404,23 @@ static void reset_backend_state(impl5 *im, int clear_snaps,
     im->skip_mode = 0;
     im->ctrl_skip = 0;
     im->auto_timer_ms = 0;
+    if (im->sys_depth && im->sys_layers) {
+        /* 系统画面返回下层途中触发 reset：隔离的原图层/按钮
+           还要换回，sys_depth 留给 update 返回处理，不在此清 */
+        cg_cheat_restore(im);
+        im->dirty = 1;
+        return;
+    }
     im->sys_depth = 0;
+    im->sys_menu_waiting = 0;
+    if (im->sys_layers) {
+        for (i = 0; i < LAYER_MAX; i++)
+            if (im->sys_layers[i].has_img)
+                ogs2_image_free(&im->sys_layers[i].img);
+        free(im->sys_layers);
+        im->sys_layers = NULL;
+    }
+    cg_cheat_restore(im); /* 回标题/复位：作弊全解锁不残留 */
     im->sys_msg_waiting = 0;
     im->dirty = 1;
 }
@@ -471,6 +497,20 @@ static void read_mark(impl5 *im, const char *script, int msg_id)
     r->bits[msg_id / 8] |= (uint8_t)(1u << (msg_id % 8));
 }
 
+/* 长按鉴赏作弊结束：恢复原解锁集并重同步 var4[2000..]，
+   SysFlag 序列化期间也用原值（见 sysflag_bytes），不写存档。 */
+static void cg_cheat_restore(impl5 *im)
+{
+    int i;
+    if (!im->cg_cheat_active)
+        return;
+    im->cg_cheat_active = 0;
+    memcpy(&im->vm.var2[3000], im->cg_cheat_saved,
+           sizeof(im->cg_cheat_saved));
+    for (i = 0; i < 1000; i++)
+        im->vm.var4[2000 + i] = im->vm.var2[3000 + i];
+}
+
 /* 系统画面脚本压栈（存/读/设置/鉴赏/回标题/退出确认）：
    只在 MSG/KEY 等待且不在系统画面时允许；保存被打断的 MSG，
    脚本返回原深度后由 update 恢复等待。脚本缺失返回 0。 */
@@ -483,6 +523,32 @@ static int sys_push(impl5 *im, const char *script)
         im->wait_kind != OGS5_WAIT_MENU)
         return 0;
     im->sys_msg_waiting = im->wait_kind == OGS5_WAIT_MSG;
+    im->sys_menu_waiting = im->wait_kind == OGS5_WAIT_MENU;
+    if (im->sys_menu_waiting) {
+        memcpy(im->sys_btns, im->btns, sizeof(im->btns));
+        im->sys_menu_base = im->menu_base;
+        im->sys_menu_chip = im->menu_chip_layer;
+        im->sys_menu_z = im->menu_z;
+        im->sys_menu_hover = im->menu_hover;
+        im->sys_menu_scroll = im->menu_scroll;
+        memcpy(im->sys_menu_cancel, im->menu_cancel,
+               sizeof(im->sys_menu_cancel));
+        /* 系统脚本（鉴赏等）会清/覆盖图层，退出后标题背景没了：
+           原图层整表隔离，系统画面用新表，返回时换回 */
+        im->sys_layers = im->layers;
+        im->layers = (layer5 *)calloc(LAYER_MAX, sizeof(layer5));
+        if (!im->layers) {
+            im->layers = im->sys_layers;
+            im->sys_layers = NULL;
+        } else {
+            int i;
+            for (i = 0; i < LAYER_MAX; i++) {
+                im->layers[i].alpha = 256;
+                im->layers[i].solid = -1;
+                im->layers[i].param[11] = 32768;
+            }
+        }
+    }
     memcpy(im->sys_msg_buf, im->msg_buf, sizeof(im->sys_msg_buf));
     im->sys_msg_id = im->msg_id;
     im->sys_win_visible = im->win_visible;
@@ -491,12 +557,22 @@ static int sys_push(impl5 *im, const char *script)
         int depth_before = im->vm.depth;
         if (ogs5_vm_push_script(&im->vm, script) != OGS2_OK) {
             im->sys_msg_waiting = 0;
+            im->sys_menu_waiting = 0;
+            if (im->sys_layers) {
+                free(im->layers);
+                im->layers = im->sys_layers;
+                im->sys_layers = NULL;
+            }
             return 0;
         }
         /* 当前句 ip 已越过 MSG：回退到 MSG 指令，系统脚本返回后
            重演当前句（backlog/语音去重见 MSG 处理），不丢句不跳句 */
         if (im->sys_msg_waiting && im->last_msg_depth == depth_before)
             im->vm.frames[depth_before - 1].ip = im->last_msg_inst;
+        /* 菜单等待同理：不回退 MENU_SEL，系统脚本返回后会落到
+           菜单后第一段（标题鉴赏退出误进 START 开场） */
+        if (im->sys_menu_waiting && im->last_menu_depth == depth_before)
+            im->vm.frames[depth_before - 1].ip = im->last_menu_inst;
     }
     im->sys_depth = im->vm.depth - 1;
     if (im->sys_depth <= 0)
@@ -1188,6 +1264,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         break;
     }
     case 0x0202: /* MENU_SEL a,b,0 */
+        im->last_menu_inst = ev->inst_index;
+        im->last_menu_depth = im->vm.depth;
         im->menu_visible = 1;
         im->wait_kind = OGS5_WAIT_MENU;
         return 1;
@@ -1229,6 +1307,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             ogs2_audio_set_volume(im->audio, OGS2_AUDIO_VOICE,
                 clampi(im->vm.var4[53] * 100 / 241, 0, 100));
         }
+        im->last_menu_inst = ev->inst_index;
+        im->last_menu_depth = im->vm.depth;
         im->menu_visible = 1;
         im->wait_kind = OGS5_WAIT_MENU;
         return 1;
@@ -1236,6 +1316,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         break;
     case 0x0292: /* BGM_UI ~：SysBGMMode SELECT_NEXT 标签落点，
                      同 CFG_UI 再次等待菜单选择 */
+        im->last_menu_inst = ev->inst_index;
+        im->last_menu_depth = im->vm.depth;
         im->menu_visible = 1;
         im->wait_kind = OGS5_WAIT_MENU;
         return 1;
@@ -1542,6 +1624,12 @@ static void destroy(void *p)
     if (im->ui_selwnd_ok[1])
         ogs2_image_free(&im->ui_selwnd[1]);
     free(im->layers);
+    if (im->sys_layers) {
+        for (i = 0; i < LAYER_MAX; i++)
+            if (im->sys_layers[i].has_img)
+                ogs2_image_free(&im->sys_layers[i].img);
+        free(im->sys_layers);
+    }
     free(im->pixels);
     free(im);
 }
@@ -1671,10 +1759,39 @@ static void update(void *p, uint32_t dt_ms)
            否则正文对话框/按钮条回不来（F3 设置退出卡死根源之一） */
         if (im->sys_depth && im->vm.depth <= im->sys_depth) {
             im->sys_depth = 0;
+            cg_cheat_restore(im);
+            if (im->sys_menu_waiting) {
+                memcpy(im->btns, im->sys_btns, sizeof(im->btns));
+                im->menu_base = im->sys_menu_base;
+                im->menu_chip_layer = im->sys_menu_chip;
+                im->menu_z = im->sys_menu_z;
+                im->menu_hover = im->sys_menu_hover;
+                im->menu_scroll = im->sys_menu_scroll;
+                memcpy(im->menu_cancel, im->sys_menu_cancel,
+                       sizeof(im->menu_cancel));
+                im->sys_menu_waiting = 0;
+                if (im->sys_layers) {
+                    int i;
+                    for (i = 0; i < LAYER_MAX; i++)
+                        if (im->layers[i].has_img)
+                            ogs2_image_free(&im->layers[i].img);
+                    free(im->layers);
+                    im->layers = im->sys_layers;
+                    im->sys_layers = NULL;
+                }
+            }
             im->sys_msg_waiting = 0;
+            /* 返回的下层若是 SysTitle 不是新进标题：别让边沿
+               检测 reset 清掉刚恢复的标题图层/按钮 */
+            if (im->vm.depth >= 1 &&
+                strcmp(im->vm.frames[im->vm.depth - 1].script,
+                       "SysTitle") == 0)
+                im->in_sys_title = 1;
             im->ui_hidden = im->sys_ui_hidden;
             im->win_visible = im->sys_win_visible;
-            im->menu_visible = 0;
+            /* 菜单等待压栈返回：MENU_SEL 重演会再置 1，先置 1
+               免得返回帧标题只有背景没有菜单按钮 */
+            im->menu_visible = im->last_menu_depth == im->vm.depth;
             im->dirty = 1;
         }
         if (!skipping && !im->auto_mode)
@@ -2021,7 +2138,23 @@ static int command(void *p, int cmd)
     case 2: return sys_push(im, "SysLoadMode");
     case 3: return sys_push(im, "SysConfigMode");
     case 4: return sys_push(im, "SysQueryTitle");
-    case 10: case 16: return sys_push(im, "SysCGMode"); /* CG鉴赏，长按强制同入口 */
+    case 10: return sys_push(im, "SysCGMode"); /* CG鉴赏短按：只看已解锁 */
+    case 16: { /* 长按后门：强制进+全解锁，状态内作弊不写存档。
+                  解锁集 var2[3000..3999]（CG_FLAG 同步到 var4[2000..]），
+                  退出鉴赏恢复原值，SysFlag 落盘也用原值。 */
+        int i, ok;
+        if (!im->cg_cheat_active) {
+            memcpy(im->cg_cheat_saved, &im->vm.var2[3000],
+                   sizeof(im->cg_cheat_saved));
+            im->cg_cheat_active = 1;
+        }
+        for (i = 0; i < 1000; i++)
+            im->vm.var2[3000 + i] = 1;
+        ok = sys_push(im, "SysCGMode");
+        if (!ok)
+            cg_cheat_restore(im);
+        return ok;
+    }
     case 18: /* 回跳：系统画面中返回（深度恢复由 update 处理） */
         return im->sys_depth ? 1 : 0;
     case 11: return sys_push(im, "SysQueryExit");
@@ -2639,6 +2772,9 @@ ogs2_err ogs5_backend_sysflag_bytes(void *impl, uint8_t **out,
     if (!plain)
         return OGS2_ERR_NOMEM;
     memcpy(plain, im->vm.var2, OGS5_VAR_COUNT * 4);
+    if (im->cg_cheat_active) /* 作弊全解锁不写存档：落盘用原解锁集 */
+        memcpy(plain + 3000 * 4, im->cg_cheat_saved,
+               sizeof(im->cg_cheat_saved));
     memcpy(plain + OGS5_VAR_COUNT * 4, im->vm.str20,
            (size_t)OGS5_STR_COUNT * OGS5_STR_SIZE);
     memset(header, 0, sizeof(header));
