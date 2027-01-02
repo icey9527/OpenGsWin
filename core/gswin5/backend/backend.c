@@ -301,10 +301,24 @@ static void layer_anim(layer5 *l, int type, int dur_ms, int from, int to)
         l->anim_type = 0;
 }
 
-/* 动画类型归类（样本确证的取值）：6/25/33 淡入，7/16/23/24/27/32 淡出。 */
+/* 动画类型归类（FUN_00403975）：6/16/23/25/27/33 入，
+   7/24/32 出。此前 16/23/27 误作淡出方向反了。32 是
+   alpha128->0、33 是 0->128（查询 dim 层），不是 256。 */
 static int anim_is_in(int type)
 {
-    return type == 6 || type == 25 || type == 33 || type == 1;
+    return type == 6 || type == 16 || type == 23 || type == 25 ||
+           type == 27 || type == 33 || type == 1;
+}
+static void layer_anim_type(layer5 *l, int type, int dur_ms)
+{
+    if (type == 33)
+        layer_anim(l, 1, dur_ms, 0, 128);
+    else if (type == 32)
+        layer_anim(l, 2, dur_ms, 128, 0);
+    else if (anim_is_in(type))
+        layer_anim(l, 1, dur_ms, 0, 256);
+    else
+        layer_anim(l, 2, dur_ms, l->alpha, 0);
 }
 
 static void play_sound(impl5 *im, ogs2_audio_kind kind, int chan,
@@ -952,10 +966,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
         l = layer_get(im, a0);
         if (l) {
             l->visible = 1;
-            if (anim_is_in(a1))
-                layer_anim(l, 1, a2, 0, 256);
-            else
-                layer_anim(l, 2, a2, l->alpha, 0);
+            layer_anim_type(l, a1, a2);
         }
         break;
     case 0x0156: /* SPR_HIDE：等待动画，不改变显隐 */
@@ -1014,10 +1025,7 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             if (l->solid < 0 && !l->has_img)
                 l->solid = 0x0000;
             l->visible = 1;
-            if (anim_is_in(a1))
-                layer_anim(l, 1, a2, 0, 256);
-            else
-                layer_anim(l, 2, a2, l->alpha, 0);
+            layer_anim_type(l, a1, a2);
         }
         break;
     case 0x017D: /* SPR_SHOW 588,alpha,2000,type,ms,0,0：全屏闪烁层（阻塞） */
@@ -1085,7 +1093,10 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
                layer_load_image 设为默认坐标（此前推断居中
                y=126 偏下 62px） */
             l->visible = 1;
-            l->param[11] = 80000;
+            /* OBG slot5 优先级在立绘前（原版 BS8096/OBG60000，
+               param11 大者先画在后）：此前同值 80000 且小 id
+               先画，KEEP OUT 被立绘压住 */
+            l->param[11] = a0 == 5 ? 60000 : 80000;
             layer_anim(l, 1, a4, 0, 256);
         }
         if (a4 > 0) {
@@ -1094,7 +1105,12 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
             return 1;
         }
         break;
-    case 0x019B: /* BG_WAIT slot,7,ms,0 */
+    case 0x019B: /* BG_WAIT slot,7,ms,0：原版 FUN_004267f4 对
+                     当前 slot 可见层启动 type7 淡出再等，此前
+                     纯 timer 立绘退场仍留在画面 */
+        l = layer_get(im, a0 == 5 ? 589 : 590);
+        if (l && l->visible)
+            layer_anim(l, 2, a2 > 0 ? a2 : 250, l->alpha, 0);
         if (a2 > 0) {
             im->wait_kind = OGS5_WAIT_TIMER;
             im->wait_ms = a2;
@@ -1583,10 +1599,17 @@ static void render(impl5 *im)
         !im->sys_depth &&
         im->wait_kind != OGS5_WAIT_SEL &&
         im->wait_kind != OGS5_WAIT_MENU) { /* 系统画面不叠消息窗 */
-        ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 16, 443,
-                          768, 142);
         ui_images_load(im);
         if (im->ui_msgwnd_ok) {
+            /* 原版主板 800x252 全宽渐变 (0,348) src(0,0)，
+               此前整块缺失只有自创半透明黑盒 16,443 768x142 */
+            ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
+                                    0, 348, 0, 0, 800, 252, 255);
+            /* 图集路径文字（PSV 等无壳层叠字）仍需画，黑盒
+               只作文字底；壳层叠字时 atlas 为空不双写 */
+            if (im->atlas)
+                ogs2_textbox_draw(&im->fb, &im->box, im->atlas,
+                                  16, 443, 768, 142);
             ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
                                     16, 443, 0, 504, 94, 142, 255);
             ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
@@ -1595,8 +1618,13 @@ static void render(impl5 *im)
                按钮 dst 坐标由 SYSMSGWND alpha 列段实测：
                ▶115 >>137 <<159 LOAD181 SAVE219 ▲258 ▼282 ●306，
                y562 h24（src 188,536 起，行距 32）。接线见 tap。 */
+            /* 藤蔓饰条 src(188,504,568x32)->(114,562) 此前未画；
+               按钮常态行 y536 高32（此前高24裁底8px） */
             ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
-                                    114, 562, 188, 536, 568, 24,
+                                    114, 562, 188, 504, 568, 32,
+                                    255);
+            ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
+                                    114, 562, 188, 536, 568, 32,
                                     255);
             {
                 static const int bx[8] = {115,137,159,181,219,258,282,306};
@@ -1608,7 +1636,7 @@ static void render(impl5 *im)
                         im->hover_x < bx[bi] + bw[bi])
                         ogs2_fb_blit_rect_alpha(
                             &im->fb, &im->ui_msgwnd, bx[bi], 562,
-                            188 + (bx[bi] - 114), 558, bw[bi], 24, 255);
+                            188 + (bx[bi] - 114), 568, bw[bi], 32, 255); /* hover 蓝行 y568，此前 558 错位10px */
             }
         }
     }
@@ -1983,8 +2011,13 @@ static void tap(void *p, int x, int y)
        回想上翻/下翻/隐藏 UI。此前静态贴图，点 LOAD/SAVE
        只推进一句。LOAD/SAVE 走 sys_push 系统脚本，返回
        重演当前句。 */
+    /* sys_depth 中（场景回想整章重放）按钮条也要能用：
+       原版回想就是从章节开头重放、靠已读快进到 H 段，此前
+       !sys_depth 把自动/快进/回想全堵死，只能从头慢慢看
+       （真机反馈进 H 内容不对）。LOAD/SAVE 走 sys_push，
+       其内部 sys_depth 守卫会拒绝，不会误入。 */
     if (im->wait_kind == OGS5_WAIT_MSG && im->win_visible &&
-        im->box.visible && !im->ui_hidden && !im->sys_depth &&
+        im->box.visible && !im->ui_hidden &&
         y >= 562 && y < 586) {
         static const int bx[8] = {115,137,159,181,219,258,282,306};
         static const int bw[8] = {20,20,20,36,36,20,20,20};
@@ -2263,7 +2296,10 @@ static int command(void *p, int cmd)
                   判 var2[4000..4009]），退出鉴赏恢复原值，
                   SysFlag 落盘也用原值。 */
         int i, ok;
-        if (!im->cg_cheat_active) {
+        if (im->cg_cheat_active)
+            return 0; /* 鉴赏内再长按：此前 sys_push 必失败后
+                         无条件 restore，人还在鉴赏里作弊被取消 */
+        {
             memcpy(im->cg_cheat_saved, &im->vm.var2[3000],
                    sizeof(im->cg_cheat_saved));
             im->cg_cheat_active = 1;
