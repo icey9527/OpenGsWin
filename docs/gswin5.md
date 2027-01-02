@@ -72,6 +72,16 @@ SE 通道 31 为 UI、SND_FADE 目标衰减量、SYS_SET/CFG_VAL 的
 config<->var4 搬运、TITLE_OPT/SAVE_DRAW/LOAD_UI 压栈系统脚本。
 图层 0..1023、800x600 RGB565、脏帧跳过渲染；菜单/选择肢/消息窗
 tap 命中，hover 悬停源矩形+TITLE_SE，cancel 走 MENU_CANCEL 标签。
+引擎 UI 图（原版 FUN_00412516 写死加载，2027-01-02 真包实测）：
+对话框 SYSMSGWND 部件左角 src(0,504,94x142)->(16,443)、右角
+src(94,504)->(688,443)、按钮条首行 src(188,536,568x32)->
+(114,562)，中间半透明黑底 16,443,768x142，名字在正文【】内
+不另画牌；选择肢底板 SYSSELWND1/2（常态深紫/悬停白）543x36
+居中 x128、bh36 间隔8，悬停白板文字深色（各壳叠字同口径，
+iOS/安卓选择肢与回想叠字同日补齐，此前只有 MSG）。资源缺失
+回退纯色板。Linux 无 WM 全屏窗口尺寸兜底、resize 重绘、
+renderer 输出尺寸 dst 与事件坐标换算同日修复（Xvfb 1024 真跑
+logo->标题->START->正文->选择肢截图验证）。
 存读：进程内快照（调用栈脚本+ip、var4/str40/if/sel/entry、场景、BG 名；var2 不回滚）保证
 无壳层回调也可存/读，回调 ogs5_save_cb 供壳层落盘。
 回归：合成脚本（IF/ELIF/ELSE、菜单禁用按钮、选择肢、存读重放）
@@ -81,7 +91,7 @@ opening MSG，unknown opcode=0（tests/gswin5_test.c）。
 推断/近似（无图音包与原版实测，未确证）：BG 落 591 层、
 BG_FADE slot 落 590/589、CHR_POS 立绘层 390+slot、动画 type
 归类（6/25/33 入、7/16/23/24/27/32 出）、588 黑/白闪烁、
-消息窗几何、选择肢列表几何、菜单滚动、CFG_LAYER/UI_MODE 细节、
+菜单滚动、CFG_LAYER/UI_MODE 细节、
 同层多动画槽及 STAFF 滚动细节（KEY_WAIT 之后的 STAFF_WAIT 不再等待）。
 
 | opcode | 名称 | 类 | 阻塞 | 接线 |

@@ -864,16 +864,43 @@ static void shell_settings_save(shell *sh)
     }
 }
 
+/* 全屏切换：无 WM 的 X11（Xvfb/kiosk）下 FULLSCREEN_DESKTOP
+   只设 _NET_WM_STATE，窗口实际仍是建窗 800x600，但 SDL 报告
+   桌面尺寸，贴屏按大尺寸算被裁、鼠标映射全错（真机复现：
+   标题背景上移裁切、菜单点不动）。显式把窗口尺寸/位置设到
+   显示器 bounds 兜底；有 WM 时与全屏结果一致。退出全屏恢复
+   800x600 居中。PSV/PS2 固定分辨率不走此路。 */
+static void set_fullscreen(shell *sh, int on)
+{
+    sh->fullscreen = on;
+    if (!sh->win)
+        return;
+    SDL_SetWindowFullscreen(sh->win,
+                            on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#if !defined(__vita__) && !defined(__PS2__) && !defined(_WIN32)
+    if (on) {
+        SDL_Rect bounds;
+        int disp = SDL_GetWindowDisplayIndex(sh->win);
+        if (disp >= 0 && SDL_GetDisplayBounds(disp, &bounds) == 0) {
+            SDL_SetWindowPosition(sh->win, bounds.x, bounds.y);
+            SDL_SetWindowSize(sh->win, bounds.w, bounds.h);
+        }
+    } else {
+        SDL_SetWindowSize(sh->win, OGS2_LOGICAL_W, OGS2_LOGICAL_H);
+        SDL_SetWindowPosition(sh->win, SDL_WINDOWPOS_CENTERED,
+                              SDL_WINDOWPOS_CENTERED);
+    }
+#endif
+    sh->force_draw = 1;
+}
+
 /* 已保存全屏偏好落到窗口（自动启动在建窗前，建窗后补调）。 */
 static void apply_saved_fullscreen(shell *sh)
 {
     if (!sh->win || !sh->saved_fullscreen_valid)
         return;
-    if (sh->fullscreen != sh->saved_fullscreen) {
-        sh->fullscreen = sh->saved_fullscreen;
-        SDL_SetWindowFullscreen(sh->win, sh->fullscreen
-            ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-    }
+    if (sh->fullscreen != sh->saved_fullscreen)
+        set_fullscreen(sh, sh->saved_fullscreen);
 }
 
 
@@ -1709,10 +1736,7 @@ static int menu_adjust(shell *sh, int dir)
                                                 : OGS2_SCALE_FIT;
         break;
     case 3:
-        sh->fullscreen = !sh->fullscreen;
-        if (sh->win)
-            SDL_SetWindowFullscreen(sh->win, sh->fullscreen
-                ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        set_fullscreen(sh, !sh->fullscreen);
         break;
     case 4:
         st->volume += dir * 10;
@@ -2012,11 +2036,18 @@ static int vita_font_open(int px)
     if (!vita_font_tried) {
         vita_font_tried = 1;
 #ifndef __vita__
-        if (!ttf_load())
+        if (!ttf_load()) {
+            /* 缺 SDL2_ttf 时正文无字，日志说清依赖（此前静默） */
+            fprintf(stderr, "TTF overlay: libSDL2_ttf not found, "
+                            "install libsdl2-ttf or provide "
+                            "font.atlas (text will be missing)\n");
             return 0;
+        }
 #endif
-        if (TTF_Init() != 0)
+        if (TTF_Init() != 0) {
+            fprintf(stderr, "TTF overlay: TTF_Init failed\n");
             return 0;
+        }
     }
     if (!TTF_Init)
         return 0;
@@ -2034,8 +2065,12 @@ static int vita_font_open(int px)
         static const struct { const char *path; long idx; } fonts[] = {
             { "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2 },
             { "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2 },
+            { "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2 },
+            { "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 2 },
             { "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0 },
             { "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0 },
+            { "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 0 },
+            { "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0 },
             { "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0 },
         };
         const char *env = getenv("OGS_FONT");
@@ -2299,11 +2334,15 @@ static void vita_draw_game_text(shell *sh, SDL_Renderer *ren,
                                          vita_key_to_uni(enc, key));
                 }
                 TTF_SizeUTF8(vita_font, utf8, &tw, &th);
-                vita_draw_utf8(ren, utf8,
+                /* 悬停底板 SYSSELWND2 为白板，文字须深色 */
+                { SDL_Color col = i == bst.sel_hover
+                      ? (SDL_Color){32, 32, 64, 255} : white;
+                  vita_draw_utf8(ren, utf8,
                                dst->x + (int)(400 * scale) - tw / 2,
                                dst->y + (int)((y0 + i * (bh + 8) + bh / 2)
                                               * scale) - th / 2,
-                               white, 255, shadow, scale);
+                               col, 255,
+                               shadow && i != bst.sel_hover, scale); }
             }
         }
         if (bst.msg_text[0] && bst.wait_kind == OGS5_WAIT_MSG)
@@ -2482,7 +2521,9 @@ static void present_loading(shell *sh, SDL_Renderer *ren,
               ogs2_rgb565(255, 255, 0), 3);
     draw_text(sh->fb_copy, 60, 130, "Loading...",
               ogs2_rgb565(255, 255, 255), 2);
-    SDL_GetWindowSize(win, &win_w, &win_h);
+    /* dst 用 renderer 输出尺寸（HiDPI 下与窗口尺寸不同） */
+    if (SDL_GetRendererOutputSize(ren, &win_w, &win_h) != 0)
+        SDL_GetWindowSize(win, &win_w, &win_h);
     scale = win_w * OGS2_LOGICAL_H < win_h * OGS2_LOGICAL_W
                 ? (double)win_w / OGS2_LOGICAL_W
                 : (double)win_h / OGS2_LOGICAL_H;
@@ -2637,6 +2678,7 @@ int main(int argc, char **argv)
         sh.win = win;
 #ifndef _WIN32
         sh.fullscreen = 1; /* 桌面/掌机默认全屏桌面，与建窗标志一致 */
+        set_fullscreen(&sh, 1); /* 无 WM 时窗口尺寸兜底到显示器 */
 #endif
         /* 全端硬件渲染优先（PSV=SceGxm、PS2=GS、掌机/桌面=GPU），
            失败逐级回退软件。核心 800x600 软件合成压力不大，
@@ -2854,14 +2896,30 @@ int main(int argc, char **argv)
         Uint32 now = SDL_GetTicks();
         Uint32 dt = now - last;
         int win_w, win_h, dst_w, dst_h, dst_x, dst_y;
-        double scale;
+        double scale, coord_sx, coord_sy;
         SDL_Rect dst;
 
         last = now;
         if (dt > 100)
             dt = 100;
 
+        /* dst 按 renderer 输出尺寸算（HiDPI 输出>窗口）；
+           事件坐标是窗口坐标，换算逻辑坐标前先乘输出/窗口比，
+           与 dst 同坐标系，否则高分屏点选错位。 */
         SDL_GetWindowSize(win, &win_w, &win_h);
+        coord_sx = coord_sy = 1.0;
+        {
+            int out_w = 0, out_h = 0;
+            if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) == 0 &&
+                out_w > 0 && out_h > 0) {
+                if (win_w > 0)
+                    coord_sx = (double)out_w / win_w;
+                if (win_h > 0)
+                    coord_sy = (double)out_h / win_h;
+                win_w = out_w;
+                win_h = out_h;
+            }
+        }
         if (ogs2_engine_settings(sh.eng)->scale == OGS2_SCALE_INTEGER) {
             int s = win_w / OGS2_LOGICAL_W;
             if (win_h / OGS2_LOGICAL_H < s)
@@ -2959,7 +3017,8 @@ int main(int argc, char **argv)
                 case SDL_FINGERDOWN: {
                     int mx, my, lx, ly, idx;
                     if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                        mx = ev.button.x; my = ev.button.y;
+                        mx = (int)(ev.button.x * coord_sx);
+                        my = (int)(ev.button.y * coord_sy);
                     } else {
                         mx = (int)(ev.tfinger.x * win_w);
                         my = (int)(ev.tfinger.y * win_h);
@@ -3085,6 +3144,15 @@ int main(int argc, char **argv)
                     pad_skip_btn = 0;
                     pad_skip_trig[0] = pad_skip_trig[1] = 0;
                     shell_ctrl_skip(&sh, 0);
+                } else if (ev.window.event ==
+                               SDL_WINDOWEVENT_RESIZED ||
+                           ev.window.event ==
+                               SDL_WINDOWEVENT_SIZE_CHANGED ||
+                           ev.window.event ==
+                               SDL_WINDOWEVENT_EXPOSED) {
+                    /* 脏帧优化下静止画面不重贴：窗口尺寸/曝光
+                       变化必须强制重绘，否则裁切残留 */
+                    sh.force_draw = 1;
                 }
                 break;
             case SDL_KEYUP:
@@ -3096,6 +3164,8 @@ int main(int argc, char **argv)
                 if (!sh.menu_open && ev.wheel.y != 0) {
                     int mx, my;
                     SDL_GetMouseState(&mx, &my);
+                    mx = (int)(mx * coord_sx);
+                    my = (int)(my * coord_sy);
                     shell_wheel(&sh, ev.wheel.y < 0 ? 1 : -1,
                         dst_w ? (mx - dst_x) * OGS2_LOGICAL_W / dst_w : 400,
                         dst_h ? (my - dst_y) * OGS2_LOGICAL_H / dst_h : 300);
@@ -3209,14 +3279,14 @@ int main(int argc, char **argv)
             case SDL_MOUSEMOTION:
                 if (dst_w > 0 && dst_h > 0 && sh.menu_open) {
                     int row = menu_row_at(
-                        (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w,
-                        (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h);
+                        ((int)(ev.motion.x * coord_sx) - dst_x) * OGS2_LOGICAL_W / dst_w,
+                        ((int)(ev.motion.y * coord_sy) - dst_y) * OGS2_LOGICAL_H / dst_h);
                     if (row >= 0 && row != sh.menu_sel) {
                         sh.menu_sel = row; sh.force_draw = 1;
                     }
                 } else if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
-                    int lx = (ev.motion.x - dst_x) * OGS2_LOGICAL_W / dst_w;
-                    int ly = (ev.motion.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    int lx = ((int)(ev.motion.x * coord_sx) - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = ((int)(ev.motion.y * coord_sy) - dst_y) * OGS2_LOGICAL_H / dst_h;
                     shell_hover(&sh, lx, ly); /* 菜单悬停态/说明文 */
                 }
                 break;
@@ -3224,15 +3294,15 @@ int main(int argc, char **argv)
                 int lx, ly;
                 if (dst_w > 0 && dst_h > 0 && sh.menu_open &&
                     !sh.launcher_active) {
-                    lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
-                    ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    lx = ((int)(ev.button.x * coord_sx) - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    ly = ((int)(ev.button.y * coord_sy) - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (ev.button.button == SDL_BUTTON_RIGHT) {
                         sh.menu_open = 0; sh.force_draw = 1;
                     } else if (menu_click(&sh, lx, ly, 1, SDL_GetTicks()))
                         running = 0;
                 } else if (dst_w > 0 && dst_h > 0 && !sh.menu_open) {
-                    lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
-                    ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    lx = ((int)(ev.button.x * coord_sx) - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    ly = ((int)(ev.button.y * coord_sy) - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (lx >= 0 && lx < OGS2_LOGICAL_W && ly >= 0 &&
                         ly < OGS2_LOGICAL_H) {
                         if (ev.button.button == SDL_BUTTON_RIGHT)
@@ -3250,8 +3320,8 @@ int main(int argc, char **argv)
             case SDL_MOUSEBUTTONUP:
                 if (sh.menu_open && sh.menu_gallery_down_ms &&
                     dst_w > 0 && dst_h > 0) {
-                    int lx = (ev.button.x - dst_x) * OGS2_LOGICAL_W / dst_w;
-                    int ly = (ev.button.y - dst_y) * OGS2_LOGICAL_H / dst_h;
+                    int lx = ((int)(ev.button.x * coord_sx) - dst_x) * OGS2_LOGICAL_W / dst_w;
+                    int ly = ((int)(ev.button.y * coord_sy) - dst_y) * OGS2_LOGICAL_H / dst_h;
                     if (menu_click(&sh, lx, ly, 0, SDL_GetTicks()))
                         running = 0;
                 } else

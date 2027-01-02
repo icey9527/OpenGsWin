@@ -153,6 +153,11 @@ typedef struct {
     int last_load_partial;
     read5 reads[READ_SCRIPTS_MAX];
     int read_count;
+    /* 引擎 UI 图（原版 FUN_00412516 写死加载）：SYSMSGWND 对话框
+       部件表 + SYSSELWND1/2 选择肢底板（常态/悬停）。懒加载，
+       资源包缺失时回退纯色板。ui_tried 防每帧重复查找。 */
+    ogs2_image ui_msgwnd, ui_selwnd[2];
+    int ui_tried, ui_msgwnd_ok, ui_selwnd_ok[2];
 } impl5;
 
 
@@ -235,6 +240,29 @@ static void layer_load_image(impl5 *im, layer5 *l, const char *name)
         l->w = 800;
     if (l->h == 0)
         l->h = 600;
+}
+
+static void ui_images_load(impl5 *im)
+{
+    static const char *names[3] = { "SYSMSGWND", "SYSSELWND1",
+                                    "SYSSELWND2" };
+    ogs2_image *dst[3];
+    int *ok[3];
+    int i;
+    if (im->ui_tried)
+        return;
+    im->ui_tried = 1;
+    dst[0] = &im->ui_msgwnd; ok[0] = &im->ui_msgwnd_ok;
+    dst[1] = &im->ui_selwnd[0]; ok[1] = &im->ui_selwnd_ok[0];
+    dst[2] = &im->ui_selwnd[1]; ok[2] = &im->ui_selwnd_ok[1];
+    for (i = 0; i < 3; i++) {
+        ogs5_pak_entry entry;
+        memset(dst[i], 0, sizeof(*dst[i]));
+        if (find_res(im, names[i], &entry) &&
+            ogs5_img_is(entry.data, entry.size) &&
+            ogs5_img_decode(entry.data, entry.size, dst[i]) == OGS2_OK)
+            *ok[i] = 1;
+    }
 }
 
 static void layer_anim(layer5 *l, int type, int dur_ms, int from, int to)
@@ -1149,7 +1177,8 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     return 0;
 }
 
-static void draw_text(impl5 *im, const char *text, int x, int y, int cell)
+static void draw_text_color(impl5 *im, const char *text, int x, int y,
+                            int cell, uint16_t color)
 {
     size_t pos = 0, len = strlen(text);
     int cx = x;
@@ -1161,9 +1190,13 @@ static void draw_text(impl5 *im, const char *text, int x, int y, int cell)
         pos += adv ? adv : 1;
         if (key == '\n') { cx = x; y += cell + 4; continue; }
         ogs2_text_draw_glyph(&im->fb, im->atlas, key, cx, y,
-                             cell - 2, cell - 2, 0xFFFF);
+                             cell - 2, cell - 2, color);
         cx += cell;
     }
+}
+static void draw_text(impl5 *im, const char *text, int x, int y, int cell)
+{
+    draw_text_color(im, text, x, y, cell, 0xFFFF);
 }
 
 static void render(impl5 *im)
@@ -1265,30 +1298,51 @@ static void render(impl5 *im)
             }
         }
     }
-    /* 选择肢 */
+    /* 选择肢：原版底板 SYSSELWND1（常态深紫）/SYSSELWND2
+       （悬停白）543x36 居中（FUN_00412516 加载两图），
+       悬停白板上文字须深色（壳层叠字同口径）。资源缺失
+       回退纯色板。几何 bh36/间隔8 与壳层叠字一致。 */
     if (im->wait_kind == OGS5_WAIT_SEL && im->vm.sel_count > 0) {
         int count = im->vm.sel_count;
         int bh = 36, total = count * (bh + 8);
         int y0 = (600 - total) / 2;
+        ui_images_load(im);
         for (i = 0; i < count; i++) {
             int y = y0 + i * (bh + 8);
-            ogs2_fb_fill_rect(&im->fb, 200, y, 400, bh,
-                              i == im->sel_hover ? 0x4A69 : 0x2104);
-            ogs2_fb_fill_rect(&im->fb, 200, y, 400, 1, 0xFFFF);
-            draw_text(im, im->vm.sel_text[i], 220, y + 8, 20);
+            int hover = i == im->sel_hover;
+            if (im->ui_selwnd_ok[hover ? 1 : 0]) {
+                ogs2_image *plate = &im->ui_selwnd[hover ? 1 : 0];
+                ogs2_fb_blit_rect_alpha(&im->fb, plate, 128, y,
+                                        0, 0, plate->width,
+                                        plate->height, 255);
+            } else {
+                ogs2_fb_fill_rect(&im->fb, 128, y, 543, bh,
+                                  hover ? 0xFFFF : 0x2104);
+            }
+            draw_text_color(im, im->vm.sel_text[i], 220, y + 8, 20,
+                            hover ? 0x2104 : 0xFFFF);
         }
     }
-    /* 消息窗 */
-    if (im->win_visible && im->box.visible && !im->ui_hidden) {
-        if (im->box.name && im->box.name_len > 0) {
-            char name[64];
-            size_t nl = im->box.name_len < 63 ? im->box.name_len : 63;
-            memcpy(name, im->box.name, nl);
-            name[nl] = 0;
-            ogs2_fb_fill_rect(&im->fb, 40, 408, 160, 28, 0x2104);
-            draw_text(im, name, 52, 412, 20);
+    /* 消息窗：原版 SYSMSGWND 部件（FUN_00412516 写死矩形）：
+       左角 src(0,504,94x142)->(16,443)，右角 src(94,504)->
+       (688,443)，按钮条 src(188,536,568x110)->(114,562)；
+       中间半透明黑底。选择肢等待时不画（原版选择窗独立）。
+       名字在正文首行【】内，不另画名字牌。 */
+    if (im->win_visible && im->box.visible && !im->ui_hidden &&
+        im->wait_kind != OGS5_WAIT_SEL) {
+        ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 16, 443,
+                          768, 142);
+        ui_images_load(im);
+        if (im->ui_msgwnd_ok) {
+            ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
+                                    16, 443, 0, 504, 94, 142, 255);
+            ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
+                                    688, 443, 94, 504, 94, 142, 255);
+            /* 按钮条只取首行（第二行是悬停态） */
+            ogs2_fb_blit_rect_alpha(&im->fb, &im->ui_msgwnd,
+                                    114, 562, 188, 536, 568, 24,
+                                    255);
         }
-        ogs2_textbox_draw(&im->fb, &im->box, im->atlas, 40, 440, 720, 140);
     }
     /* 回想覆盖层：整帧压暗 + 面板 + 每页 5 条（最新在下）。
        原版 GsWin5 回想界面未实测，此为移植呈现（不冒充原版）。 */
@@ -1388,6 +1442,12 @@ static void destroy(void *p)
     for (i = 0; i < im->read_count; i++)
         free(im->reads[i].bits);
     ogs2_audio_free(im->audio);
+    if (im->ui_msgwnd_ok)
+        ogs2_image_free(&im->ui_msgwnd);
+    if (im->ui_selwnd_ok[0])
+        ogs2_image_free(&im->ui_selwnd[0]);
+    if (im->ui_selwnd_ok[1])
+        ogs2_image_free(&im->ui_selwnd[1]);
     free(im->layers);
     free(im->pixels);
     free(im);
@@ -1595,7 +1655,7 @@ static void tap(void *p, int x, int y)
         int i;
         for (i = 0; i < count; i++) {
             int by = y0 + i * (bh + 8);
-            if (x >= 200 && x < 600 && y >= by && y < by + bh) {
+            if (x >= 128 && x < 671 && y >= by && y < by + bh) {
                 im->sel_hover = i;
                 if (ogs5_vm_choose(&im->vm, i) == OGS2_OK)
                     im->wait_kind = OGS5_WAIT_NONE;
@@ -1737,7 +1797,7 @@ static void hover(void *p, int x, int y)
         int y0 = (600 - total) / 2, i, found = -1;
         for (i = 0; i < count; i++) {
             int by = y0 + i * (bh + 8);
-            if (x >= 200 && x < 600 && y >= by && y < by + bh)
+            if (x >= 128 && x < 671 && y >= by && y < by + bh)
                 found = i;
         }
         if (found != im->sel_hover) {

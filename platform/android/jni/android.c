@@ -1413,14 +1413,55 @@ JNIEXPORT jstring JNICALL JNI_FN(nativeOverlay)(JNIEnv *env, jobject thiz)
         if (!sh.atlas.data) {
             ogs5_backend_state bst;
             ogs5_backend_get_state(sh.be5->impl, &bst);
-            if (bst.wait_kind == OGS5_WAIT_MSG && bst.msg_text[0]) {
-                size_t len = strlen(bst.msg_text);
+            {
                 int enc = sh.eng
                     ? (int)ogs2_engine_settings(sh.eng)->encoding
                     : OGS2_ENCODING_CP936;
-                append_item(&p, end, "msg", 52, 448, 696, 0, 256, 1000,
-                            0xffffffffu, len, 0, enc,
-                            (const uint8_t *)bst.msg_text, len);
+                if (bst.wait_kind == OGS5_WAIT_MSG && bst.msg_text[0]) {
+                    size_t len = strlen(bst.msg_text);
+                    append_item(&p, end, "msg", 52, 448, 696, 0, 256,
+                                1000, 0xffffffffu, len, 0, enc,
+                                (const uint8_t *)bst.msg_text, len);
+                }
+                /* 选择肢/回想叠字（此前安卓 GsWin5 选择肢无字）：
+                   几何与后端底板一致，悬停白板文字深色。 */
+                if (bst.wait_kind == OGS5_WAIT_SEL) {
+                    int count = 0, bh = 36, y0, i;
+                    char text[512];
+                    while (ogs5_backend_sel_text(sh.be5->impl, count,
+                                                 text, sizeof(text)))
+                        count++;
+                    y0 = (600 - count * (bh + 8)) / 2;
+                    for (i = 0; i < count; i++) {
+                        if (!ogs5_backend_sel_text(sh.be5->impl, i,
+                                                   text, sizeof(text)))
+                            continue;
+                        append_item(&p, end, "choice", 128,
+                                    y0 + i * (bh + 8) +
+                                        (bh - OGS2_MSG_FONT_PX) / 2,
+                                    543, 1, 256, 1000,
+                                    i == bst.sel_hover
+                                        ? 0xff202040u : 0xffffffffu,
+                                    0, 0, enc,
+                                    (const uint8_t *)text,
+                                    strlen(text));
+                    }
+                }
+                if (bst.backlog_active) {
+                    int i;
+                    char text[512];
+                    for (i = 0; i < 5; i++) {
+                        if (!ogs5_backend_backlog_entry(
+                                sh.be5->impl, i, text, sizeof(text),
+                                NULL, 0))
+                            continue;
+                        append_item(&p, end, "backlog", 52,
+                                    56 + i * 102, 696, 0, 256, 1000,
+                                    0xffffffffu, 0, 0, enc,
+                                    (const uint8_t *)text,
+                                    strlen(text));
+                    }
+                }
             }
         }
         if (sh.flash_status[0])

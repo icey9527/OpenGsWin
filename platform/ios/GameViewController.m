@@ -2072,6 +2072,86 @@ static int gswin5_save_cb(void *user, int slot, int is_load)
         } else {
             [_msgLabel setHidden:YES];
         }
+        /* GsWin5 选择肢/回想叠字（此前只有 MSG，选择肢在
+           iOS 上无字）：几何与后端底板一致（选择板 128..671
+           bh36 间隔8 居中；回想每页5条 y=56+k*102）。
+           悬停底板 SYSSELWND2 白板，文字深色。 */
+        if (!_atlas.data && st.wait_kind == OGS5_WAIT_SEL) {
+            int count = 0, bh = 36, y0, i;
+            char text[512];
+            while (ogs5_backend_sel_text(_backend5->impl, count,
+                                         text, sizeof(text)))
+                count++;
+            y0 = (600 - count * (bh + 8)) / 2;
+            while ((int)[_choiceLabels count] < count) {
+                UILabel *nl = [[UILabel alloc]
+                    initWithFrame:CGRectZero];
+                [nl setBackgroundColor:[UIColor clearColor]];
+                [nl setTextAlignment:NSTextAlignmentCenter];
+                [[self view] addSubview:nl];
+                [_choiceLabels addObject:nl];
+                [nl release];
+            }
+            for (i = 0; i < count; i++) {
+                UILabel *cl = [_choiceLabels objectAtIndex:i];
+                if (!ogs5_backend_sel_text(_backend5->impl, i,
+                                           text, sizeof(text))) {
+                    [cl setHidden:YES]; continue;
+                }
+                [cl setFont:[UIFont systemFontOfSize:
+                    OGS2_MSG_FONT_PX * scale]];
+                [cl setTextColor:i == st.sel_hover
+                    ? [UIColor colorWithRed:32/255.0 green:32/255.0
+                                       blue:64/255.0 alpha:1]
+                    : [UIColor whiteColor]];
+                [cl setShadowColor:i == st.sel_hover
+                    ? [UIColor clearColor]
+                    : [UIColor colorWithWhite:0.12 alpha:1]];
+                [cl setShadowOffset:CGSizeMake(2 * scale, 2 * scale)];
+                [cl setTransform:CGAffineTransformIdentity];
+                [cl setAlpha:1];
+                [cl setText:[self cleanText:[self decodeText:
+                    (const uint8_t *)text length:strlen(text)]]];
+                [cl setFrame:CGRectMake(
+                    gr.origin.x + 128 * scale,
+                    gr.origin.y + (y0 + i * (bh + 8) +
+                        (bh - OGS2_MSG_FONT_PX) / 2) * scale,
+                    543 * scale, OGS2_MSG_FONT_PX * scale)];
+                [cl setHidden:NO];
+            }
+        }
+        if (!_atlas.data && st.backlog_active) {
+            int i;
+            while ([_backlogLabels count] < 5) {
+                UILabel *nl = [[UILabel alloc]
+                    initWithFrame:CGRectZero];
+                [nl setBackgroundColor:[UIColor clearColor]];
+                [nl setNumberOfLines:0];
+                [[self view] addSubview:nl];
+                [_backlogLabels addObject:nl];
+                [nl release];
+            }
+            for (i = 0; i < 5; i++) {
+                UILabel *bl = [_backlogLabels objectAtIndex:i];
+                char text[512];
+                if (!ogs5_backend_backlog_entry(_backend5->impl, i,
+                                                text, sizeof(text),
+                                                NULL, 0)) {
+                    [bl setHidden:YES]; continue;
+                }
+                [bl setFont:[UIFont systemFontOfSize:
+                    OGS2_MSG_FONT_PX * scale]];
+                [bl setTextColor:[UIColor whiteColor]];
+                [bl setText:[self wrapText:[self cleanText:
+                    [self decodeText:(const uint8_t *)text
+                              length:strlen(text)]]]];
+                [bl setFrame:CGRectMake(gr.origin.x + 52 * scale,
+                                        gr.origin.y +
+                                            (56 + i * 102) * scale,
+                                        696 * scale, 96 * scale)];
+                [bl setHidden:NO];
+            }
+        }
         [_statusLabel setFrame:CGRectInset(gr, 40, gr.size.height / 3)];
         if (_flashMessage && CACurrentMediaTime() < _flashUntil) {
             [_statusLabel setText:_flashMessage];

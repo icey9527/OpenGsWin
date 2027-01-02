@@ -2036,9 +2036,12 @@ static void draw_gs5_text(NSRect dst, double scale)
         y0 = (600 - count * (bh + 8)) / 2;
         for (i = 0; i < count; i++)
             if (ogs5_backend_sel_text(sh->be5->impl, i, text, sizeof(text)))
+                /* 悬停底板 SYSSELWND2 为白板，文字须深色 */
                 draw_run(dst, scale, (const uint8_t *)text, strlen(text),
                          0, (size_t)-1, 220, y0 + i * (bh + 8) + 6,
-                         rgb_color(250,250,250), shadow);
+                         i == bst.sel_hover ? rgb_color(32,32,64)
+                                            : rgb_color(250,250,250),
+                         shadow && i != bst.sel_hover);
     }
     if (bst.msg_text[0] && bst.wait_kind == OGS5_WAIT_MSG)
         draw_run(dst, scale, (const uint8_t *)bst.msg_text,
