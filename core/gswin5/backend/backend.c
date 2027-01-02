@@ -149,7 +149,10 @@ typedef struct {
        被打断的 MSG 等待，避免丢当前句。 */
     int sys_depth;          /* 压栈前 VM 深度，0=不在系统画面 */
     int cg_cheat_active;    /* 长按鉴赏作弊全解锁（状态内，不写存档） */
-    int32_t cg_cheat_saved[1000]; /* var2[3000..3999] 原解锁集 */
+    int32_t cg_cheat_saved[2000]; /* var2[3000..4999] 原解锁集：
+                                     3000.. CG、4000.. 场景回想
+                                     （SysSceneModeFlag 判 var2[4000..4009]，
+                                     只置 3000 段场景槽仍锁死） */
     char sys_msg_buf[512];
     int sys_msg_id, sys_msg_waiting, sys_win_visible, sys_ui_hidden;
     int hover_x, hover_y;   /* 最近悬停坐标（对话框按钮条 hover 行用） */
@@ -2140,15 +2143,17 @@ static int command(void *p, int cmd)
     case 4: return sys_push(im, "SysQueryTitle");
     case 10: return sys_push(im, "SysCGMode"); /* CG鉴赏短按：只看已解锁 */
     case 16: { /* 长按后门：强制进+全解锁，状态内作弊不写存档。
-                  解锁集 var2[3000..3999]（CG_FLAG 同步到 var4[2000..]），
-                  退出鉴赏恢复原值，SysFlag 落盘也用原值。 */
+                  解锁集 var2[3000..4999]：3000 段 CG（SysCGModeFlag
+                  判 var2[3000..]）、4000 段场景回想（SysSceneModeFlag
+                  判 var2[4000..4009]），退出鉴赏恢复原值，
+                  SysFlag 落盘也用原值。 */
         int i, ok;
         if (!im->cg_cheat_active) {
             memcpy(im->cg_cheat_saved, &im->vm.var2[3000],
                    sizeof(im->cg_cheat_saved));
             im->cg_cheat_active = 1;
         }
-        for (i = 0; i < 1000; i++)
+        for (i = 0; i < 2000; i++)
             im->vm.var2[3000 + i] = 1;
         ok = sys_push(im, "SysCGMode");
         if (!ok)
