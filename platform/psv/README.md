@@ -13,7 +13,15 @@ VitaSDK + SDL2，复用 Linux/PortMaster 壳（`platform/linux/main.c` 的
      （启动列表多游戏，同其他平台）；或
    - 平铺 `ux0:data/OpenGsWin/game/` 或 `ux0:data/OpenGsWin/`：
      直接放 pak，单游戏直进。
-3. 存档在 `ux0:data/OpenGsWin/saves/`（原版 `data%02d.sav` /
+   - 也可把游戏塞进 vpk 内置（同 PC exe 同目录）：vpk 本质是
+     zip，解开后按下面结构放好再重新打包（或构建时放进
+     `build/psv/` 一并打包），装上直接玩：
+     - `game/<游戏名>/game.ini` + pak（多游戏启动列表），或
+     - pak 直接平铺在 vpk 根目录（`app0:` 当前目录，单游戏直进）。
+     vpk 内结构示例：`eboot.bin`、`sce_sys/`、`font.ttc`、
+     `OFL.txt` 之外加 `game/<游戏名>/…` 或根目录 pak。
+     ux0 里有同名游戏时 ux0 优先（方便覆盖更新）。
+3. 存档仍在 `ux0:data/OpenGsWin/saves/`（app0 只读；原版 `data%02d.sav` /
    `System.sav` 格式，与 PC 互通）；壳设置 `opengswin.cfg` 同目录。
 
 pak 走文件后端按条目随机读（`ogs2_pak_open_file`），GRP.pak

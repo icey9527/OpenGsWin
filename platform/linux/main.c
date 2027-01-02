@@ -7,7 +7,9 @@
    优先游戏目录 font.atlas，否则 mass:/OpenGsWin/font.atlas。
    PSV（__vita__，VitaSDK SDL2）：960x544 全屏，pak 放
    ux0:data/OpenGsWin/game/（或平铺 ux0:data/OpenGsWin/），
-   存档 ux0:data/OpenGsWin/saves/；无 mmap，pak 走核心文件
+   也认 vpk 内 app0:game/<游戏名>/ 与 app0: 当前目录平铺 pak
+   （同 PC exe 同目录，塞进 vpk 直接玩；ux0 同名游戏优先），
+   存档仍 ux0:data/OpenGsWin/saves/；无 mmap，pak 走核心文件
    后端按条目读（GRP.pak 约 300MB 不整包进内存）；按键 ×确认
    ○取消 □鉴赏 △回想 Start 原版顶部菜单 Select 系统菜单 L/R 滚轮，
    触屏顶部下拉也可调出顶部菜单，同移动端映射；正文 vpk 内置
@@ -2578,8 +2580,8 @@ int main(int argc, char **argv)
     Uint32 pad_x_down_ms = 0; /* 鉴赏键按下时刻（长按判定） */
     int pad_skip_trig[2] = {0, 0}; /* LT/RT 扳机按住快进 */
     char dir[PATH_MAX - 64];
-    char roots_buf[3][PATH_MAX];
-    const char *roots[3];
+    char roots_buf[4][PATH_MAX];
+    const char *roots[4];
     int nroots = 0;
     const char *game_dir_arg = NULL;
     const char *game_id_arg = NULL;
@@ -2641,6 +2643,14 @@ int main(int argc, char **argv)
             nroots++;
         }
     }
+#endif
+#ifdef __vita__
+    /* vpk 内置游戏（低优先）：app0:game/<游戏名>/，平铺 app0:
+       在扫描时紧随其后探（同 PC exe 同目录）；ux0 同名优先，
+       存档始终写 ux0:data/OpenGsWin/saves/（app0 只读）。 */
+    snprintf(roots_buf[nroots], PATH_MAX, "app0:game");
+    roots[nroots] = roots_buf[nroots];
+    nroots++;
 #endif
     snprintf(roots_buf[nroots], PATH_MAX, "%s/game", dir);
     roots[nroots] = roots_buf[nroots];
@@ -2762,6 +2772,10 @@ int main(int argc, char **argv)
 
     for (i = 0; i < nroots - (game_dir_arg ? 1 : 0); i++) {
         scan_root(&sh, roots[i]);
+#ifdef __vita__
+        if (i == 0) /* app0:game 之后探 vpk 当前目录平铺 pak */
+            scan_flat(&sh, "app0:");
+#endif
         loading_quit |= pump_loading_events(win);
     }
     /* exe 同目录平铺 pak（原版游戏文件夹形态），game/ 兼容保留；
@@ -2842,7 +2856,9 @@ int main(int argc, char **argv)
                  "Copy pak files to:\n\n"
                  "  ux0:data/OpenGsWin/game/<game>/\n"
                  "    game.ini + pak files\n\n"
-                 "or flat into ux0:data/OpenGsWin/game/\n\n"
+                 "or flat into ux0:data/OpenGsWin/game/\n"
+                 "or bundled in the vpk: app0:game/<game>/\n"
+                 "or pak files flat in app0:\n\n"
                  "then restart.\n\n"
                  "Start: menu    Circle: quit");
 #else
