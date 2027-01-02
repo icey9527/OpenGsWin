@@ -1364,7 +1364,26 @@ static int handle_event(impl5 *im, const ogs5_event *ev)
     case 0x028D: /* CFG_UI ~：SysConfigMode SELECT_NEXT 标签落点，
                      开关 handler 改完按钮后 GOTO 此处再次等待
                      菜单选择（同 MENU_SEL）；此前当配置生效直接
-                     穿过到 ID_OK/EXIT 段，CONFIG 一进就退/循环。 */
+                     穿过到 ID_OK/EXIT 段，CONFIG 一进就退/循环。
+                     等待前把 var4[30..64] 按 SysConfigModeFlag
+                     逆映射写回 config（开关 handler 只改 var4，
+                     此前不写回，改动重进/重启全丢）。 */
+        {
+            static const int fn_of_var[35] = {
+                27,16,30,67,10,11,22,23,24,-1,38,38,-1,-1,-1,
+                -1,-1,-1,-1,-1,17,19,20,21,12,60,15,14,26,25,
+                34,13,31,68,76
+            };
+            int vi;
+            for (vi = 0; vi < 35; vi++) {
+                int fn = fn_of_var[vi], idx;
+                if (fn < 0)
+                    continue;
+                idx = cfg_index(fn);
+                if (idx >= 0)
+                    im->config[idx] = im->vm.var4[30 + vi];
+            }
+        }
         im->last_menu_inst = ev->inst_index;
         im->last_menu_depth = im->vm.depth;
         im->menu_visible = 1;
